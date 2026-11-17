@@ -6,9 +6,11 @@ from chia_rs import FullBlock
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32
 
+from chia.consensus.block_store_protocol import BlockStoreProtocol
 
-class BlockArchiveProtocol(Protocol):
-    """Block reads for peers and RPCs, and compact proof storage."""
+
+class BlockArchiveProtocol(BlockStoreProtocol, Protocol):
+    """The consensus block store with peer, RPC, and compact proof operations."""
 
     async def get_full_block_bytes(self, header_hash: bytes32) -> bytes | None: ...
 
