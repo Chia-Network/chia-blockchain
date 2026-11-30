@@ -91,6 +91,8 @@ class Receiver:
     _duplicates: list[str]
     _total_plot_size: int
     _total_effective_plot_size: int
+    _total_effective_plot_size_v1: int
+    _total_effective_plot_size_v2: int
     _update_callback: ReceiverUpdateCallback
     _harvesting_mode: HarvestingMode | None
     _constants: ConsensusConstants
@@ -110,6 +112,8 @@ class Receiver:
         self._duplicates = []
         self._total_plot_size = 0
         self._total_effective_plot_size = 0
+        self._total_effective_plot_size_v1 = 0
+        self._total_effective_plot_size_v2 = 0
         self._update_callback = update_callback
         self._harvesting_mode = None
         self._constants = constants
@@ -130,6 +134,8 @@ class Receiver:
         self._duplicates.clear()
         self._total_plot_size = 0
         self._total_effective_plot_size = 0
+        self._total_effective_plot_size_v1 = 0
+        self._total_effective_plot_size_v2 = 0
         self._harvesting_mode = None
 
     def connection(self) -> WSChiaConnection:
@@ -161,6 +167,12 @@ class Receiver:
 
     def total_effective_plot_size(self) -> int:
         return self._total_effective_plot_size
+
+    def total_effective_plot_size_v1(self) -> int:
+        return self._total_effective_plot_size_v1
+
+    def total_effective_plot_size_v2(self) -> int:
+        return self._total_effective_plot_size_v2
 
     def harvesting_mode(self) -> HarvestingMode | None:
         return self._harvesting_mode
@@ -366,7 +378,11 @@ class Receiver:
                 return size * plot.group_size
             return UI_ACTUAL_SPACE_CONSTANT_FACTOR * size
 
-        self._total_effective_plot_size = int(sum(effective_plot_size(plot) for plot in self._plots.values()))
+        effective_size_v1 = sum(effective_plot_size(plot) for plot in self._plots.values() if not plot.is_v2())
+        effective_size_v2 = sum(effective_plot_size(plot) for plot in self._plots.values() if plot.is_v2())
+        self._total_effective_plot_size = int(effective_size_v1 + effective_size_v2)
+        self._total_effective_plot_size_v1 = int(effective_size_v1)
+        self._total_effective_plot_size_v2 = int(effective_size_v2)
         # Save current sync as last sync and create a new current sync
         self._last_sync = self._current_sync
         self._current_sync = Sync()
@@ -397,6 +413,8 @@ class Receiver:
             "duplicates": get_list_or_len(self._duplicates, counts_only),
             "total_plot_size": self._total_plot_size,
             "total_effective_plot_size": self._total_effective_plot_size,
+            "total_effective_plot_size_v1": self._total_effective_plot_size_v1,
+            "total_effective_plot_size_v2": self._total_effective_plot_size_v2,
             "syncing": syncing,
             "last_sync_time": self._last_sync.time_done,
             "harvesting_mode": self._harvesting_mode,
