@@ -31,7 +31,7 @@ from chia.wallet.util.curry_and_treehash import curry_and_treehash, shatree_atom
 @dataclass(kw_only=True, frozen=True)
 class DefaultHiddenPuzzle(PuzzleBase):
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return DEFAULT_HIDDEN_PUZZLE
 
     @property
@@ -74,7 +74,7 @@ class StandardPuzzle(PuzzleBase, Generic[_T_Puzzle]):
         return synth_pubkey
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return MOD.curry(self.synthetic_public_key)
 
     @property

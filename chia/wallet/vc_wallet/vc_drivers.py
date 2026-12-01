@@ -90,7 +90,7 @@ class StandardBrickPuzzle(PuzzleBase):
     singleton_puzzles: ClassVar[SingletonCorePuzzles] = SingletonCorePuzzles()
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return STANDARD_VC_REVOCATION_PUZZLE.curry(
             self.singleton_puzzles.singleton_mod_hash,
             Program.to(self.singleton_puzzles.singleton_launcher_hash).get_tree_hash(),
@@ -130,7 +130,7 @@ class CovenantLayer(PuzzleBase, Generic[_T_ParentMorpher, _T_CovenantPuzzle]):
     inner_puzzle: _T_CovenantPuzzle
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return COVENANT_LAYER.curry(
             self.initial_puzzle_hash,
             self.parent_morpher.program,
@@ -197,7 +197,7 @@ class StdParentMorpher(PuzzleBase):
     initial_puzzle_hash: bytes32
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return STD_COVENANT_PARENT_MORPHER.curry(
             STD_COVENANT_PARENT_MORPHER_HASH,
             COVENANT_LAYER_HASH,
@@ -225,7 +225,7 @@ class TransferProgramCovenantAdapter(PuzzleBase, Generic[_T_CovenantLayer]):
     inner_puzzle: _T_CovenantLayer
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return EML_TP_COVENANT_ADAPTER.curry(self.inner_puzzle.program)
 
     @classmethod
@@ -246,7 +246,7 @@ class DidTransferProgram(PuzzleBase):
     singleton_puzzles: ClassVar[SingletonCorePuzzles] = SingletonCorePuzzles()
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return EML_DID_TP.curry(
             self.singleton_puzzles.singleton_mod_hash, self.singleton_puzzles.singleton_launcher_hash
         )
@@ -309,7 +309,7 @@ class RevocationLayer(PuzzleBase, Generic[_T_RevocationPuzzle, _T_RevocationHidd
     hidden_puzzle: _T_RevocationHiddenPuzzle
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return REVOCATION_LAYER.curry(REVOCATION_LAYER_HASH, self.hidden_puzzle.tree_hash, self.inner_puzzle.tree_hash)
 
     @classmethod
@@ -372,7 +372,7 @@ class EmlCovenantMorpher(PuzzleBase, Generic[_T_EmlCovenantMorpherTp]):
     singleton_puzzles: ClassVar[SingletonCorePuzzles] = SingletonCorePuzzles()
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         first_curry: Program = EXTIGENT_METADATA_LAYER_COVENANT_MORPHER.curry(
             COVENANT_LAYER_HASH,
             EXTIGENT_METADATA_LAYER_HASH,
@@ -432,7 +432,7 @@ class ExigentMetadataLayer(PuzzleBase, Generic[_T_TransferProgram, _T_EMLPuzzle]
     inner_puzzle: _T_EMLPuzzle
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return EXTIGENT_METADATA_LAYER.curry(
             EXTIGENT_METADATA_LAYER_HASH,
             self.metadata,
@@ -655,7 +655,7 @@ class VerifiedCredentialInnerPuzzle(PuzzleBase, Generic[_T_VCPuzzle]):
         return self.revocation_layer.program
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return self.construction.program
 
     @property

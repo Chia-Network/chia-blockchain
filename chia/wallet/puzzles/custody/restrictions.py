@@ -28,7 +28,7 @@ class Heightlock(MIPSComponentBase):
         return Program.to(None)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return HEIGHTLOCK_WRAPPER.curry(self.heightlock)
 
     @classmethod
@@ -44,7 +44,7 @@ class FixedCreateCoinDestinations(MIPSComponentBase):
         return Program.to(None)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return FIXED_CREATE_COIN_DESTINATIONS.curry(self.allowed_ph)
 
     @classmethod
@@ -58,7 +58,7 @@ class SendMessageBanned(MIPSComponentBase):
         return Program.to(None)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return SEND_MESSAGE_BANNED
 
     @classmethod

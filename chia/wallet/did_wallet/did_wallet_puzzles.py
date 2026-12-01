@@ -70,7 +70,7 @@ class DIDRecoveryPuzzle(PuzzleBase, Generic[_T_Puzzle]):
     struct_driver: ClassVar[type[SingletonStruct]] = SingletonStruct
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return DID_INNERPUZ_MOD.curry(
             self.inner_puzzle.program,
             self.recovery_list.ids_hash,

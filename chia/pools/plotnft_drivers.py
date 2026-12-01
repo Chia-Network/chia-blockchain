@@ -276,7 +276,7 @@ class PlotNFTInnerPuzzle(PuzzleBase):
             return Program.to([self.bls_member.synthetic_key])
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return self.puzzle_with_restrictions.program
 
     @property

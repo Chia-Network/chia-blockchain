@@ -79,7 +79,7 @@ class CATPuzzle(PuzzleBase, Generic[_T_Puzzle]):
         return self.inner_puzzle.program
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return self.cat_puzzles.cat_mod.curry(self.cat_puzzles.cat_mod_hash, self.tail_hash, self._inner_curry_arg())
 
     @cached_property

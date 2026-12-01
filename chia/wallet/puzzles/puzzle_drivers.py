@@ -16,6 +16,9 @@ from chia.wallet.uncurried_puzzle import UncurriedPuzzle, uncurry_puzzle
 
 class Puzzle(Protocol):
     @property
+    def as_program(self) -> Program: ...
+
+    @property
     def program(self) -> Program: ...
 
     @property
@@ -53,6 +56,7 @@ class PuzzleBase:
     """
 
     pre_computed_tree_hash: bytes32 | None = None
+    pre_computed_program: Program | None = None
 
     @property
     def tree_hash(self) -> bytes32:
@@ -60,9 +64,16 @@ class PuzzleBase:
             if isinstance(self, OptimizedPuzzleHashPuzzle):
                 object.__setattr__(self, "pre_computed_tree_hash", self.tree_hash_optimized)
             else:
-                object.__setattr__(self, "pre_computed_tree_hash", self.program.get_tree_hash())  # type: ignore[attr-defined]
+                object.__setattr__(self, "pre_computed_tree_hash", self.program.get_tree_hash())
         assert self.pre_computed_tree_hash is not None
         return self.pre_computed_tree_hash
+
+    @property
+    def program(self) -> Program:
+        if self.pre_computed_program is None:
+            object.__setattr__(self, "pre_computed_program", self.as_program)  # type: ignore[attr-defined]
+        assert self.pre_computed_program is not None
+        return self.pre_computed_program
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -76,7 +87,7 @@ class UnknownPuzzle(PuzzleBase):
             raise ValueError("Must specify either a program or tree hash that is unknown")
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         if self.known_program is None:
             if self._uncurried_puzzle is None:
                 raise ValueError("Attempting to access program when only tree hash is known")
@@ -140,7 +151,7 @@ class P2Conditions(PuzzleBase):
     conditions: Sequence[Condition]
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return Program.to((1, [cond.to_program() for cond in self.conditions]))
 
     @classmethod
@@ -160,7 +171,7 @@ ACS_PH = ACS.get_tree_hash()
 
 @dataclass(kw_only=True, frozen=True)
 class ACSPuzzle(PuzzleBase):
-    program: Program = field(init=False, default_factory=lambda: ACS)
+    as_program: Program = field(init=False, default_factory=lambda: ACS)
     tree_hash_optimized: bytes32 = field(init=False, default=ACS_PH)
 
     @classmethod
@@ -193,7 +204,7 @@ NIL_HASH = Program.NIL.get_tree_hash()
 
 @dataclass(kw_only=True, frozen=True)
 class NilPuzzle(PuzzleBase):
-    program: Program = field(init=False, default_factory=lambda: Program.NIL)
+    as_program: Program = field(init=False, default_factory=lambda: Program.NIL)
     tree_hash_optimized: bytes32 = field(init=False, default=NIL_HASH)
 
     @classmethod

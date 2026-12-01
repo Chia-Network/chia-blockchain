@@ -462,7 +462,7 @@ async def test_proofs_checker(cost_logger: CostLogger, num_proofs: int) -> None:
         # (mod (PROOFS_CHECKER proofs) (if (a PROOFS_CHECKER (list proofs)) () (x)))
         proofs_checker_runner: Program = Program.fromhex(
             "ff02ffff03ffff02ff02ffff04ff05ff808080ff80ffff01ff088080ff0180"
-        ).curry(proofs_checker.as_program())
+        ).curry(proofs_checker.program)
         await sim.farm_block(proofs_checker_runner.get_tree_hash())
         proof_checker_coin: Coin = (
             await client.get_coin_records_by_puzzle_hashes(

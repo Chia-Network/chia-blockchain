@@ -27,11 +27,11 @@ from chia.wallet.uncurried_puzzle import uncurry_puzzle
 def test_puzzle_base() -> None:
     @dataclass
     class SomePuzzleDriverWithoutOptimizedPuzzleHash(PuzzleBase):
-        program: Program = Program.to(None)
+        as_program: Program = Program.to(None)
 
     @dataclass
     class SomePuzzleDriverWithOptimizedPuzzleHash(PuzzleBase):
-        program: Program = Program.to(None)
+        as_program: Program = Program.to(None)
         tree_hash_optimized: bytes32 = bytes32.zeros
 
     without_optimized_hash = SomePuzzleDriverWithoutOptimizedPuzzleHash()
@@ -50,6 +50,21 @@ def test_puzzle_base() -> None:
         with_optimized_hash.tree_hash
         assert tree_hash_patched.call_count == 0
     assert with_optimized_hash.tree_hash == bytes32.zeros
+
+    call_count = 0
+
+    @dataclass
+    class CountingPuzzleDriver(PuzzleBase):
+        @property
+        def as_program(self) -> Program:
+            nonlocal call_count
+            call_count += 1
+            return Program.to(None)
+
+    counting = CountingPuzzleDriver()
+    assert counting.program == Program.to(None)
+    assert counting.program == Program.to(None)
+    assert call_count == 1
 
 
 def test_unknown_puzzle() -> None:

@@ -119,7 +119,7 @@ class SingletonPuzzle(PuzzleBase, Generic[_T_Puzzle]):
         return SingletonStruct(launcher_id=self.launcher_id)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return self.singleton_struct.singleton_puzzles.singleton_mod.curry(
             self.singleton_struct.program, self.inner_puzzle.program
         )
@@ -344,7 +344,7 @@ class P2SingletonPuzzle(PuzzleBase):
         return PuzzleWithRestrictions(nonce=self.nonce, restrictions=[], member=self.singleton_member)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return self._puzzle_with_restrictions.program
 
     @property

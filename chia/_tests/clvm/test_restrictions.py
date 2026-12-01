@@ -49,7 +49,7 @@ class EasyDPuzWrapper(MIPSComponentBase):
         return Program.to(None)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         # (mod (conditions remark) (c (list REMARK remark) conditions)) -> (c (c (q . 1) (c 5 ())) 2)
         return Program.to([4, [4, (1, 1), [4, 5, None]], 2])
 
