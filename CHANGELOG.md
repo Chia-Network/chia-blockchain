@@ -16,7 +16,7 @@ for setuptools_scm/PEP 440 reasons.
 - Make fee estimation respect the minimum block fee per cost
 - Validate weight proofs on the `PriorityThreadPoolExecutor` instead of per-request process pools
 - Improve logging of SQLite errors
-- Update Mozilla CA bundle (`cacert.pem`)
+- Update Mozilla CA bundle (`cacert.pem`), removing compromised eMudhra/emSign root CAs
 - Bump `chia_rs` to 0.48.1
 - Bump `chiavdf` to 1.2.3
 - Apply the chia.net brand to the DMG background and README badges
