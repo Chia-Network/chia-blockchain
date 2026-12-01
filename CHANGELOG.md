@@ -30,9 +30,8 @@ for setuptools_scm/PEP 440 reasons.
 
 ### GUI
 
-- Add minimum fee support to the reference wallet GUI
+- Add minimum fee support to the reference wallet GUI, defaulting to 5 mojos per cost
 - Add WalletConnect fee estimation
-- Change the recommended minimum fee to 5 mojos per cost
 - Change cache algorithm
 - Allow dapp puzzle/solution lookups without confirmation and tidy command titles
 - Allow WalletConnect coin lookups to opt into missing coins
@@ -40,7 +39,7 @@ for setuptools_scm/PEP 440 reasons.
 - Label each NFT card with where its file came from, as an option (thanks @jlobue10)
 - Rebrand the Chia theme to the chia.net brand
 - Fix Chia theme regressions and route hard-coded colors through the theme
-- Fix block viewer
+- Fix block detail navigation from the full node blocks table
 - Update legacy chia.net links
 - Remove UTF-8 BOM from theme variant files
 - Fix high-severity dependency findings, including Electron
