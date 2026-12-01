@@ -17,7 +17,6 @@ from clvm_tools.binutils import assemble
 
 from chia.consensus.block_rewards import calculate_base_farmer_reward
 from chia.data_layer.data_layer_util import DLProof, VerifyProofResponse, dl_verify_proof
-from chia.data_layer.data_layer_wallet import Mirror
 from chia.pools.plotnft_drivers import PoolConfig, RewardPuzzle
 from chia.pools.pool_wallet import PoolWallet
 from chia.pools.pool_wallet_info import (
@@ -51,6 +50,7 @@ from chia.wallet.conditions import (
     conditions_from_json_dicts,
     parse_timelock_info,
 )
+from chia.wallet.db_wallet.data_layer_wallet import Mirror
 from chia.wallet.derive_keys import (
     master_sk_to_farmer_sk,
     master_sk_to_pool_sk,

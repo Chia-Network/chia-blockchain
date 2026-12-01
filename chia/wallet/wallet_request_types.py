@@ -10,7 +10,6 @@ from chia_rs import Coin, CoinRecord, G1Element, G2Element, PrivateKey
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint16, uint32, uint64
 
-from chia.data_layer.data_layer_wallet import DataLayerSummary, Mirror
 from chia.data_layer.singleton_record import SingletonRecord
 from chia.pools.pool_wallet_info import NewPoolWalletInitialTargetState, PoolWalletInfo
 from chia.types.blockchain_format.coin import coin_as_list
@@ -27,6 +26,7 @@ from chia.wallet.conditions import (
     ConditionValidTimes,
     conditions_to_json_dicts,
 )
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerSummary, Mirror
 from chia.wallet.nft_wallet.nft_info import NFTInfo
 from chia.wallet.notification_store import Notification
 from chia.wallet.puzzle_drivers import PuzzleInfo, Solver

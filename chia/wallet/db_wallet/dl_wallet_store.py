@@ -7,10 +7,10 @@ from aiosqlite import Row
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint16, uint32, uint64
 
-from chia.data_layer.data_layer_wallet import Mirror
 from chia.data_layer.singleton_record import SingletonRecord
 from chia.types.blockchain_format.coin import Coin
 from chia.util.db_wrapper import DBWrapper2, execute_fetchone
+from chia.wallet.db_wallet.data_layer_wallet import Mirror
 from chia.wallet.lineage_proof import LineageProof
 
 

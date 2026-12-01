@@ -61,7 +61,6 @@ from chia.data_layer.data_layer_util import (
     key_hash,
     leaf_hash,
 )
-from chia.data_layer.data_layer_wallet import DataLayerWallet, verify_offer
 from chia.data_layer.data_store import DataStore
 from chia.data_layer.singleton_record import SingletonRecord
 from chia.data_layer.start_data_layer import create_data_layer_service
@@ -77,6 +76,7 @@ from chia.util.hash import std_hash
 from chia.util.keychain import bytes_to_mnemonic
 from chia.util.task_referencer import create_referenced_task
 from chia.util.timing import adjusted_timeout, backoff_times
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerWallet, verify_offer
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.trading.offer import Offer as TradingOffer
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG

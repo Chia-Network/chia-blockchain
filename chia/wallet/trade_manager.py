@@ -10,7 +10,6 @@ from chia_rs import CoinState
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia.data_layer.data_layer_wallet import DataLayerSummary, DataLayerWallet
 from chia.server.ws_connection import WSChiaConnection
 from chia.types.blockchain_format.coin import Coin, coin_as_list
 from chia.types.blockchain_format.program import Program, run
@@ -26,6 +25,7 @@ from chia.wallet.conditions import (
     parse_conditions_non_consensus,
     parse_timelock_info,
 )
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerSummary, DataLayerWallet
 from chia.wallet.db_wallet.db_wallet_puzzles import ACS_MU_PH
 from chia.wallet.estimate_fees import estimate_fees
 from chia.wallet.nft_wallet.nft_wallet import NFTWallet

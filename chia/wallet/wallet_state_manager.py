@@ -22,8 +22,6 @@ from chia_rs.sized_ints import uint16, uint32, uint64, uint128
 
 from chia.consensus.block_rewards import calculate_base_farmer_reward, calculate_pool_reward
 from chia.consensus.coinbase import farmer_parent_id, pool_parent_id
-from chia.data_layer.data_layer_wallet import DataLayerWallet
-from chia.data_layer.dl_wallet_store import DataLayerStore
 from chia.data_layer.singleton_record import SingletonRecord
 from chia.pools import pool_config
 from chia.pools.plotnft_drivers import PlotNFT
@@ -54,6 +52,8 @@ from chia.wallet.conditions import (
     ConditionValidTimes,
     parse_timelock_info,
 )
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerWallet
+from chia.wallet.db_wallet.dl_wallet_store import DataLayerStore
 from chia.wallet.derivation_record import DerivationRecord
 from chia.wallet.derive_keys import (
     MAX_POOL_WALLETS,
