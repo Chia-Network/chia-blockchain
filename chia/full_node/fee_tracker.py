@@ -4,6 +4,7 @@ import logging
 from bisect import bisect_left
 from dataclasses import dataclass
 
+from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64
 
 from chia.full_node.fee_estimate_store import FeeStore
@@ -168,10 +169,8 @@ class FeeStat:  # TxConfirmStats
         block_index = block_height % len(self.unconfirmed_txs)
         self.unconfirmed_txs[block_index][bucket_index] += 1
 
-    def remove_tx(self, latest_seen_height: uint32, item: MempoolItemInfo, bucket_index: int) -> None:
-        if item.height_added_to_mempool is None:
-            return
-        block_ago = latest_seen_height - item.height_added_to_mempool
+    def remove_tx(self, entry_height: uint32, latest_seen_height: uint32, bucket_index: int) -> None:
+        block_ago = latest_seen_height - entry_height
         if latest_seen_height == 0:
             block_ago = 0
 
@@ -182,7 +181,7 @@ class FeeStat:  # TxConfirmStats
             if self.old_unconfirmed_txs[bucket_index] > 0:
                 self.old_unconfirmed_txs[bucket_index] -= 1
         else:
-            block_index = item.height_added_to_mempool % len(self.unconfirmed_txs)
+            block_index = entry_height % len(self.unconfirmed_txs)
             if self.unconfirmed_txs[block_index][bucket_index] > 0:
                 self.unconfirmed_txs[block_index][bucket_index] -= 1
 
@@ -424,6 +423,9 @@ class FeeTracker:
     first_recorded_height: uint32
     fee_store: FeeStore
     buckets: list[float]
+    # Map of names of mempool items we're tracking to the latest seen height
+    # when they entered the mempool.
+    tracked_items: dict[bytes32, uint32]
 
     def __init__(self, fee_store: FeeStore):
         self.log = logging.getLogger(__name__)
@@ -431,6 +433,7 @@ class FeeTracker:
         self.first_recorded_height = uint32(0)
         self.fee_store = fee_store
         self.buckets = init_buckets()
+        self.tracked_items = {}
 
         self.short_horizon = FeeStat(
             self.buckets,
@@ -506,6 +509,9 @@ class FeeTracker:
         if item.height_added_to_mempool is None:
             raise ValueError("process_block_tx called with item.height_added_to_mempool=None")
 
+        # We stop tracking a confirmed item so if a reorg brings it back to the
+        # mempool we count it again.
+        self.tracked_items.pop(item.name, None)
         blocks_to_confirm = current_height - item.height_added_to_mempool
         if blocks_to_confirm <= 0:
             return
@@ -515,21 +521,31 @@ class FeeTracker:
         self.long_horizon.tx_confirmed(blocks_to_confirm, item)
 
     def add_tx(self, item: MempoolItemInfo) -> None:
+        if item.name in self.tracked_items:
+            # The mempool readds its items when it gets rebuilt
+            return
+
         if item.height_added_to_mempool < self.latest_seen_height:
             self.log.info(f"Processing Item from pending pool: cost={item.cost} fee={item.fee}")
 
         fee_rate = item.fee_per_cost * STORED_FEE_RATE_SCALE
         bucket_index: int = get_bucket_index(self.buckets, fee_rate)
+        self.tracked_items[item.name] = self.latest_seen_height
 
         self.short_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
         self.med_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
         self.long_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
 
     def remove_tx(self, item: MempoolItemInfo) -> None:
+        entry_height = self.tracked_items.pop(item.name, None)
+        if entry_height is None:
+            # We can only uncount items from the block we counted them in
+            return
         bucket_index = get_bucket_index(self.buckets, item.fee_per_cost * STORED_FEE_RATE_SCALE)
-        self.short_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
-        self.med_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
-        self.long_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
+        for fee_stat in (self.short_horizon, self.med_horizon, self.long_horizon):
+            fee_stat.remove_tx(
+                entry_height=entry_height, latest_seen_height=self.latest_seen_height, bucket_index=bucket_index
+            )
 
     def estimate_fee_for_block(self, target_block: uint32) -> EstimateResult:
         return self.med_horizon.estimate_median_val(

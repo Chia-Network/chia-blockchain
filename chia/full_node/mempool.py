@@ -382,7 +382,12 @@ class Mempool:
                     for row in cursor:
                         name = bytes32(row[0])
                         internal_item = self._items[name]
-                        item = MempoolItemInfo(int(row[1]), int(row[2]), internal_item.height_added_to_mempool)
+                        item = MempoolItemInfo(
+                            cost=int(row[1]),
+                            fee=int(row[2]),
+                            height_added_to_mempool=internal_item.height_added_to_mempool,
+                            name=name,
+                        )
                         removed_items.append(item)
 
         removed_internal_items = {name: self._items.pop(name) for name in items}
@@ -518,7 +523,12 @@ class Mempool:
         self._total_fee += item.fee
 
         info = FeeMempoolInfo(self.mempool_info, self.total_mempool_cost(), self.total_mempool_fees(), datetime.now())
-        self.fee_estimator.add_mempool_item(info, MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+        self.fee_estimator.add_mempool_item(
+            info,
+            MempoolItemInfo(
+                cost=item.cost, fee=item.fee, height_added_to_mempool=item.height_added_to_mempool, name=item_name
+            ),
+        )
         return MempoolAddInfo(removals, None)
 
     # each tuple holds new_coin_id, current_coin_id, mempool item name

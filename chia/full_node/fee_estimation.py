@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia.types.clvm_cost import CLVMCost
@@ -20,6 +21,7 @@ class MempoolItemInfo:
     cost: int
     fee: int
     height_added_to_mempool: uint32
+    name: bytes32
 
     @property
     def fee_per_cost(self) -> float:

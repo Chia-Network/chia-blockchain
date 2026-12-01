@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Literal, Self, TypeVar
@@ -30,7 +31,7 @@ from chiabip158 import PyBIP158
 from chia.consensus.block_record import BlockRecordProtocol
 from chia.full_node.bitcoin_fee_estimator import create_bitcoin_fee_estimator
 from chia.full_node.eligible_coin_spends import can_fast_forward_singleton
-from chia.full_node.fee_estimation import FeeBlockInfo, MempoolInfo, MempoolItemInfo
+from chia.full_node.fee_estimation import FeeBlockInfo, FeeMempoolInfo, MempoolInfo, MempoolItemInfo
 from chia.full_node.fee_estimator_interface import FeeEstimatorInterface
 from chia.full_node.mempool import MEMPOOL_ITEM_FEE_LIMIT, Mempool, MempoolRemoveInfo, MempoolRemoveReason
 from chia.full_node.pending_tx_cache import ConflictTxCache, PendingTxCache
@@ -1008,6 +1009,9 @@ class MempoolManager:
         assert new_peak.timestamp is not None
         self.fee_estimator.new_block_height(new_peak.height)
         included_items: list[MempoolItemInfo] = []
+        # For fee estimation, tracks the items that left the mempool without
+        # getting into the block.
+        evicted_items: list[MempoolItemInfo] = []
         new_peak_start = time.monotonic()
 
         expired = self.mempool.new_tx_block(new_peak.height, new_peak.timestamp)
@@ -1047,7 +1051,14 @@ class MempoolManager:
                     if bcs is not None and bcs.latest_singleton_lineage is None:
                         # this is a regular coin spend that's now made it into
                         # a block and we just evict its mempool item
-                        included_items.append(MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+                        included_items.append(
+                            MempoolItemInfo(
+                                cost=item.cost,
+                                fee=item.fee,
+                                height_added_to_mempool=item.height_added_to_mempool,
+                                name=item_name,
+                            )
+                        )
                         self.remove_seen(item_name)
                         spendbundle_ids_to_remove.add(item_name)
                         continue
@@ -1064,6 +1075,9 @@ class MempoolManager:
                 item_name = item.spend_bundle_name
                 if item_name in spendbundle_ids_to_remove:
                     continue
+                item_info = MempoolItemInfo(
+                    cost=item.cost, fee=item.fee, height_added_to_mempool=item.height_added_to_mempool, name=item_name
+                )
                 # there may be multiple matching spends in the mempool
                 # item, for the same singleton
                 found_matches = 0
@@ -1081,6 +1095,7 @@ class MempoolManager:
                         # just need to evict this mempool item
                         self.remove_seen(item_name)
                         spendbundle_ids_to_remove.add(item_name)
+                        evicted_items.append(item_info)
                         break
 
                     spends_to_update.append((lineage_info.coin_id, spend, item_name))
@@ -1097,6 +1112,7 @@ class MempoolManager:
                     # we don't expect this to happen, so evict the
                     # item as a precaution
                     spendbundle_ids_to_remove.add(item_name)
+                    evicted_items.append(item_info)
 
             if len(spends_to_update) > 0:
                 self.mempool.update_spend_index(spends_to_update)
@@ -1148,14 +1164,36 @@ class MempoolManager:
                 # Only add to `seen` if inclusion worked, so it can be resubmitted in case of a reorg
                 if info.status == MempoolInclusionStatus.SUCCESS:
                     self.add_and_maybe_pop_seen(item.spend_bundle_name)
+                    continue
+                item_info = MempoolItemInfo(
+                    cost=item.cost,
+                    fee=item.fee,
+                    height_added_to_mempool=item.height_added_to_mempool,
+                    name=item.spend_bundle_name,
+                )
                 # If the spend bundle was confirmed or conflicting (can no longer be in mempool), it won't be
                 # successfully added to the new mempool.
                 if info.status == MempoolInclusionStatus.FAILED and info.error == Err.DOUBLE_SPEND:
                     # Item was in mempool, but after the new block it's a double spend.
                     # Item is most likely included in the block.
-                    included_items.append(MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+                    included_items.append(item_info)
+                else:
+                    evicted_items.append(item_info)
 
             old_pool.close()
+
+        # The fee estimator sees the block first, so the items that left the
+        # mempool, and the ones the caches let in, count from the new height.
+        self.mempool.fee_estimator.new_block(FeeBlockInfo(new_peak.height, included_items))
+        if len(evicted_items) > 0:
+            fee_mempool_info = FeeMempoolInfo(
+                mempool_info=self.mempool.mempool_info,
+                current_mempool_cost=self.mempool.total_mempool_cost(),
+                current_mempool_fees=self.mempool.total_mempool_fees(),
+                time=datetime.now(),
+            )
+            for evicted_item in evicted_items:
+                self.fee_estimator.remove_mempool_item(mempool_info=fee_mempool_info, mempool_item=evicted_item)
 
         potential_txs = self._pending_cache.drain(new_peak.height)
         potential_txs.update(self._conflict_cache.drain())
@@ -1177,7 +1215,6 @@ class MempoolManager:
             f"cost: {self.mempool.total_mempool_cost()} "
             f"minimum fee rate (in FPC) to get in for 5M cost tx: {self.mempool.get_min_fee_rate(5000000)}"
         )
-        self.mempool.fee_estimator.new_block(FeeBlockInfo(new_peak.height, included_items))
         duration = time.monotonic() - new_peak_start
         log.log(logging.WARNING if duration > 1 else logging.INFO, f"new_peak() took {duration:0.2f} seconds")
         return NewPeakInfo(txs_added, mempool_item_removals)
