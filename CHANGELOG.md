@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project does not yet adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 for setuptools_scm/PEP 440 reasons.
 
+## 2.7.6 Chia blockchain 2026-12-02
+
+## What's Changed
+
+### Changed
+
+- Add a farmer-side minimum block fee policy (`minimum_block_fee_per_cost`), defaulting to 5 mojos per cost and expiring 2027-11-03
+- Make fee estimation respect the minimum block fee per cost
+- Validate weight proofs on the `PriorityThreadPoolExecutor` instead of per-request process pools
+- Improve logging of SQLite errors
+- Update Mozilla CA bundle (`cacert.pem`)
+- Bump `chia_rs` to 0.48.1
+- Bump `chiavdf` to 1.2.3
+- Apply the chia.net brand to the DMG background and README badges
+
+### Fixed
+
+- Fail cleanly on oversized XCH amounts in CLI commands
+- Allow wallets to send `request_transaction` without being disconnected
+- Allow `get_coin_records_by_names` to return partial results when `allow_missing` is set, reporting unknown coins in `missing_coins`
+- Fix PATH for container install tests with OCI images
+
+### GUI
+
+- Add minimum fee support to the reference wallet GUI
+- Add WalletConnect fee estimation
+- Change the recommended minimum fee to 5 mojos per cost
+- Change cache algorithm
+- Allow dapp puzzle/solution lookups without confirmation and tidy command titles
+- Allow WalletConnect coin lookups to opt into missing coins
+- Expose "secure" as a parameter for WalletConnect applications to edit
+- Label each NFT card with where its file came from, as an option (thanks @jlobue10)
+- Rebrand the Chia theme to the chia.net brand
+- Fix Chia theme regressions and route hard-coded colors through the theme
+- Fix block viewer
+- Update legacy chia.net links
+- Remove UTF-8 BOM from theme variant files
+- Fix high-severity dependency findings, including Electron
+- Address npm audit issues
+
 ## 2.7.5 Chia blockchain 2026-10-14
 
 ## What's Changed
