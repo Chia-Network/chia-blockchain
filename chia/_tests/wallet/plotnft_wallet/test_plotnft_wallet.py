@@ -13,11 +13,11 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
-from chia.pools.plotnft_drivers import PlotNFT, PlotNFTInnerPuzzle, PoolConfig, UserConfig
 from chia.rpc.rpc_client import ResponseFailureError
 from chia.simulator.simulator_protocol import ReorgProtocol
 from chia.types.blockchain_format.program import Program
 from chia.types.peer_info import PeerInfo
+from chia.wallet.plotnft_wallet.plotnft_drivers import PlotNFT, PlotNFTInnerPuzzle, PoolConfig, UserConfig
 from chia.wallet.plotnft_wallet.plotnft_wallet import PlotNFT2Wallet
 from chia.wallet.wallet_action_scope import PlotNFTTargetStateInfo
 from chia.wallet.wallet_request_types import (

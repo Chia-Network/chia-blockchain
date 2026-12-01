@@ -8,7 +8,12 @@ from chia_rs.sized_ints import uint64
 
 from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
 from chia._tests.util.time_out_assert import time_out_assert
-from chia.data_layer.data_layer_wallet import DataLayerSummary, DataLayerWallet, SingletonDependencies, SingletonSummary
+from chia.wallet.db_wallet.data_layer_wallet import (
+    DataLayerSummary,
+    DataLayerWallet,
+    SingletonDependencies,
+    SingletonSummary,
+)
 from chia.wallet.outer_puzzles import AssetType
 from chia.wallet.puzzle_drivers import PuzzleInfo, Solver
 from chia.wallet.trade_record import TradeRecord

@@ -13,7 +13,11 @@ from chia._tests.clvm.coin_store import BadSpendBundleError, CoinStore, CoinTime
 from chia._tests.clvm.test_puzzles import public_key_for_index, secret_exponent_for_index
 from chia._tests.util.key_tool import KeyTool
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
-from chia.pools.pool_puzzles import (
+from chia.types.blockchain_format.coin import Coin
+from chia.types.blockchain_format.program import Program
+from chia.types.coin_spend import make_spend
+from chia.util.errors import Err
+from chia.wallet.plotnft_wallet.pool_puzzles import (
     create_absorb_spend,
     create_p2_singleton_puzzle,
     create_p2_singleton_puzzle_hash,
@@ -28,11 +32,7 @@ from chia.pools.pool_puzzles import (
     solution_to_pool_state,
     uncurry_pool_waitingroom_inner_puzzle,
 )
-from chia.pools.pool_wallet_info import PoolState
-from chia.types.blockchain_format.coin import Coin
-from chia.types.blockchain_format.program import Program
-from chia.types.coin_spend import make_spend
-from chia.util.errors import Err
+from chia.wallet.plotnft_wallet.pool_wallet_info import PoolState
 from chia.wallet.puzzles import singleton_top_layer
 from chia.wallet.puzzles.p2_conditions import puzzle_for_conditions
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
@@ -46,7 +46,7 @@ from chia.wallet.singleton import get_most_recent_singleton_coin_from_coin_spend
 
 """
 This test suite aims to test:
-    - chia.pools.pool_puzzles.py
+    - chia.wallet.plotnft_wallet.pool_puzzles.py
     - chia.wallet.puzzles.pool_member_innerpuz.clsp
     - chia.wallet.puzzles.pool_waiting_room_innerpuz.clsp
 """

@@ -8,18 +8,6 @@ path = "chia.protocols"
 depends_on = ["chia.types", "chia.util"]
 
 [[modules]]
-path = "chia.pools"
-depends_on = [
-    "chia.wallet.util.curry_and_treehash",
-    "chia.types",
-    "chia.util",
-    { path = "chia.wallet", deprecated = false },
-    { path = "chia.server", deprecated = false },
-    { path = "chia.protocols", deprecated = false },
-    { path = "chia.consensus", deprecated = false },
-]
-
-[[modules]]
 path = "chia.consensus"
 depends_on = [
     "chia.types",
@@ -141,7 +129,6 @@ depends_on = [
     "chia.types",
     "chia.util",
     { path = "chia.protocols", deprecated = false },
-    { path = "chia.pools", deprecated = false },
     { path = "chia.plot_sync", deprecated = false },
     { path = "chia.daemon", deprecated = false },
     { path = "chia.consensus", deprecated = false },
@@ -215,7 +202,6 @@ depends_on = [
     { path = "chia.plotters", deprecated = false },
     { path = "chia.consensus", deprecated = false },
     { path = "chia.plotting", deprecated = false },
-    { path = "chia.pools", deprecated = false },
     { path = "chia.daemon", deprecated = false },
     { path = "chia.ssl", deprecated = false },
     { path = "chia.farmer", deprecated = false },
@@ -265,7 +251,6 @@ depends_on = [
     { path = "chia.rpc", deprecated = false },
     { path = "chia.data_layer", deprecated = false },
     { path = "chia.protocols", deprecated = false },
-    { path = "chia.pools", deprecated = false },
     { path = "chia.full_node", deprecated = false },
     { path = "chia.consensus", deprecated = false },
 ]

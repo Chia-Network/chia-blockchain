@@ -80,10 +80,10 @@ class RewardPuzzle(P2SingletonPuzzle):
 
 
 CLAIM_POOL_REWARDS_DELEGATED_PUZZLE = load_clvm_maybe_recompile(
-    "claim_pool_rewards_dpuz.clsp", package_or_requirement="chia.pools"
+    "claim_pool_rewards_dpuz.clsp", package_or_requirement="chia.wallet.plotnft_wallet"
 )
 FORWARD_TO_POOL_PUZZLE_HASH_DELEGATED_PUZZLE = load_clvm_maybe_recompile(
-    "forward_to_pool_puzzle_hash_dpuz.clsp", package_or_requirement="chia.pools"
+    "forward_to_pool_puzzle_hash_dpuz.clsp", package_or_requirement="chia.wallet.plotnft_wallet"
 )
 
 

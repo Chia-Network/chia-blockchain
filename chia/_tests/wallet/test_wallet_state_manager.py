@@ -18,7 +18,6 @@ from chia._tests.environments.wallet import WalletStateTransition, WalletTestFra
 from chia._tests.util.setup_nodes import OldSimulatorsAndWallets
 from chia._tests.util.time_out_assert import time_out_assert
 from chia.cmds.wallet import GetDerivationIndexCMD, UpdateDerivationIndexCMD
-from chia.data_layer.data_layer_wallet import DataLayerWallet
 from chia.protocols.outbound_message import NodeType
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
@@ -26,6 +25,7 @@ from chia.types.coin_spend import make_spend
 from chia.types.peer_info import PeerInfo
 from chia.util.timing import adjusted_timeout
 from chia.wallet import wallet_state_manager as wsm_mod
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerWallet
 from chia.wallet.derivation_record import DerivationRecord
 from chia.wallet.derive_keys import master_sk_to_wallet_sk, master_sk_to_wallet_sk_unhardened
 from chia.wallet.lineage_proof import LineageProof

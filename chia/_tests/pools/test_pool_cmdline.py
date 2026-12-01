@@ -41,13 +41,13 @@ from chia.cmds.plotnft import (
     ShowPlotNFTCMD,
     TransferPlotNFTCMD,
 )
-from chia.pools.pool_config import PoolingShareState
-from chia.pools.pool_wallet_info import PoolSingletonState
 from chia.simulator.setup_services import setup_farmer
 from chia.types.peer_info import PeerInfo
 from chia.util.bech32m import encode_puzzle_hash
 from chia.util.config import lock_and_load_config, save_config
 from chia.util.errors import CliRpcConnectionError
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
+from chia.wallet.plotnft_wallet.pool_wallet_info import PoolSingletonState
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
 from chia.wallet.util.wallet_types import WalletType

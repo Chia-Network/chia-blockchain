@@ -51,7 +51,6 @@ from chia.data_layer.data_layer_util import (
     leaf_hash,
     unspecified,
 )
-from chia.data_layer.data_layer_wallet import DataLayerWallet, Mirror, verify_offer
 from chia.data_layer.data_store import DataStore
 from chia.data_layer.download_data import delete_full_file_if_exists, insert_from_delta_file, write_files_for_root
 from chia.data_layer.singleton_record import SingletonRecord
@@ -62,6 +61,7 @@ from chia.server.ws_connection import WSChiaConnection
 from chia.util.async_pool import Job, QueuedAsyncPool
 from chia.util.path import path_from_root
 from chia.util.task_referencer import create_referenced_task
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerWallet, Mirror, verify_offer
 from chia.wallet.puzzle_drivers import Solver
 from chia.wallet.trade_record import TradeRecord
 from chia.wallet.trading.offer import Offer as TradingOffer

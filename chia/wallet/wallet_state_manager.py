@@ -22,13 +22,7 @@ from chia_rs.sized_ints import uint16, uint32, uint64, uint128
 
 from chia.consensus.block_rewards import calculate_base_farmer_reward, calculate_pool_reward
 from chia.consensus.coinbase import farmer_parent_id, pool_parent_id
-from chia.data_layer.data_layer_wallet import DataLayerWallet
-from chia.data_layer.dl_wallet_store import DataLayerStore
 from chia.data_layer.singleton_record import SingletonRecord
-from chia.pools import pool_config
-from chia.pools.plotnft_drivers import PlotNFT
-from chia.pools.pool_puzzles import get_most_recent_singleton_coin_from_coin_spend, solution_to_pool_state
-from chia.pools.pool_wallet import PoolWallet
 from chia.protocols.outbound_message import NodeType
 from chia.rpc.rpc_server import StateChangedProtocol
 from chia.server.ws_connection import WSChiaConnection
@@ -54,6 +48,8 @@ from chia.wallet.conditions import (
     ConditionValidTimes,
     parse_timelock_info,
 )
+from chia.wallet.db_wallet.data_layer_wallet import DataLayerWallet
+from chia.wallet.db_wallet.dl_wallet_store import DataLayerStore
 from chia.wallet.derivation_record import DerivationRecord
 from chia.wallet.derive_keys import (
     MAX_POOL_WALLETS,
@@ -76,8 +72,15 @@ from chia.wallet.nft_wallet.nft_puzzle_utils import NFT, NFTSolution, OwnershipL
 from chia.wallet.nft_wallet.nft_wallet import NFTWallet
 from chia.wallet.notification_manager import NotificationManager
 from chia.wallet.outer_puzzles import AssetType
+from chia.wallet.plotnft_wallet import pool_config
+from chia.wallet.plotnft_wallet.plotnft_drivers import PlotNFT
 from chia.wallet.plotnft_wallet.plotnft_store import PlotNFTStore
 from chia.wallet.plotnft_wallet.plotnft_wallet import PlotNFT2Wallet
+from chia.wallet.plotnft_wallet.pool_puzzles import (
+    get_most_recent_singleton_coin_from_coin_spend,
+    solution_to_pool_state,
+)
+from chia.wallet.plotnft_wallet.pool_wallet import PoolWallet
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.clawback.drivers import match_clawback_puzzle
 from chia.wallet.puzzles.clawback.metadata import ClawbackMetadata

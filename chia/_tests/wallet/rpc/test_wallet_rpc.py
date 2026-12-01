@@ -68,7 +68,6 @@ from chia.cmds.wallet import (
     TakeOfferCMD,
 )
 from chia.full_node.full_node_rpc_client import FullNodeRpcClient
-from chia.pools.pool_wallet_info import NewPoolWalletInitialTargetState
 from chia.protocols.fee_estimate import FeeEstimate, FeeEstimateGroup
 from chia.protocols.outbound_message import NodeType
 from chia.rpc.rpc_client import ResponseFailureError
@@ -99,6 +98,7 @@ from chia.wallet.derive_keys import master_sk_to_wallet_sk, master_sk_to_wallet_
 from chia.wallet.did_wallet.did_wallet import DIDWallet
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.nft_wallet.nft_wallet import NFTWallet
+from chia.wallet.plotnft_wallet.pool_wallet_info import NewPoolWalletInitialTargetState
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.clawback.metadata import ClawbackMetadata
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import puzzle_hash_for_pk

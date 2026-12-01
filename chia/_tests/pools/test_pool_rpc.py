@@ -22,8 +22,6 @@ from pytest_mock import MockerFixture
 from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
 from chia._tests.util.setup_nodes import setup_simulators_and_wallets_service
 from chia._tests.util.time_out_assert import time_out_assert
-from chia.pools.pool_config import PoolingShareState
-from chia.pools.pool_wallet_info import NewPoolWalletInitialTargetState, PoolSingletonState, PoolWalletInfo
 from chia.rpc.rpc_client import ResponseFailureError
 from chia.simulator.add_blocks_in_batches import add_blocks_in_batches
 from chia.simulator.block_tools import BlockTools, get_plot_dir
@@ -33,6 +31,12 @@ from chia.simulator.start_simulator import SimulatorFullNodeService
 from chia.types.peer_info import PeerInfo
 from chia.util.bech32m import encode_puzzle_hash
 from chia.wallet.derive_keys import find_authentication_sk, find_owner_sk
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
+from chia.wallet.plotnft_wallet.pool_wallet_info import (
+    NewPoolWalletInitialTargetState,
+    PoolSingletonState,
+    PoolWalletInfo,
+)
 from chia.wallet.singleton import SINGLETON_LAUNCHER_PUZZLE_HASH as SINGLETON_LAUNCHER_HASH
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.util.transaction_type import TransactionType

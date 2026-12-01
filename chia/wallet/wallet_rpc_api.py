@@ -17,16 +17,6 @@ from clvm_tools.binutils import assemble
 
 from chia.consensus.block_rewards import calculate_base_farmer_reward
 from chia.data_layer.data_layer_util import DLProof, VerifyProofResponse, dl_verify_proof
-from chia.data_layer.data_layer_wallet import Mirror
-from chia.pools.plotnft_drivers import PoolConfig, RewardPuzzle
-from chia.pools.pool_wallet import PoolWallet
-from chia.pools.pool_wallet_info import (
-    FARMING_TO_POOL,
-    PoolState,
-    PoolWalletInfo,
-    create_pool_state,
-    initial_pool_state_from_dict,
-)
 from chia.protocols.outbound_message import NodeType
 from chia.rpc.rpc_server import Endpoint, EndpointResult, RpcServiceProtocol, default_get_connections
 from chia.rpc.util import MarshallableRpcEndpoint, RpcEndpoint
@@ -51,6 +41,7 @@ from chia.wallet.conditions import (
     conditions_from_json_dicts,
     parse_timelock_info,
 )
+from chia.wallet.db_wallet.data_layer_wallet import Mirror
 from chia.wallet.derive_keys import (
     master_sk_to_farmer_sk,
     master_sk_to_pool_sk,
@@ -61,7 +52,16 @@ from chia.wallet.nft_wallet.nft_info import NFTCoinInfo
 from chia.wallet.nft_wallet.nft_puzzle_utils import NFT
 from chia.wallet.nft_wallet.nft_wallet import NFTWallet
 from chia.wallet.outer_puzzles import AssetType
+from chia.wallet.plotnft_wallet.plotnft_drivers import PoolConfig, RewardPuzzle
 from chia.wallet.plotnft_wallet.plotnft_wallet import PlotNFT2Wallet
+from chia.wallet.plotnft_wallet.pool_wallet import PoolWallet
+from chia.wallet.plotnft_wallet.pool_wallet_info import (
+    FARMING_TO_POOL,
+    PoolState,
+    PoolWalletInfo,
+    create_pool_state,
+    initial_pool_state_from_dict,
+)
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.clawback.metadata import AutoClaimSettings, ClawbackMetadata
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle

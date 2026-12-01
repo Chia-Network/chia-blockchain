@@ -8,11 +8,11 @@ from chia_rs import Coin, G1Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia.pools.plotnft_drivers import PlotNFT, PlotNFTInnerPuzzle, PoolConfig, PoolReward, UserConfig
 from chia.types.blockchain_format.program import Program
 from chia.util.db_wrapper import DBWrapper2
 from chia.wallet.conditions import Remark
 from chia.wallet.lineage_proof import LineageProof
+from chia.wallet.plotnft_wallet.plotnft_drivers import PlotNFT, PlotNFTInnerPuzzle, PoolConfig, PoolReward, UserConfig
 from chia.wallet.wallet_action_scope import PlotNFTTargetStateInfo
 
 DEFAULT_POOL_REWARDS_PER_CLAIM = 20

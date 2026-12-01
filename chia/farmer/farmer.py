@@ -21,7 +21,6 @@ from chia_rs.sized_ints import uint8, uint16, uint32, uint64
 from chia.daemon.keychain_proxy import KeychainProxy, connect_to_keychain_and_validate, wrap_local_keychain
 from chia.plot_sync.delta import Delta
 from chia.plot_sync.receiver import Receiver
-from chia.pools.pool_config import PoolingShareState, perform_migration_from_old_config
 from chia.protocols import farmer_protocol, harvester_protocol, pool_protocol
 from chia.protocols.outbound_message import NodeType, make_msg
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
@@ -47,6 +46,7 @@ from chia.wallet.derive_keys import (
     match_address_to_sk,
     singleton_owner_sk_to_authv2_key,
 )
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState, perform_migration_from_old_config
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
     DEFAULT_HIDDEN_PUZZLE_HASH,
     calculate_synthetic_secret_key,
