@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
 
@@ -45,6 +46,7 @@ from chia.util.timing import adjusted_timeout
 from chia.wallet.conditions import CreateCoin
 from chia.wallet.did_wallet.did_wallet import DIDWallet
 from chia.wallet.nft_wallet.nft_info import NFTInfo
+from chia.wallet.nft_wallet.nft_puzzle_utils import NFT, OwnershipLayer
 from chia.wallet.nft_wallet.nft_wallet import NFTWallet
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.compute_memos import compute_memos
@@ -1951,6 +1953,7 @@ async def test_update_metadata_for_nft_did(wallet_environments: WalletTestFramew
 
     intermediate = Coin(did_parent.coin.name(), bytes32(b"\xab" * 32), uint64(1))
     real_get_coin_state = env.node.get_coin_state
+    real_get_next_from_previous = NFT.get_next_from_previous
 
     async def fake_get_coin_state(
         coin_ids: list[bytes32], peer: WSChiaConnection, fork_height: uint32 | None = None
@@ -1959,8 +1962,21 @@ async def test_update_metadata_for_nft_did(wallet_environments: WalletTestFramew
             return [CoinState(intermediate, did_parent.spent_height, did_parent.spent_height)]
         return await real_get_coin_state(coin_ids, peer=peer, fork_height=fork_height)
 
+    def fake_get_next_from_previous(*args: Any, **kwargs: Any) -> NFT[Any]:
+        # Force the bulk-mint branch: eve owner DID unset (was get_new_owner_did → None).
+        next_nft = real_get_next_from_previous(*args, **kwargs)
+        ownership = next_nft.inner_puzzle.inner_puzzle
+        assert isinstance(ownership, OwnershipLayer)
+        return replace(
+            next_nft,
+            inner_puzzle=replace(  # type: ignore[arg-type]
+                next_nft.inner_puzzle,
+                inner_puzzle=replace(ownership, current_owner=None),
+            ),
+        )
+
     with (
-        patch("chia.wallet.wallet_state_manager.get_new_owner_did", return_value=None),
+        patch.object(NFT, "get_next_from_previous", fake_get_next_from_previous),
         patch.object(env.node, "get_coin_state", side_effect=fake_get_coin_state),
     ):
         minter_did = await env.wallet_state_manager.get_minter_did(launcher_coin, peer)
