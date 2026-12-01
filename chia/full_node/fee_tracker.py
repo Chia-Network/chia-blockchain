@@ -168,7 +168,7 @@ class FeeStat:  # TxConfirmStats
         block_index = block_height % len(self.unconfirmed_txs)
         self.unconfirmed_txs[block_index][bucket_index] += 1
 
-    def remove_tx(self, latest_seen_height: uint32, item: MempoolItemInfo, bucket_index: int) -> None:
+    def remove_tx(self, latest_seen_height: uint32, item: MempoolItemInfo, bucket_index: int, in_block: bool) -> None:
         if item.height_added_to_mempool is None:
             return
         block_ago = latest_seen_height - item.height_added_to_mempool
@@ -186,7 +186,8 @@ class FeeStat:  # TxConfirmStats
             if self.unconfirmed_txs[block_index][bucket_index] > 0:
                 self.unconfirmed_txs[block_index][bucket_index] -= 1
 
-        if block_ago >= self.scale:
+        # It only counts as failure if it left unconfirmed after a whole period
+        if not in_block and block_ago >= self.scale:
             periods_ago = block_ago / self.scale
             for i in range(len(self.failed_average)):
                 if i >= periods_ago:
@@ -506,6 +507,7 @@ class FeeTracker:
         if item.height_added_to_mempool is None:
             raise ValueError("process_block_tx called with item.height_added_to_mempool=None")
 
+        self.remove_tx(item=item, in_block=True)
         blocks_to_confirm = current_height - item.height_added_to_mempool
         if blocks_to_confirm <= 0:
             return
@@ -525,11 +527,12 @@ class FeeTracker:
         self.med_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
         self.long_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
 
-    def remove_tx(self, item: MempoolItemInfo) -> None:
+    def remove_tx(self, item: MempoolItemInfo, in_block: bool = False) -> None:
         bucket_index = get_bucket_index(self.buckets, item.fee_per_cost * STORED_FEE_RATE_SCALE)
-        self.short_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
-        self.med_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
-        self.long_horizon.remove_tx(self.latest_seen_height, item, bucket_index)
+        for fee_stat in (self.short_horizon, self.med_horizon, self.long_horizon):
+            fee_stat.remove_tx(
+                latest_seen_height=self.latest_seen_height, item=item, bucket_index=bucket_index, in_block=in_block
+            )
 
     def estimate_fee_for_block(self, target_block: uint32) -> EstimateResult:
         return self.med_horizon.estimate_median_val(

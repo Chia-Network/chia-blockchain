@@ -207,3 +207,24 @@ def test_confirmation_counts_in_every_period() -> None:
             fee_tracker=fee_tracker, fee_stat=fee_stat, target_blocks=fee_stat.max_confirms
         )
         assert longest_target_fee_rate == pytest.approx(fee_rate)
+
+
+def test_confirmed_tx_is_no_longer_waiting() -> None:
+    """
+    Covers the scenario where mempool transactions get into the next block to
+    make sure they no longer count as waiting.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    # We need enough items so even the long horizon has an answer
+    transactions = 20
+    cost = 10_000_000
+    fee_rate = 42
+    items = [
+        MempoolItemInfo(cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0)) for _ in range(transactions)
+    ]
+    for item in items:
+        fee_tracker.add_tx(item=item)
+    fee_tracker.process_block(block_height=uint32(1), items=items)
+    for fee_stat in (fee_tracker.short_horizon, fee_tracker.med_horizon, fee_tracker.long_horizon):
+        next_block_fee_rate = horizon_fee_rate(fee_tracker=fee_tracker, fee_stat=fee_stat, target_blocks=1)
+        assert next_block_fee_rate == pytest.approx(fee_rate)
