@@ -199,7 +199,7 @@ def test_unknown_puzzle_behavior() -> None:
             raise NotImplementedError  # pragma: no cover
 
         @property
-        def program(self) -> Program:
+        def as_program(self) -> Program:
             raise NotImplementedError  # pragma: no cover
 
         @property
@@ -301,7 +301,7 @@ class ACSMember(MIPSComponentBase):
         raise NotImplementedError  # pragma: no cover
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         # (r (c (q . nonce) ACS_MEMBER_PH))
         return Program.to([6, [4, (1, self.nonce), ACS_MEMBER]])
 
@@ -318,7 +318,7 @@ class ACSDPuzValidator(MIPSComponentBase):
         raise NotImplementedError  # pragma: no cover
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         # (mod (dpuz . program) (a program conditions))
         return Program.to([2, 3, 2])
 
@@ -455,7 +455,7 @@ class ACSMemberValidator(MIPSComponentBase):
         raise NotImplementedError  # pragma: no cover
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         # (mod (conditions . program) (a program conditions))
         return Program.to([2, 3, 2])
 

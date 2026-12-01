@@ -70,7 +70,7 @@ class DefaultMetadataUpdater(PuzzleBase):
         _inner_puzzle_protocol_check: ClassVar[Puzzle] = cast("DefaultMetadataUpdater", None)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return NFT_METADATA_UPDATER
 
     @property
@@ -267,7 +267,7 @@ class MetadataLayer(PuzzleBase, Generic[_T_Puzzle, _T_MetadataUpdater]):
         return self.metadata.get_tree_hash()
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return NFT_STATE_LAYER_MOD.curry(
             NFT_STATE_LAYER_MOD_HASH, self.metadata, self.metadata_updater.tree_hash, self.inner_puzzle.program
         )
@@ -365,7 +365,7 @@ class DefaultTransferProgram(PuzzleBase):
         return SingletonStruct(launcher_id=self.self_launcher_id)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return NFT_TRANSFER_PROGRAM_DEFAULT.curry(
             self.singleton_struct.to_program(),
             self.royalty_address,
@@ -406,7 +406,7 @@ class OwnershipLayer(PuzzleBase, Generic[_T_Puzzle, _T_TransferProgram]):
     transfer_program: _T_TransferProgram
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return NFT_OWNERSHIP_LAYER.curry(
             NFT_OWNERSHIP_LAYER_HASH, self.current_owner, self.transfer_program.program, self.inner_puzzle.program
         )

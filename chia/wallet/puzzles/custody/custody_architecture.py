@@ -83,7 +83,7 @@ class UnknownMember(MIPSComponentBase):
         return self.puzzle_hint.memo
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         raise NotImplementedError("An unknown puzzle type cannot generate a puzzle reveal")  # pragma: no cover
 
     @property
@@ -142,7 +142,7 @@ class UnknownRestriction(MIPSComponentBase):
         return self.restriction_hint.memo
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         raise NotImplementedError("An unknown restriction type cannot generate a puzzle reveal")  # pragma: no cover
 
     @property
@@ -274,7 +274,7 @@ class MofN(MIPSComponentBase):
         raise NotImplementedError("PuzzleWithRestrictions handles MofN memos, this method should not be called")
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         if self.merkle_tree.nodes is not None and self.m == self.n:
             return NofN_MOD.curry([member.program for member in self.nodes])
         elif self.m > 1:
@@ -480,7 +480,7 @@ class PuzzleWithRestrictions(PuzzleBase):
         return replace(self, restrictions=new_restrictions, member=new_puzzle)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         inner_puzzle = self.member_with_nonce.program
 
         if len(self.restrictions) > 0:  # We optimize away the restriction layer when no restrictions are present

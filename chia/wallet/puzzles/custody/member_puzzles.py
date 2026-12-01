@@ -49,7 +49,7 @@ class BLSWithTaprootMember(MIPSComponentBase, Generic[_T_Puzzle]):
             return calculate_synthetic_public_key(self.public_key, self.hidden_puzzle.tree_hash)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return BLS_WITH_TAPROOT_MEMBER_MOD.curry(bytes(self.guaranteed_synthetic_key))
 
     def sign_with_synthetic_secret_key(self, original_secret_key: PrivateKey, message: bytes) -> G2Element:
@@ -121,7 +121,7 @@ class SingletonMember(MIPSComponentBase):
         return Program.to(0)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         singleton_struct = (self.singleton_mod_hash, (self.singleton_id, self.singleton_launcher_hash))
         return SINGLETON_MEMBER_MOD.curry(singleton_struct)
 
@@ -167,7 +167,7 @@ class FixedPuzzleMember(MIPSComponentBase):
         return Program.to(0)
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return FIXED_PUZZLE_MEMBER_MOD.curry(self.fixed_puzzle_hash)
 
     @classmethod

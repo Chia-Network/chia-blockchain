@@ -50,7 +50,7 @@ class ValidatorStackRestriction(MIPSComponentBase):
         return required_quoted_wrappers_hashes
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return ENFORCE_DPUZ_WRAPPERS.curry(QUOTED_ADD_DPUZ_WRAPPER_HASH, self.required_quoted_wrappers_hashes)
 
     @property

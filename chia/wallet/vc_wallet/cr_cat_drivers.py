@@ -121,11 +121,8 @@ class ProofsChecker(PuzzleBase, Streamable):
 
     flags: list[str]
 
-    def as_program(self) -> Program:
-        return self.program
-
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         def byte_sort_flags(f1: str, f2: str) -> int:
             return 1 if Program.to([10, (1, f1), (1, f2)]).run([]) == Program.NIL else -1
 
@@ -171,7 +168,7 @@ class CredentialRestrictionLayer(PuzzleBase, Generic[_T_Puzzle]):
     inner_puzzle: _T_Puzzle
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         first_curry = CREDENTIAL_RESTRICTION.curry(
             CREDENTIAL_STRUCT,
             self.authorized_providers,
@@ -295,7 +292,7 @@ class PendingApprovalPuzzle(PuzzleBase):
     amount: uint64
 
     @property
-    def program(self) -> Program:
+    def as_program(self) -> Program:
         return PENDING_VC_ANNOUNCEMENT.curry(
             ACSSolution(
                 conditions=[
