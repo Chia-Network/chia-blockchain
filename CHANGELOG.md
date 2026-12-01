@@ -23,7 +23,7 @@ for setuptools_scm/PEP 440 reasons.
 
 ### Fixed
 
-- Fail cleanly on oversized XCH amounts in CLI commands
+- Fail cleanly on oversized XCH amounts in CLI commands (thanks @A-G0D)
 - Allow wallets to send `request_transaction` without being disconnected
 - Allow `get_coin_records_by_names` to return partial results when `allow_missing` is set, reporting unknown coins in `missing_coins`
 - Fix PATH for container install tests with OCI images
