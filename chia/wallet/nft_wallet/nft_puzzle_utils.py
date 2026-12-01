@@ -38,6 +38,9 @@ from chia.wallet.singleton import (
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.curry_and_treehash import calculate_hash_of_quoted_mod_hash, curry_and_treehash
 
+if TYPE_CHECKING:
+    from chia.wallet.nft_wallet.uncurry_nft import UncurriedNFT
+
 log = logging.getLogger(__name__)
 
 NFT_STATE_LAYER_MOD = Program.from_bytes(NFT_STATE_LAYER)
@@ -55,9 +58,6 @@ HASH_OF_TRANSFER_PROGRAM_QUOTED_MOD_HASH = calculate_hash_of_quoted_mod_hash(
     NFT_TRANSFER_PROGRAM_DEFAULT.get_tree_hash()
 )
 INTERMEDIATE_LAUNCHER_MOD = Program.from_bytes(NFT_INTERMEDIATE_LAUNCHER)
-
-# Imported after NFT constants so uncurry_nft can safely import those constants.
-from chia.wallet.nft_wallet.uncurry_nft import UncurriedNFT  # ruff: ignore[module-import-not-at-top-of-file]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -486,6 +486,8 @@ async def get_nft_info_from_puzzle(nft_coin_info: NFTCoinInfo, config: dict[str,
     :param ignore_size_limit Ignore the off-chain metadata loading size limit
     :return: NFTInfo
     """
+    from chia.wallet.nft_wallet.uncurry_nft import UncurriedNFT
+
     uncurried_nft: UncurriedNFT | None = UncurriedNFT.uncurry(*nft_coin_info.full_puzzle.uncurry())
     assert uncurried_nft is not None
     data_uris: list[str] = []
