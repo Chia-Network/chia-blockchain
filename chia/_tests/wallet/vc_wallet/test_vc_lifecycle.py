@@ -25,6 +25,7 @@ from chia.wallet.puzzles.puzzle_drivers import (
     UnknownPuzzle,
     UnknownSolution,
 )
+from chia.wallet.puzzles.singleton_drivers import SingletonCorePuzzles
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
     launch_conditions_and_coinsol,
     puzzle_for_singleton,
@@ -53,7 +54,6 @@ from chia.wallet.vc_wallet.vc_drivers import (
     VCLineageProof,
     VerifiedCredential,
     VerifiedCredentialInnerPuzzle,
-    create_did_tp,
 )
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 
@@ -227,7 +227,7 @@ async def test_covenant_layer(cost_logger: CostLogger) -> None:
 
 
 @pytest.mark.anyio
-async def test_did_tp(cost_logger: CostLogger) -> None:
+async def test_did_tp(cost_logger: CostLogger, monkeypatch: pytest.MonkeyPatch) -> None:
     async with sim_and_client() as (sim, client):
         # Make a mock exigent metadata layer
         # Prepends new metadata and new transfer program as REMARK condition to conditions of TP
@@ -237,10 +237,19 @@ async def test_did_tp(cost_logger: CostLogger) -> None:
             "ff02ffff01ff04ffff04ffff0101ffff04ff02ffff04ff05ff80808080ff0b80ffff02ff05ffff04ff02ffff04ff80ffff04ff0bff808080808080"
         )
         # Create it with mock singleton info
-        transfer_program_puzzle = create_did_tp(MOCK_SINGLETON_MOD_HASH, MOCK_LAUNCHER_HASH)
-        assert (
-            DidTransferProgram.match(unknown_puzzle=UnknownPuzzle(known_program=transfer_program_puzzle))
-            == DidTransferProgram()
+        monkeypatch.setattr(
+            DidTransferProgram,
+            "singleton_puzzles",
+            SingletonCorePuzzles(
+                singleton_mod=MOCK_SINGLETON_MOD,
+                singleton_mod_hash_pre_computed=None,
+                singleton_launcher_hash_pre_computed=MOCK_LAUNCHER_HASH,
+            ),
+        )
+        transfer_program = DidTransferProgram()
+        transfer_program_puzzle = transfer_program.program
+        assert DidTransferProgram.match(unknown_puzzle=UnknownPuzzle(known_program=transfer_program_puzzle)) == (
+            transfer_program
         )
         eml_puzzle: Program = MOCK_OWNERSHIP_LAYER.curry((MOCK_LAUNCHER_ID, None), transfer_program_puzzle)
 
