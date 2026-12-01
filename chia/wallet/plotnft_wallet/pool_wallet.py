@@ -9,8 +9,14 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64, uint128
 from typing_extensions import Unpack
 
-from chia.pools.pool_config import PoolingShareState
-from chia.pools.pool_puzzles import (
+from chia.protocols.pool_protocol import POOL_PROTOCOL_VERSION
+from chia.server.ws_connection import WSChiaConnection
+from chia.types.blockchain_format.coin import Coin
+from chia.types.blockchain_format.program import Program
+from chia.types.coin_spend import make_spend
+from chia.wallet.conditions import AssertCoinAnnouncement, Condition
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
+from chia.wallet.plotnft_wallet.pool_puzzles import (
     create_absorb_spend,
     create_full_puzzle,
     create_pooling_inner_puzzle,
@@ -26,7 +32,7 @@ from chia.pools.pool_puzzles import (
     uncurry_pool_member_inner_puzzle,
     uncurry_pool_waitingroom_inner_puzzle,
 )
-from chia.pools.pool_wallet_info import (
+from chia.wallet.plotnft_wallet.pool_wallet_info import (
     FARMING_TO_POOL,
     LEAVING_POOL,
     SELF_POOLING,
@@ -35,12 +41,6 @@ from chia.pools.pool_wallet_info import (
     PoolWalletInfo,
     create_pool_state,
 )
-from chia.protocols.pool_protocol import POOL_PROTOCOL_VERSION
-from chia.server.ws_connection import WSChiaConnection
-from chia.types.blockchain_format.coin import Coin
-from chia.types.blockchain_format.program import Program
-from chia.types.coin_spend import make_spend
-from chia.wallet.conditions import AssertCoinAnnouncement, Condition
 from chia.wallet.puzzles.singleton_top_layer import SINGLETON_LAUNCHER
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.util.compute_additions import compute_additions

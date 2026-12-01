@@ -24,8 +24,6 @@ from chia.cmds.cmds_util import (
 from chia.cmds.param_types import CliAddress
 from chia.cmds.wallet_funcs import print_balance, wallet_coin_unit
 from chia.farmer.farmer_rpc_client import FarmerRpcClient
-from chia.pools.pool_config import PoolingShareState
-from chia.pools.pool_wallet_info import NewPoolWalletInitialTargetState, PoolSingletonState, PoolWalletInfo
 from chia.rpc.rpc_client import ResponseFailureError
 from chia.server.server import ssl_context_for_root
 from chia.ssl.create_ssl import get_mozilla_ca_crt
@@ -33,6 +31,12 @@ from chia.types.blockchain_format.program import Program
 from chia.util.bech32m import encode_puzzle_hash
 from chia.util.default_root import DEFAULT_ROOT_PATH
 from chia.util.errors import CliRpcConnectionError
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
+from chia.wallet.plotnft_wallet.pool_wallet_info import (
+    NewPoolWalletInitialTargetState,
+    PoolSingletonState,
+    PoolWalletInfo,
+)
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
 from chia.wallet.util.wallet_types import WalletType

@@ -7,8 +7,8 @@ import pytest
 from chia_rs import G1Element
 from chia_rs.sized_bytes import bytes32
 
-from chia.pools.pool_config import PoolingShareState, perform_migration_from_old_config
 from chia.util.config import create_default_chia_config, load_config, save_config
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState, perform_migration_from_old_config
 
 
 def test_pool_config(tmp_path: Path) -> None:

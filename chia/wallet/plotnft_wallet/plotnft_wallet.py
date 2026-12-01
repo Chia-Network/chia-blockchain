@@ -10,13 +10,13 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64, uint128
 from typing_extensions import Unpack
 
-from chia.pools.plotnft_drivers import GetNextPlotNFTError, PlotNFT, PoolConfig, PoolReward, UserConfig
-from chia.pools.pool_config import PoolingShareState
-from chia.pools.pool_wallet_info import PoolSingletonState, PoolState, PoolWalletInfo
 from chia.server.ws_connection import WSChiaConnection
 from chia.types.blockchain_format.program import Program
 from chia.wallet.conditions import AssertCoinAnnouncement, Condition, CreateCoin, CreateCoinAnnouncement, Remark
 from chia.wallet.derive_keys import master_pk_to_wallet_pk_unhardened
+from chia.wallet.plotnft_wallet.plotnft_drivers import GetNextPlotNFTError, PlotNFT, PoolConfig, PoolReward, UserConfig
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
+from chia.wallet.plotnft_wallet.pool_wallet_info import PoolSingletonState, PoolState, PoolWalletInfo
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import puzzle_hash_for_synthetic_public_key
 from chia.wallet.puzzles.puzzle_drivers import (
     DelegatedPuzzleAndSolution,

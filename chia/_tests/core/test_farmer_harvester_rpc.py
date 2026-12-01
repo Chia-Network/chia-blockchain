@@ -35,7 +35,6 @@ from chia.farmer.farmer_rpc_client import FarmerRpcClient
 from chia.farmer.farmer_service import FarmerService
 from chia.harvester.harvester_service import HarvesterService
 from chia.plot_sync.receiver import Receiver, get_list_or_len
-from chia.pools.pool_config import PoolingShareState
 from chia.protocols import farmer_protocol
 from chia.protocols.harvester_protocol import Plot, Plot3
 from chia.rpc.rpc_client import ResponseFailureError
@@ -46,6 +45,7 @@ from chia.util.config import load_config, lock_and_load_config
 from chia.util.harvester_config import add_plot_directory
 from chia.util.hash import std_hash
 from chia.wallet.derive_keys import master_sk_to_wallet_sk, master_sk_to_wallet_sk_unhardened
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import puzzle_hash_for_pk
 
 log = logging.getLogger(__name__)

@@ -11,7 +11,6 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint16, uint32, uint64
 
 from chia.data_layer.singleton_record import SingletonRecord
-from chia.pools.pool_wallet_info import NewPoolWalletInitialTargetState, PoolWalletInfo
 from chia.types.blockchain_format.coin import coin_as_list
 from chia.types.blockchain_format.program import Program
 from chia.types.signing_mode import SigningMode
@@ -29,6 +28,7 @@ from chia.wallet.conditions import (
 from chia.wallet.db_wallet.data_layer_wallet import DataLayerSummary, Mirror
 from chia.wallet.nft_wallet.nft_info import NFTInfo
 from chia.wallet.notification_store import Notification
+from chia.wallet.plotnft_wallet.pool_wallet_info import NewPoolWalletInitialTargetState, PoolWalletInfo
 from chia.wallet.puzzle_drivers import PuzzleInfo, Solver
 from chia.wallet.puzzles.clawback.metadata import ClawbackMetadata
 from chia.wallet.signer_protocol import (

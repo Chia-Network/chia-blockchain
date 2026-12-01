@@ -11,14 +11,6 @@ from chia_rs.sized_ints import uint32, uint64
 
 from chia._tests.clvm.test_puzzles import secret_exponent_for_index
 from chia._tests.util.spend_sim import CostLogger, SimClient, SpendSim, sim_and_client
-from chia.pools.plotnft_drivers import (
-    GetNextPlotNFTError,
-    PlotNFT,
-    PlotNFTInnerPuzzle,
-    PoolConfig,
-    PoolReward,
-    UserConfig,
-)
 from chia.types.blockchain_format.program import Program, run
 from chia.types.coin_spend import make_spend
 from chia.types.mempool_inclusion_status import MempoolInclusionStatus
@@ -33,6 +25,14 @@ from chia.wallet.conditions import (
     parse_conditions_non_consensus,
 )
 from chia.wallet.lineage_proof import LineageProof
+from chia.wallet.plotnft_wallet.plotnft_drivers import (
+    GetNextPlotNFTError,
+    PlotNFT,
+    PlotNFTInnerPuzzle,
+    PoolConfig,
+    PoolReward,
+    UserConfig,
+)
 from chia.wallet.puzzles.custody.custody_architecture import (
     MemberHint,
     MofN,

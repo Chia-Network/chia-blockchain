@@ -30,7 +30,6 @@ from chia.farmer.farmer import (
 )
 from chia.farmer.farmer_service import FarmerService
 from chia.harvester.harvester_service import HarvesterService
-from chia.pools.pool_config import PoolingShareState
 from chia.protocols import farmer_protocol, harvester_protocol, pool_protocol
 from chia.protocols.harvester_protocol import NewProofOfSpace, RespondSignatures
 from chia.protocols.pool_protocol import (
@@ -50,6 +49,7 @@ from chia.types.blockchain_format.proof_of_space import (
 )
 from chia.util.hash import std_hash
 from chia.wallet.derive_keys import master_sk_to_singleton_owner_sk, master_sk_to_wallet_sk_unhardened
+from chia.wallet.plotnft_wallet.pool_config import PoolingShareState
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
     DEFAULT_HIDDEN_PUZZLE_HASH,
     calculate_synthetic_secret_key,
