@@ -59,7 +59,7 @@ from chia.wallet.vc_wallet.cr_cat_drivers import (
     CRCAT,
     PendingApprovalPuzzle,
 )
-from chia.wallet.vc_wallet.vc_drivers import match_revocation_layer
+from chia.wallet.vc_wallet.vc_drivers import RevocationLayer
 from chia.wallet.wallet import Wallet
 from chia.wallet.wallet_action_scope import ParentAbsorb, WalletActionScope
 from chia.wallet.wallet_coin_record import WalletCoinRecord
@@ -476,7 +476,9 @@ class CATWallet:
                 uncurried_puzzle_reveal = uncurry_puzzle(coin_spend.puzzle_reveal)
                 if uncurried_puzzle_reveal.mod != CAT_MOD:
                     return None
-                revocation_layer_match = match_revocation_layer(uncurry_puzzle(uncurried_puzzle_reveal.args.at("rrf")))
+                revocation_layer_match = RevocationLayer.match(
+                    unknown_puzzle=UnknownPuzzle(known_program=uncurried_puzzle_reveal.args.at("rrf"))
+                )
                 if revocation_layer_match is not None:
                     wallet_type = RCATWallet
                 else:
@@ -565,12 +567,12 @@ class CATWallet:
                         proofs_checker=crcat.inner_puzzle.proofs_checker,
                     )
                 elif wallet_type is RCATWallet:
+                    assert revocation_layer_match is not None
                     cat_wallet = await RCATWallet.get_or_create_wallet_for_cat(
                         wallet_state_manager,
                         wallet_state_manager.main_wallet,
                         parent_data.tail_program_hash,
-                        # too complicated for mypy but semantics guarantee this not to be None
-                        hidden_puzzle_hash=revocation_layer_match[0],  # type: ignore[index]
+                        hidden_puzzle_hash=revocation_layer_match.hidden_puzzle.tree_hash,
                     )
                 else:
                     cat_wallet = await CATWallet.get_or_create_wallet_for_cat(
