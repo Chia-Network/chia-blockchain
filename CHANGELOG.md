@@ -12,7 +12,7 @@ for setuptools_scm/PEP 440 reasons.
 
 ### Changed
 
-- Add a farmer-side minimum block fee policy (`minimum_block_fee_per_cost`), defaulting to 5 mojos per cost and expiring 2027-11-03
+- Add a farmer-side minimum block fee policy (`minimum_block_fee_per_cost`), defaulting to 4 mojos per cost and expiring 2027-11-03
 - Make fee estimation respect the minimum block fee per cost
 - Validate weight proofs on the `PriorityThreadPoolExecutor` instead of per-request process pools
 - Improve logging of SQLite errors
