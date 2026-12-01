@@ -134,14 +134,18 @@ class FeeStat:  # TxConfirmStats
         if blocks_to_confirm < 1:
             raise ValueError("tx_confirmed called with < 1 block to confirm")
 
-        # convert from number of blocks to number of periods
+        # The transaction waited `blocks_to_confirm` blocks before it got
+        # confirmed, which is `periods_to_confirm` periods.
         periods_to_confirm = int((blocks_to_confirm + self.scale - 1) / self.scale)
 
         fee_rate = item.fee_per_cost * STORED_FEE_RATE_SCALE
         bucket_index = get_bucket_index(self.buckets, fee_rate)
 
-        for i in range(periods_to_confirm, len(self.confirmed_average) + 1):
-            self.confirmed_average[i - 1][bucket_index] += 1
+        # A transaction that took 2 periods to confirm also counts as confirmed
+        # within 3 periods, 4 periods and so on.
+        first_period_index = periods_to_confirm - 1
+        for confirmed_within in self.confirmed_average[first_period_index:]:
+            confirmed_within[bucket_index] += 1
 
         self.tx_ct_avg[bucket_index] += 1
         self.m_fee_rate_avg[bucket_index] += fee_rate
