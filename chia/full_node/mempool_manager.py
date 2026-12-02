@@ -620,10 +620,10 @@ class MempoolManager:
         finally:
             self._worker_queue_size -= 1
 
-        if sbc.num_atoms > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
+        if sbc.peak_atoms > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
             raise ValueError("too many atoms")
 
-        if sbc.num_pairs > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
+        if sbc.peak_pairs > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
             raise ValueError("too many pairs")
 
         if spend_bundle_id is None:

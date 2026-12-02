@@ -458,6 +458,8 @@ def make_test_conds(
         num_atoms,
         num_pairs,
         0,
+        num_atoms,
+        num_pairs,
     )
 
 
