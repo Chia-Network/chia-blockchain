@@ -103,13 +103,16 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # Dependabot pull requests on a private repo skip the test matrix. The public repo
+  # opens and tests the same updates, and they reach the private repo when it syncs.
   configure:
     name: Configure matrix
     needs: public-sync
     if: |
       !cancelled() &&
       (needs.public-sync.result == 'skipped' || needs.public-sync.result == 'failure' || needs.public-sync.outputs.skip != 'true') &&
-      (github.event_name != 'schedule' || github.event.repository.visibility != 'private')
+      (github.event_name != 'schedule' || github.event.repository.visibility != 'private') &&
+      !(github.event.repository.visibility == 'private' && github.event.pull_request.user.login == 'dependabot[bot]')
     runs-on: ${{ github.repository_owner == 'Chia-Network' && github.event.repository.visibility == 'private' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     steps:
       - name: Checkout code
