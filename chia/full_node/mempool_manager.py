@@ -1009,8 +1009,8 @@ class MempoolManager:
         assert new_peak.timestamp is not None
         self.fee_estimator.new_block_height(new_peak.height)
         included_items: list[MempoolItemInfo] = []
-        # For fee estimation, tracks the items that left the mempool without
-        # getting into the block.
+        # For fee estimation, tracks the items this new peak removes from the
+        # mempool without them getting into its block.
         evicted_items: list[MempoolItemInfo] = []
         new_peak_start = time.monotonic()
 

@@ -423,8 +423,8 @@ class FeeTracker:
     first_recorded_height: uint32
     fee_store: FeeStore
     buckets: list[float]
-    # Map of names of mempool items we're tracking to the latest seen height
-    # when they entered the mempool.
+    # Map of names of mempool items we're tracking to the height we counted
+    # them at, which is our `latest_seen_height` when we added them.
     tracked_items: dict[bytes32, uint32]
 
     def __init__(self, fee_store: FeeStore):
