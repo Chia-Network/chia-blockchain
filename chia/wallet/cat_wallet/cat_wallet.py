@@ -59,7 +59,7 @@ from chia.wallet.vc_wallet.cr_cat_drivers import (
     CRCAT,
     PendingApprovalPuzzle,
 )
-from chia.wallet.vc_wallet.vc_drivers import match_revocation_layer
+from chia.wallet.vc_wallet.vc_drivers import RevocationLayer
 from chia.wallet.wallet import Wallet
 from chia.wallet.wallet_action_scope import ParentAbsorb, WalletActionScope
 from chia.wallet.wallet_coin_record import WalletCoinRecord
@@ -473,10 +473,12 @@ class CATWallet:
             crcat = None
             if cat_puzzle.get_tree_hash() != coin_state.coin.puzzle_hash:
                 # Check if it is a special type of CAT
-                uncurried_puzzle_reveal = uncurry_puzzle(coin_spend.puzzle_reveal)
-                if uncurried_puzzle_reveal.mod != CAT_MOD:
+                uncurried_puzzle_reveal = UnknownPuzzle(known_program=coin_spend.puzzle_reveal)
+                if uncurried_puzzle_reveal.mod != CAT_MOD or uncurried_puzzle_reveal.curried_args is None:
                     return None
-                revocation_layer_match = match_revocation_layer(uncurry_puzzle(uncurried_puzzle_reveal.args.at("rrf")))
+                revocation_layer_match = RevocationLayer.match(
+                    unknown_puzzle=UnknownPuzzle(known_program=uncurried_puzzle_reveal.curried_args[2])
+                )
                 if revocation_layer_match is not None:
                     wallet_type = RCATWallet
                 else:
@@ -538,7 +540,7 @@ class CATWallet:
                             success = await RCATWallet.convert_to_revocable(
                                 found_cat_wallet,
                                 # too complicated for mypy but semantics guarantee this not to be None
-                                hidden_puzzle_hash=revocation_layer_match[0],  # type: ignore[index]
+                                hidden_puzzle_hash=revocation_layer_match.hidden_puzzle.tree_hash,  # type: ignore[union-attr]
                             )
                             if success:
                                 async with sync_scope.use() as interface:
@@ -570,7 +572,7 @@ class CATWallet:
                         wallet_state_manager.main_wallet,
                         parent_data.tail_program_hash,
                         # too complicated for mypy but semantics guarantee this not to be None
-                        hidden_puzzle_hash=revocation_layer_match[0],  # type: ignore[index]
+                        hidden_puzzle_hash=revocation_layer_match.hidden_puzzle.tree_hash,  # type: ignore[union-attr]
                     )
                 else:
                     cat_wallet = await CATWallet.get_or_create_wallet_for_cat(

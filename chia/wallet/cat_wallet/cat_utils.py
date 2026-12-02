@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar, cast
+from typing import ClassVar, Generic, TypeVar
 
 from chia_puzzles_py.programs import CAT_PUZZLE, CAT_PUZZLE_HASH
 from chia_rs import G2Element
@@ -16,7 +15,6 @@ from chia.types.condition_opcodes import ConditionOpcode
 from chia.wallet.conditions import Condition, CreateCoin, parse_conditions_non_consensus
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.puzzles.puzzle_drivers import (
-    OuterPuzzle,
     Puzzle,
     PuzzleBase,
     Solution,
@@ -66,9 +64,6 @@ _T_Puzzle = TypeVar("_T_Puzzle", bound=Puzzle)
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CATPuzzle(PuzzleBase, Generic[_T_Puzzle]):
-    if TYPE_CHECKING:
-        _outer_puzzle_protocol_check: ClassVar[OuterPuzzle[Puzzle]] = cast("CATPuzzle[_T_Puzzle]", None)
-
     tail_hash: bytes32
     inner_puzzle: _T_Puzzle
     cat_puzzles: ClassVar[CATCorePuzzles] = CATCorePuzzles()
@@ -243,32 +238,3 @@ def unsigned_spend_bundle_for_spendable_cats(
         coin_spends.append(coin_spend)
 
     return WalletSpendBundle(coin_spends, G2Element())
-
-
-def match_cat_puzzle(puzzle: UnknownPuzzle) -> Iterator[Program] | None:
-    """Legacy helper kept for callers not yet migrated to CATPuzzle.match."""
-    matched = CATPuzzle.match(unknown_puzzle=puzzle)
-    if matched is None:
-        return None
-    return iter(
-        (Program.to(matched.cat_puzzles.cat_mod_hash), Program.to(matched.tail_hash), matched.inner_puzzle.program)
-    )
-
-
-def construct_cat_puzzle(
-    mod_code: Program,
-    limitations_program_hash: bytes32,
-    inner_puzzle_or_hash: Program | bytes32,
-    mod_code_hash: bytes32 | None = None,
-) -> Program:
-    """Legacy helper kept for callers not yet migrated to CATPuzzle."""
-    if mod_code_hash is None:
-        mod_code_hash = mod_code.get_tree_hash()
-    return mod_code.curry(mod_code_hash, limitations_program_hash, inner_puzzle_or_hash)
-
-
-def get_innerpuzzle_from_puzzle(puzzle: Program) -> Program:
-    matched = CATPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=puzzle))
-    if matched is None:
-        raise ValueError("Not a CAT puzzle")
-    return matched.inner_puzzle.program

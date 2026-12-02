@@ -38,7 +38,6 @@ from chia.wallet.conditions import (
 from chia.wallet.lineage_proof import LineageProof, LineageProofField
 from chia.wallet.puzzles.puzzle_drivers import (
     ACSSolution,
-    OuterPuzzle,
     P2Conditions,
     Puzzle,
     PuzzleBase,
@@ -161,11 +160,6 @@ _T_Puzzle = TypeVar("_T_Puzzle", bound=Puzzle)
 
 @dataclass(frozen=True, kw_only=True)
 class CredentialRestrictionLayer(PuzzleBase, Generic[_T_Puzzle]):
-    if TYPE_CHECKING:
-        _outer_puzzle_protocol_check: ClassVar[OuterPuzzle[Puzzle]] = cast(
-            "CredentialRestrictionLayer[_T_Puzzle]", None
-        )
-
     authorized_providers: list[bytes32]
     proofs_checker: ProofsChecker
     inner_puzzle: _T_Puzzle
@@ -318,10 +312,6 @@ class PendingApprovalPuzzle(PuzzleBase):
         if not isinstance(create_coin, CreateCoin):
             return None
         return PendingApprovalPuzzle(target_puzzle_hash=create_coin.puzzle_hash, amount=create_coin.amount)
-
-
-def construct_pending_approval_state(puzzle_hash: bytes32, amount: uint64) -> Program:
-    return PendingApprovalPuzzle(target_puzzle_hash=puzzle_hash, amount=amount).program
 
 
 @dataclass(frozen=True, kw_only=True)

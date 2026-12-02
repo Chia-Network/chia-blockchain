@@ -21,7 +21,6 @@ from chia.wallet.vc_wallet.cr_cat_drivers import (
     CredentialRestrictionLayerSolution,
     PendingApprovalPuzzle,
     ProofsChecker,
-    construct_pending_approval_state,
 )
 
 
@@ -69,10 +68,6 @@ def test_proofs_checker_and_pending_approval_match_failures() -> None:
         )
     )
     assert matched == PendingApprovalPuzzle(target_puzzle_hash=bytes32.zeros, amount=uint64(1))
-    assert (
-        construct_pending_approval_state(bytes32.zeros, uint64(1))
-        == PendingApprovalPuzzle(target_puzzle_hash=bytes32.zeros, amount=uint64(1)).program
-    )
 
 
 def test_credential_restriction_match_failures() -> None:
