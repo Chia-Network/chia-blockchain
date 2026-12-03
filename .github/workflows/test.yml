@@ -141,9 +141,32 @@ jobs:
             || 'main'
           }} >> "$GITHUB_OUTPUT"
 
+      # On the private repo, pull requests run macOS tests only when they carry the
+      # "run macOS tests" label. Merges and every public run keep macOS. The label is
+      # read here rather than from the event payload, so adding it and choosing
+      # "Re-run all jobs" picks it up.
+      - name: Decide whether to run macOS tests
+        id: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_PR: ${{ github.event.repository.visibility == 'private' && github.event_name == 'pull_request' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MACOS_LABEL: run macOS tests
+        run: |
+          run=true
+          if [ "${PRIVATE_PR}" = "true" ]; then
+            labels=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name')
+            if ! printf '%s\n' "${labels}" | grep -qxF "${MACOS_LABEL}"; then
+              run=false
+              echo "macOS tests skipped: add the '${MACOS_LABEL}' label and re-run all jobs to include them."
+            fi
+          fi
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
     outputs:
       configuration: ${{ steps.configure.outputs.configuration }}
       matrix_mode: ${{ steps.configure.outputs.matrix_mode }}
+      run-macos: ${{ steps.macos.outputs.run }}
 
   macos-intel:
     # !cancelled() drops the default success() check. That check is false when
@@ -171,7 +194,8 @@ jobs:
     if: |
       !cancelled() &&
       needs.configure.result == 'success' &&
-      (github.event_name != 'workflow_dispatch' || inputs.run-macos-arm)
+      (github.event_name != 'workflow_dispatch' || inputs.run-macos-arm) &&
+      needs.configure.outputs.run-macos == 'true'
     uses: ./.github/workflows/test-single.yml
     needs: configure
     with:
@@ -276,7 +300,7 @@ jobs:
         id: alls-green
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ github.event.repository.visibility == 'private' && 'macos-intel,ubuntu-arm' || '[]' }}
+          allowed-skips: ${{ github.event.repository.visibility == 'private' && 'macos-intel,macos-arm,ubuntu-arm' || '[]' }}
 
       - uses: actions/checkout@v7
         with:
