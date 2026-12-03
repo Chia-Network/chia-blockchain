@@ -110,7 +110,6 @@ from chia.wallet.trading.offer import Offer, OfferSummary
 from chia.wallet.trading.trade_status import TradeStatus
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.transaction_sorting import SortKey
-from chia.wallet.uncurried_puzzle import uncurry_puzzle
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.blind_signer_tl import BLIND_SIGNER_TRANSLATION
 from chia.wallet.util.clvm_streamable import byte_deserialize_clvm_streamable
@@ -1440,7 +1439,7 @@ async def test_cat_endpoints(wallet_environments: WalletTestFramework, wallet_ty
 
     spend_bundle = tx_res.transaction.spend_bundle
     assert spend_bundle is not None
-    assert uncurry_puzzle(spend_bundle.coin_spends[0].puzzle_reveal).mod == CATCorePuzzles().cat_mod
+    assert UnknownPuzzle(known_program=spend_bundle.coin_spends[0].puzzle_reveal).mod == CATCorePuzzles().cat_mod
 
     await wallet_environments.process_pending_states(
         [
