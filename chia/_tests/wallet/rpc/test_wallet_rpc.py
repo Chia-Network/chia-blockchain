@@ -84,12 +84,13 @@ from chia.util.db_wrapper import DBWrapper2
 from chia.util.hash import std_hash
 from chia.util.streamable import Streamable, streamable
 from chia.wallet.cat_wallet.cat_constants import DEFAULT_CATS
-from chia.wallet.cat_wallet.cat_utils import CATCorePuzzles, CATPuzzle
+from chia.wallet.cat_wallet.cat_utils import CATCorePuzzles, CATPuzzle, TAILCondition
 from chia.wallet.cat_wallet.cat_wallet import CATWallet
 from chia.wallet.cat_wallet.r_cat_wallet import RCATWallet
 from chia.wallet.conditions import (
     ConditionValidTimes,
     ConditionValidTimesAbsolute,
+    CreateCoin,
     CreateCoinAnnouncement,
     CreatePuzzleAnnouncement,
     Remark,
@@ -102,14 +103,13 @@ from chia.wallet.nft_wallet.nft_wallet import NFTWallet
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.clawback.metadata import ClawbackMetadata
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import puzzle_hash_for_pk
-from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle
+from chia.wallet.puzzles.puzzle_drivers import ACSSolution, UnknownPuzzle, UnknownSolution
 from chia.wallet.signer_protocol import UnsignedTransaction
 from chia.wallet.trade_record import TradeRecord
 from chia.wallet.trading.offer import Offer, OfferSummary
 from chia.wallet.trading.trade_status import TradeStatus
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.transaction_sorting import SortKey
-from chia.wallet.uncurried_puzzle import uncurry_puzzle
 from chia.wallet.util.address_type import AddressType
 from chia.wallet.util.blind_signer_tl import BLIND_SIGNER_TRANSLATION
 from chia.wallet.util.clvm_streamable import byte_deserialize_clvm_streamable
@@ -1439,7 +1439,7 @@ async def test_cat_endpoints(wallet_environments: WalletTestFramework, wallet_ty
 
     spend_bundle = tx_res.transaction.spend_bundle
     assert spend_bundle is not None
-    assert uncurry_puzzle(spend_bundle.coin_spends[0].puzzle_reveal).mod == CATCorePuzzles().cat_mod
+    assert UnknownPuzzle(known_program=spend_bundle.coin_spends[0].puzzle_reveal).mod == CATCorePuzzles().cat_mod
 
     await wallet_environments.process_pending_states(
         [
@@ -3944,7 +3944,15 @@ async def test_cat_spend_run_tail(wallet_environments: WalletTestFramework) -> N
                 cat_puzzle,
                 Program.to(
                     [
-                        Program.to([[51, our_ph, tx_amount, [our_ph]], [51, None, -113, None, None]]),
+                        ACSSolution(
+                            conditions=[
+                                CreateCoin(our_ph, tx_amount, [our_ph]),
+                                TAILCondition(
+                                    puzzle=UnknownPuzzle(known_program=Program.NIL),
+                                    solution=UnknownSolution(program=Program.NIL),
+                                ),
+                            ]
+                        ).program,
                         None,
                         cat_coin.name(),
                         coin_as_list(cat_coin),
@@ -5154,6 +5162,26 @@ def test_create_new_wallet_post_init() -> None:
         match=re.escape('"did_id" is only a valid argument for NFT wallets'),
     ):
         CreateNewWallet(wallet_type=CreateNewWalletType.POOL_WALLET, did_id="foo")
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape('Invalid "plotnft_version" specified'),
+    ):
+        CreateNewWallet(
+            wallet_type=CreateNewWalletType.POOL_WALLET,
+            initial_target_state=NewPoolWalletInitialTargetState("SELF_POOLING"),
+            plotnft_version=uint8(0),
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape('Invalid "plotnft_version" specified'),
+    ):
+        CreateNewWallet(
+            wallet_type=CreateNewWalletType.POOL_WALLET,
+            initial_target_state=NewPoolWalletInitialTargetState("SELF_POOLING"),
+            plotnft_version=uint8(3),
+        )
 
     with pytest.raises(
         ValueError,

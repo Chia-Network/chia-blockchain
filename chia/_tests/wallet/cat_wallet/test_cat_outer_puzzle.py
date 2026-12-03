@@ -12,12 +12,11 @@ from chia.wallet.cat_wallet.cat_utils import (
     CAT_MOD,
     CATCorePuzzles,
     CATPuzzle,
-    construct_cat_puzzle,
-    get_innerpuzzle_from_puzzle,
 )
+from chia.wallet.conditions import CreateCoin
 from chia.wallet.outer_puzzles import construct_puzzle, get_inner_puzzle, get_inner_solution, match_puzzle, solve_puzzle
 from chia.wallet.puzzle_drivers import PuzzleInfo, Solver
-from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle
+from chia.wallet.puzzles.puzzle_drivers import ACSSolution, UnknownPuzzle
 from chia.wallet.util.curry_and_treehash import calculate_hash_of_quoted_mod_hash
 
 
@@ -25,18 +24,6 @@ def test_cat_core_puzzles_computed_hashes() -> None:
     puzzles = CATCorePuzzles(cat_mod_hash_pre_computed=None, hash_of_quoted_mod_hash_pre_computed=None)
     assert puzzles.cat_mod_hash == CAT_MOD.get_tree_hash()
     assert puzzles.hash_of_quoted_mod_hash == calculate_hash_of_quoted_mod_hash(puzzles.cat_mod_hash)
-
-
-def test_legacy_cat_helpers() -> None:
-    ACS = Program.to(1)
-    tail = bytes32.zeros
-    mod_hash = CAT_MOD.get_tree_hash()
-    cat_puzzle = construct_cat_puzzle(CAT_MOD, tail, ACS)
-    assert cat_puzzle == CAT_MOD.curry(mod_hash, tail, ACS)
-    assert construct_cat_puzzle(CAT_MOD, tail, ACS, mod_hash) == cat_puzzle
-    assert get_innerpuzzle_from_puzzle(cat_puzzle) == ACS
-    with pytest.raises(ValueError, match="Not a CAT puzzle"):
-        get_innerpuzzle_from_puzzle(ACS)
 
 
 def test_cat_outer_puzzle() -> None:
@@ -68,7 +55,7 @@ def test_cat_outer_puzzle() -> None:
         + uint64(child_coin.amount).stream_to_bytes().hex()
     )
     parent_spend_as_hex: str = "0x" + bytes(parent_spend).hex()
-    inner_solution = Program.to([[51, ACS.get_tree_hash(), 100]])
+    inner_solution = ACSSolution(conditions=[CreateCoin(ACS.get_tree_hash(), uint64(100))]).program
 
     solution: Program = solve_puzzle(
         cat_driver,

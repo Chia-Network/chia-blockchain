@@ -134,16 +134,6 @@ class GenesisById(LimitationsProgram):
         eve_spend = unsigned_spend_bundle_for_spendable_cats(
             [
                 SpendableCAT(
-                    # next(
-                    #     filter(
-                    #         lambda a: a.amount == amount,
-                    #         [add for tx in inner_action_scope.side_effects.transactions for add in tx.additions],
-                    #     )
-                    # ),
-                    # tail.get_tree_hash(),
-                    # cat_inner,
-                    # inner_solution,
-                    # limitations_program_reveal=tail,
                     cat=CAT(
                         coin=next(
                             filter(
