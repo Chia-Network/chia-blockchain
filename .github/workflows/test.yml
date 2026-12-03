@@ -284,7 +284,9 @@ jobs:
         id: alls-green
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ github.event_name == 'workflow_dispatch' && 'macos-intel,macos-arm,ubuntu-intel,ubuntu-arm,windows' || github.event.repository.visibility == 'private' && 'macos-intel,macos-arm,ubuntu-arm' || '[]' }}
+          # A private manual run may skip any OS left unticked. Public runs allow no skips, so a
+          # partial manual run there never uploads partial coverage to Coveralls.
+          allowed-skips: ${{ github.event.repository.visibility == 'private' && (github.event_name == 'workflow_dispatch' && 'macos-intel,macos-arm,ubuntu-intel,ubuntu-arm,windows' || 'macos-intel,macos-arm,ubuntu-arm') || '[]' }}
 
       - uses: actions/checkout@v7
         with:
