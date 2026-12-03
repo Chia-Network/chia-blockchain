@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar, cast
+from typing import ClassVar, Generic, TypeVar
 
 from chia_puzzles_py.programs import CAT_PUZZLE, CAT_PUZZLE_HASH
 from chia_rs import G2Element
@@ -15,7 +15,6 @@ from chia.types.condition_opcodes import ConditionOpcode
 from chia.wallet.conditions import Condition, CreateCoin, parse_conditions_non_consensus
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.puzzles.puzzle_drivers import (
-    OuterPuzzle,
     Puzzle,
     PuzzleBase,
     Solution,
@@ -65,9 +64,6 @@ _T_Puzzle = TypeVar("_T_Puzzle", bound=Puzzle)
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CATPuzzle(PuzzleBase, Generic[_T_Puzzle]):
-    if TYPE_CHECKING:
-        _outer_puzzle_protocol_check: ClassVar[OuterPuzzle[Puzzle]] = cast("CATPuzzle[_T_Puzzle]", None)
-
     tail_hash: bytes32
     inner_puzzle: _T_Puzzle
     cat_puzzles: ClassVar[CATCorePuzzles] = CATCorePuzzles()

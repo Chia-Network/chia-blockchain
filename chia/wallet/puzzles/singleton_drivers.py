@@ -25,8 +25,6 @@ from chia.wallet.puzzles.custody.custody_architecture import PuzzleWithRestricti
 from chia.wallet.puzzles.custody.member_puzzles import SingletonMember, SingletonMemberSolution
 from chia.wallet.puzzles.puzzle_drivers import (
     DelegatedPuzzleAndSolution,
-    OptimizedPuzzleHashPuzzle,
-    OuterPuzzle,
     Puzzle,
     PuzzleBase,
     Solution,
@@ -103,10 +101,6 @@ _T_Puzzle = TypeVar("_T_Puzzle", bound=Puzzle)
 
 @dataclass(kw_only=True, frozen=True)
 class SingletonPuzzle(PuzzleBase, Generic[_T_Puzzle]):
-    if TYPE_CHECKING:
-        _outer_puzzle_protocol_check: ClassVar[OuterPuzzle[Puzzle]] = cast("SingletonPuzzle[_T_Puzzle]", None)
-        _optimized_ph_protocol_check: ClassVar[OptimizedPuzzleHashPuzzle] = cast("SingletonPuzzle[_T_Puzzle]", None)
-
     launcher_id: bytes32
     inner_puzzle: _T_Puzzle
     struct_driver: ClassVar[type[SingletonStruct]] = SingletonStruct

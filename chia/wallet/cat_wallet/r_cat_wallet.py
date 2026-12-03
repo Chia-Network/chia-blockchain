@@ -33,7 +33,10 @@ from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle, UnknownSolution
 from chia.wallet.util.curry_and_treehash import curry_and_treehash
 from chia.wallet.util.wallet_types import WalletType
-from chia.wallet.vc_wallet.vc_drivers import RevocationLayer, RevocationLayerSolution
+from chia.wallet.vc_wallet.vc_drivers import (
+    RevocationLayer,
+    RevocationLayerSolution,
+)
 from chia.wallet.wallet import Wallet
 from chia.wallet.wallet_info import WalletInfo
 from chia.wallet.wallet_protocol import WalletProtocol

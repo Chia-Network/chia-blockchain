@@ -55,7 +55,6 @@ from chia.wallet.puzzles.singleton_drivers import (
     SingletonPuzzle,
     new_create_coin_from_inner_puzzle_and_solution,
 )
-from chia.wallet.uncurried_puzzle import UncurriedPuzzle, uncurry_puzzle
 from chia.wallet.util.compute_additions import compute_additions
 
 # Mods
@@ -863,15 +862,16 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
         parent_coin: Coin = parent_spend.coin
         solution = Program.from_serialized(parent_spend.solution)
 
-        singleton: UncurriedPuzzle = uncurry_puzzle(parent_spend.puzzle_reveal)
-        launcher_id: bytes32 = bytes32(singleton.args.at("frf").as_atom())
-        layer_below_singleton: Program = singleton.args.at("rf")
-        singleton_lineage_proof: LineageProof = LineageProof(
+        singleton = Singleton.match(unknown_puzzle=UnknownPuzzle(known_program=parent_spend.puzzle_reveal))
+        if singleton is None:
+            raise ValueError("Coin spend is not a singleton spend")
+        launcher_id = singleton.launcher_id
+        singleton_lineage_proof = LineageProof(
             parent_name=parent_coin.parent_coin_info,
-            inner_puzzle_hash=layer_below_singleton.get_tree_hash(),
+            inner_puzzle_hash=singleton.inner_puzzle.tree_hash,
             amount=uint64(parent_coin.amount),
         )
-        if layer_below_singleton == OWNERSHIP_LAYER_LAUNCHER.program:
+        if singleton.inner_puzzle.program == OWNERSHIP_LAYER_LAUNCHER.program:
             proof_hash: bytes32 | None = None
             eml_lineage_proof: VCLineageProof = VCLineageProof(
                 parent_name=parent_coin.parent_coin_info, amount=uint64(parent_coin.amount)
@@ -886,7 +886,8 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
             magic_condition: Program = next(c for c in conditions if c.at("f").as_int() == -10)
             proof_provider = bytes32(magic_condition.at("rf").as_atom())
         else:
-            metadata_layer: UncurriedPuzzle = uncurry_puzzle(layer_below_singleton)
+            metadata_layer = singleton.inner_puzzle
+            assert metadata_layer.curried_args is not None
 
             # Dig to find the inner puzzle / inner solution and extract next inner puzhash and proof hash
             inner_puzzle: Program = solution.at("rrf").at("f").at("rf")
@@ -898,7 +899,7 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
             inner_puzzle_hash = bytes32(new_singleton_condition.at("rf").as_atom())
             magic_condition = next(c for c in conditions if c.at("f").as_int() == -10)
             if magic_condition.at("rrrf") == Program.NIL:
-                proof_hash_as_prog: Program = metadata_layer.args.at("rfr")
+                proof_hash_as_prog: Program = metadata_layer.curried_args[1].at("r")
             elif magic_condition.at("rrrf").atom is not None:
                 raise ValueError("Specified VC was cleared")
             else:
@@ -906,16 +907,16 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
 
             proof_hash = None if proof_hash_as_prog == Program.NIL else bytes32(proof_hash_as_prog.as_atom())
 
-            proof_provider = bytes32(metadata_layer.args.at("rff").as_atom())
+            proof_provider = bytes32(metadata_layer.curried_args[1].at("f").as_atom())
 
-            parent_proof_hash: bytes32 = metadata_layer.args.at("rf").get_tree_hash()
+            parent_proof_hash: bytes32 = metadata_layer.curried_args[1].get_tree_hash()
             eml_lineage_proof = VCLineageProof(
                 parent_name=parent_coin.parent_coin_info,
                 inner_puzzle_hash=RevocationLayer(
                     hidden_puzzle=UnknownPuzzle(known_tree_hash=STANDARD_BRICK_PUZZLE_HASH),
                     inner_puzzle=UnknownPuzzle(
                         known_tree_hash=bytes32(
-                            uncurry_puzzle(metadata_layer.args.at("rrrrf")).args.at("rrf").as_atom()
+                            UnknownPuzzle(known_program=metadata_layer.curried_args[4]).curried_args[2].as_atom()  # type: ignore[index]
                         )
                     ),
                 ).tree_hash,

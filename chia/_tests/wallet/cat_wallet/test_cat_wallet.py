@@ -39,7 +39,14 @@ from chia.wallet.derivation_record import DerivationRecord
 from chia.wallet.derive_keys import master_pk_to_wallet_pk_unhardened
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import puzzle_hash_for_pk
-from chia.wallet.puzzles.puzzle_drivers import ACSPuzzle, ACSSolution, NilSolution, UnknownPuzzle, UnknownSolution
+from chia.wallet.puzzles.puzzle_drivers import (
+    ACSPuzzle,
+    ACSSolution,
+    NilSolution,
+    P2Conditions,
+    UnknownPuzzle,
+    UnknownSolution,
+)
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
 from chia.wallet.util.wallet_types import WalletType
 from chia.wallet.vc_wallet.vc_drivers import RevocationLayer
@@ -82,18 +89,12 @@ async def mint_cat(
         else:
             wrapped_inner_puzzle_hash = inner_puzzle_hash
             extra_args = tuple()
-        eve_inner_puzzle = Program.to(
-            (
-                1,
-                [
-                    CreateCoin(wrapped_inner_puzzle_hash, amount, memos=[inner_puzzle_hash]).to_program(),
-                    TAILCondition(
-                        puzzle=UnknownPuzzle(known_program=tail),
-                        solution=UnknownSolution(program=Program.NIL),
-                    ).to_program(),
-                ],
-            )
-        )
+        eve_inner_puzzle = P2Conditions(
+            conditions=[
+                CreateCoin(wrapped_inner_puzzle_hash, amount, memos=[inner_puzzle_hash]),
+                TAILCondition(puzzle=UnknownPuzzle(known_program=tail), solution=UnknownSolution(program=Program.NIL)),
+            ]
+        ).program
         eve_cat_puzzle = CATPuzzle(
             tail_hash=tail_hash,
             inner_puzzle=UnknownPuzzle(known_program=eve_inner_puzzle),

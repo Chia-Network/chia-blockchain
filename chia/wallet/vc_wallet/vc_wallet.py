@@ -30,7 +30,6 @@ from chia.wallet.puzzle_drivers import Solver
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle, UnknownSolution
 from chia.wallet.puzzles.standard_puzzle_drivers import StandardPuzzleSolution
 from chia.wallet.trading.offer import Offer
-from chia.wallet.uncurried_puzzle import uncurry_puzzle
 from chia.wallet.util.wallet_sync_utils import fetch_coin_spend_for_coin_state
 from chia.wallet.util.wallet_types import WalletIdentifier, WalletType
 from chia.wallet.vc_wallet.cr_cat_drivers import CRCAT, CRCATSpend, PendingApprovalPuzzle
@@ -467,7 +466,7 @@ class VCWallet:
         other_spends: list[CoinSpend] = []
         spends_to_fix: dict[bytes32, CoinSpend] = {}
         for spend in offer.to_valid_spend().coin_spends:
-            if CRCAT.is_cr_cat(uncurry_puzzle(spend.puzzle_reveal))[0]:
+            if CRCAT.is_cr_cat(UnknownPuzzle(known_program=spend.puzzle_reveal))[0]:
                 crcat_spend = CRCATSpend.from_coin_spend(spend)
                 if crcat_spend.incomplete:
                     crcat_spends.append(crcat_spend)

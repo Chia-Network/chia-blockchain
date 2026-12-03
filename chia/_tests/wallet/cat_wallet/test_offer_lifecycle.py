@@ -38,19 +38,6 @@ def str_to_tail_hash(tail_str: str) -> bytes32:
     return str_to_tail(tail_str).get_tree_hash()
 
 
-def str_to_cat_hash(tail_str: str) -> bytes32:
-    return CATPuzzle(
-        tail_hash=str_to_tail_hash(tail_str), inner_puzzle=UnknownPuzzle(known_program=acs)
-    ).program.get_tree_hash()
-
-
-def test_str_to_cat_hash() -> None:
-    assert (
-        str_to_cat_hash("red")
-        == CATPuzzle(tail_hash=str_to_tail_hash("red"), inner_puzzle=UnknownPuzzle(known_program=acs)).tree_hash
-    )
-
-
 # This method takes a dictionary of strings mapping to amounts and generates the appropriate CAT/XCH coins
 async def generate_coins(
     sim: SpendSim, sim_client: SimClient, requested_coins: dict[str | None, list[int]]
@@ -94,7 +81,14 @@ async def generate_coins(
 
     # This bundle creates all of the initial coins
     parent_bundle = WalletSpendBundle(
-        [make_spend(parent_coin, acs, Program.to([[51, p.puzzle_hash, p.amount] for p in payments]))], G2Element()
+        [
+            make_spend(
+                parent_coin,
+                acs,
+                ACSSolution(conditions=[CreateCoin(p.puzzle_hash, uint64(p.amount)) for p in payments]).program,
+            )
+        ],
+        G2Element(),
     )
 
     # Then we aggregate it with all of the eve spends

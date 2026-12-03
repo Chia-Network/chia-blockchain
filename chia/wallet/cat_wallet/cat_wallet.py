@@ -473,11 +473,11 @@ class CATWallet:
             crcat = None
             if cat_puzzle.get_tree_hash() != coin_state.coin.puzzle_hash:
                 # Check if it is a special type of CAT
-                uncurried_puzzle_reveal = uncurry_puzzle(coin_spend.puzzle_reveal)
-                if uncurried_puzzle_reveal.mod != CAT_MOD:
+                uncurried_puzzle_reveal = UnknownPuzzle(known_program=coin_spend.puzzle_reveal)
+                if uncurried_puzzle_reveal.mod != CAT_MOD or uncurried_puzzle_reveal.curried_args is None:
                     return None
                 revocation_layer_match = RevocationLayer.match(
-                    unknown_puzzle=UnknownPuzzle(known_program=uncurried_puzzle_reveal.args.at("rrf"))
+                    unknown_puzzle=UnknownPuzzle(known_program=uncurried_puzzle_reveal.curried_args[2])
                 )
                 if revocation_layer_match is not None:
                     wallet_type = RCATWallet

@@ -38,7 +38,6 @@ from chia.wallet.conditions import (
 from chia.wallet.lineage_proof import LineageProof, LineageProofField
 from chia.wallet.puzzles.puzzle_drivers import (
     ACSSolution,
-    OuterPuzzle,
     P2Conditions,
     Puzzle,
     PuzzleBase,
@@ -50,7 +49,6 @@ from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
     SINGLETON_LAUNCHER_HASH,
     SINGLETON_MOD_HASH,
 )
-from chia.wallet.uncurried_puzzle import UncurriedPuzzle, uncurry_puzzle
 from chia.wallet.util.curry_and_treehash import curry_and_treehash
 from chia.wallet.vc_wallet.vc_drivers import (
     COVENANT_LAYER_HASH,
@@ -161,11 +159,6 @@ _T_Puzzle = TypeVar("_T_Puzzle", bound=Puzzle)
 
 @dataclass(frozen=True, kw_only=True)
 class CredentialRestrictionLayer(PuzzleBase, Generic[_T_Puzzle]):
-    if TYPE_CHECKING:
-        _outer_puzzle_protocol_check: ClassVar[OuterPuzzle[Puzzle]] = cast(
-            "CredentialRestrictionLayer[_T_Puzzle]", None
-        )
-
     authorized_providers: list[bytes32]
     proofs_checker: ProofsChecker
     inner_puzzle: _T_Puzzle
@@ -320,10 +313,6 @@ class PendingApprovalPuzzle(PuzzleBase):
         return PendingApprovalPuzzle(target_puzzle_hash=create_coin.puzzle_hash, amount=create_coin.amount)
 
 
-def construct_pending_approval_state(puzzle_hash: bytes32, amount: uint64) -> Program:
-    return PendingApprovalPuzzle(target_puzzle_hash=puzzle_hash, amount=amount).program
-
-
 @dataclass(frozen=True, kw_only=True)
 class CRCAT(
     CATPuzzle[CredentialRestrictionLayer[_T_Puzzle]],
@@ -414,16 +403,20 @@ class CRCAT(
         )
 
     @staticmethod
-    def is_cr_cat(puzzle_reveal: UncurriedPuzzle) -> tuple[bool, str]:
+    def is_cr_cat(puzzle_reveal: UnknownPuzzle) -> tuple[bool, str]:
         """
         This takes an (uncurried) puzzle reveal and returns a boolean for whether the puzzle is a CR-CAT and an error
         message for if the puzzle is a mismatch.
         """
-        if puzzle_reveal.mod != CATCorePuzzles().cat_mod:
-            return False, "top most layer is not a CAT"
-        layer_below_cat: UncurriedPuzzle = uncurry_puzzle(uncurry_puzzle(puzzle_reveal.args.at("rrf")).mod)
+        if puzzle_reveal.mod != CATCorePuzzles().cat_mod or puzzle_reveal.curried_args is None:
+            return False, "top most layer is not a CAT"  # pragma: no cover
+        inner = UnknownPuzzle(known_program=puzzle_reveal.curried_args[2])
+        if inner.mod is None:
+            return False, "CAT is not credential restricted"  # pragma: no cover
+        layer_below_cat = UnknownPuzzle(known_program=inner.mod)
+
         if layer_below_cat.mod != CREDENTIAL_RESTRICTION:
-            return False, "CAT is not credential restricted"
+            return False, "CAT is not credential restricted"  # pragma: no cover
 
         return True, ""
 

@@ -45,7 +45,7 @@ from chia.util.path import path_from_root
 from chia.util.streamable import Streamable
 from chia.wallet.cat_wallet.cat_constants import DEFAULT_CATS
 from chia.wallet.cat_wallet.cat_info import CATCoinData
-from chia.wallet.cat_wallet.cat_utils import CAT_MOD_HASH, CATPuzzle
+from chia.wallet.cat_wallet.cat_utils import CAT, CATCorePuzzles
 from chia.wallet.cat_wallet.cat_wallet import CATWallet
 from chia.wallet.cat_wallet.r_cat_wallet import RCATWallet
 from chia.wallet.clawback_manager import ClawbackManager
@@ -945,12 +945,12 @@ class WalletStateManager:
         uncurried = UnknownPuzzle(known_program=coin_spend.puzzle_reveal)
 
         # Check if the coin is a CAT
-        matched_cat = CATPuzzle.match(unknown_puzzle=uncurried)
-        if matched_cat is not None:
+        cat_match = CAT.match(unknown_puzzle=uncurried)
+        if cat_match is not None:
             cat_data: CATCoinData = CATCoinData(
-                CAT_MOD_HASH,
-                matched_cat.tail_hash,
-                matched_cat.inner_puzzle.program,
+                CATCorePuzzles().cat_mod_hash,
+                cat_match.tail_hash,
+                cat_match.inner_puzzle.program,
                 parent_coin_state.coin.parent_coin_info,
                 uint64(parent_coin_state.coin.amount),
             )
