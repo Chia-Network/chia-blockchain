@@ -3,6 +3,7 @@ from __future__ import annotations
 from random import Random
 
 import pytest
+from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia._tests.core.consensus.test_pot_iterations import test_constants
@@ -29,25 +30,28 @@ async def test_basics() -> None:
         for _ in range(2, 100):
             fee = uint64(10000000)
             mempool_item = MempoolItemInfo(
-                cost,
-                fee,
-                uint32(i - 1),
+                cost=cost,
+                fee=fee,
+                height_added_to_mempool=uint32(i - 1),
+                name=bytes32.random(),
             )
             items.append(mempool_item)
 
             fee1 = uint64(200000)
             mempool_item1 = MempoolItemInfo(
-                cost,
-                fee1,
-                uint32(i - 40),
+                cost=cost,
+                fee=fee1,
+                height_added_to_mempool=uint32(i - 40),
+                name=bytes32.random(),
             )
             items.append(mempool_item1)
 
             fee2 = uint64(0)
             mempool_item2 = MempoolItemInfo(
-                cost,
-                fee2,
-                uint32(i - 270),
+                cost=cost,
+                fee=fee2,
+                height_added_to_mempool=uint32(i - 270),
+                name=bytes32.random(),
             )
             items.append(mempool_item2)
 
@@ -84,9 +88,10 @@ async def test_fee_increase() -> None:
                     included_height = uint32(random.randint(i - 60, i - 1))
                     cost = uint64(5000000)
                     mempool_item = MempoolItemInfo(
-                        cost,
-                        fee,
-                        included_height,
+                        cost=cost,
+                        fee=fee,
+                        height_added_to_mempool=included_height,
+                        name=bytes32.random(),
                     )
                     items.append(mempool_item)
 
@@ -120,7 +125,9 @@ def test_add_tx_counts_item_in_its_fee_rate_bucket() -> None:
     # The tracker hasn't seen any block yet, so items enter at block 0, and
     # waiting ones are counted by the block they entered at.
     entry_block = 0
-    mempool_item = MempoolItemInfo(cost=10_000_000, fee=50_000_000, height_added_to_mempool=uint32(entry_block))
+    mempool_item = MempoolItemInfo(
+        cost=10_000_000, fee=50_000_000, height_added_to_mempool=uint32(entry_block), name=bytes32.random()
+    )
     fee_tracker.add_tx(item=mempool_item)
     # Buckets are in mojos per `STORED_FEE_RATE_SCALE` cost. Each counts the fee
     # rates above its edge, up to the next bucket's.
@@ -176,7 +183,7 @@ def test_median_of_single_bucket_range() -> None:
     high_rate = bucket_lowest_fee_rate(fee_tracker=fee_tracker, bucket_index=high_bucket_index) * above_lower_bound
     low_rate = bucket_lowest_fee_rate(fee_tracker=fee_tracker, bucket_index=low_bucket_index) * above_lower_bound
     items = [
-        MempoolItemInfo(cost=cost, fee=int(cost * rate), height_added_to_mempool=uint32(0))
+        MempoolItemInfo(cost=cost, fee=int(cost * rate), height_added_to_mempool=uint32(0), name=bytes32.random())
         for rate in (high_rate, low_rate)
     ]
     # Both get confirmed in the next block, so the low rate's bucket passes on
@@ -199,7 +206,8 @@ def test_confirmation_counts_in_every_period() -> None:
     cost = 10_000_000
     fee_rate = 42
     items = [
-        MempoolItemInfo(cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0)) for _ in range(transactions)
+        MempoolItemInfo(cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0), name=bytes32.random())
+        for _ in range(transactions)
     ]
     fee_tracker.process_block(block_height=uint32(1), items=items)
     for fee_stat in (fee_tracker.short_horizon, fee_tracker.med_horizon, fee_tracker.long_horizon):
@@ -207,3 +215,97 @@ def test_confirmation_counts_in_every_period() -> None:
             fee_tracker=fee_tracker, fee_stat=fee_stat, target_blocks=fee_stat.max_confirms
         )
         assert longest_target_fee_rate == pytest.approx(fee_rate)
+
+
+def unconfirmed_txs(fee_tracker: FeeTracker) -> list[int]:
+    """
+    The number of transactions the short, medium and long horizons count as
+    unconfirmed.
+    """
+    counts = []
+    for fee_stat in (fee_tracker.short_horizon, fee_tracker.med_horizon, fee_tracker.long_horizon):
+        count = sum(sum(bucket_counts) for bucket_counts in fee_stat.unconfirmed_txs)
+        count += sum(fee_stat.old_unconfirmed_txs)
+        counts.append(count)
+    return counts
+
+
+def test_item_added_again_is_tracked_once() -> None:
+    """
+    Covers the scenario where the mempool adds an item again when it gets
+    rebuilt to make sure the item still counts as unconfirmed only once.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    cost = 10_000_000
+    fee_rate = 42
+    mempool_item = MempoolItemInfo(
+        cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0), name=bytes32.random()
+    )
+    fee_tracker.add_tx(item=mempool_item)
+    fee_tracker.add_tx(item=mempool_item)
+    # Once in each horizon
+    assert unconfirmed_txs(fee_tracker) == [1, 1, 1]
+
+
+def test_confirmed_item_is_no_longer_tracked() -> None:
+    """
+    Covers the scenario where an item gets into a block to make sure the
+    tracker stops tracking it, so a reorg can bring it back and the tracked
+    items don't grow forever.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    cost = 10_000_000
+    fee_rate = 42
+    mempool_item = MempoolItemInfo(
+        cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0), name=bytes32.random()
+    )
+    fee_tracker.add_tx(item=mempool_item)
+    fee_tracker.process_block(block_height=uint32(1), items=[mempool_item])
+    assert fee_tracker.tracked_items == {}
+
+
+def test_removing_untracked_item_has_no_effect() -> None:
+    """
+    Covers the scenario where the tracker is told to remove an item it never
+    counted, to make sure another item in the same bucket still counts as
+    unconfirmed.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    # Both pay the same fee rate, so they're counted in the same bucket
+    cost = 10_000_000
+    fee_rate = 42
+    tracked_item = MempoolItemInfo(
+        cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0), name=bytes32.random()
+    )
+    fee_tracker.add_tx(item=tracked_item)
+    untracked_item = MempoolItemInfo(
+        cost=cost, fee=cost * fee_rate, height_added_to_mempool=uint32(0), name=bytes32.random()
+    )
+    fee_tracker.remove_tx(item=untracked_item)
+    # The tracked item still counts, once in each horizon
+    assert unconfirmed_txs(fee_tracker) == [1, 1, 1]
+
+
+def test_item_from_pending_cache_is_no_longer_unconfirmed_once_removed() -> None:
+    """
+    Covers the scenario where an item waited in the pending cache before it
+    entered the mempool, to make sure it no longer counts as unconfirmed once
+    removed.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    current_height = 10
+    fee_tracker.process_block(block_height=uint32(current_height), items=[])
+    # It waited in the pending cache since an earlier block and enters the
+    # mempool now, which is where the tracker counts it from.
+    pending_since_height = 5
+    cost = 10_000_000
+    fee_rate = 42
+    mempool_item = MempoolItemInfo(
+        cost=cost,
+        fee=cost * fee_rate,
+        height_added_to_mempool=uint32(pending_since_height),
+        name=bytes32.random(),
+    )
+    fee_tracker.add_tx(item=mempool_item)
+    fee_tracker.remove_tx(item=mempool_item)
+    assert unconfirmed_txs(fee_tracker) == [0, 0, 0]

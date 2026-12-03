@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 import pytest
+from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia.full_node.bitcoin_fee_estimator import create_bitcoin_fee_estimator
@@ -49,7 +50,10 @@ def make_block(
     height: uint32, num_tx: int, cost: uint64, fee: uint64, num_blocks_wait_in_mempool: int
 ) -> list[MempoolItemInfo]:
     block_included = uint32(height - num_blocks_wait_in_mempool)
-    return [MempoolItemInfo(cost, fee, block_included)] * num_tx
+    return [
+        MempoolItemInfo(cost=cost, fee=fee, height_added_to_mempool=block_included, name=bytes32.random())
+        for _ in range(num_tx)
+    ]
 
 
 def test_steady_fee_pressure() -> None:
