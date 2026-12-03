@@ -23,9 +23,11 @@ import chia.full_node.weight_proof as weight_proof_module
 from chia._tests.conftest import ConsensusMode
 from chia._tests.util.blockchain_mock import BlockchainMock
 from chia.consensus.block_cache import BlockCache
+from chia.consensus.blockchain_interface import BlockRecordsProtocol
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.consensus.full_block_to_block_record import block_to_block_record
 from chia.consensus.generator_tools import get_block_header
+from chia.consensus.get_block_challenge import pre_sp_tx_block_height
 from chia.consensus.pot_iterations import is_overflow_block, validate_pospace_and_get_required_iters
 from chia.consensus.stub_mmr_manager import StubMMRManager
 from chia.full_node import weight_proof
@@ -180,7 +182,175 @@ async def _test_map_summaries(
     assert len(summaries_here) == len(orig_summaries)
 
 
+def _height_dependent_compensation_constants(
+    constants: ConsensusConstants, reduction_height: int
+) -> ConsensusConstants:
+    """
+    Make the V2 strength compensation of the strength-2 fixture plots depend on height.
+    A lower MIN_PLOT_STRENGTH gives these plots one extra filter bit. The effective filter cap at the
+    starting base cancels that bit until the base drops at reduction_height. The compensation is 1
+    before reduction_height and 2 at or after it.
+    """
+    assert constants.HARD_FORK2_HEIGHT == 0
+    return constants.replace(
+        MIN_PLOT_STRENGTH=uint8(1),
+        MAX_EFFECTIVE_PLOT_FILTER_BITS=constants.NUMBER_ZERO_BITS_PLOT_FILTER_V2,
+        PLOT_FILTER_V2_RELATIVE_HEIGHT=[uint32(1_000_000_000)] * 8 + [uint32(reduction_height)],
+    )
+
+
+def _block_required_iters(
+    constants: ConsensusConstants,
+    blocks: BlockRecordsProtocol,
+    block: FullBlock,
+    difficulty: uint64,
+    pre_sp_tx_height: uint32,
+) -> uint64:
+    rcb = block.reward_chain_block
+    if rcb.challenge_chain_sp_vdf is None:
+        cc_sp_hash = rcb.pos_ss_cc_challenge_hash
+    else:
+        cc_sp_hash = rcb.challenge_chain_sp_vdf.output.get_hash()
+    required_iters = validate_pospace_and_get_required_iters(
+        constants,
+        rcb.proof_of_space,
+        rcb.pos_ss_cc_challenge_hash,
+        cc_sp_hash,
+        block.height,
+        difficulty,
+        pre_sp_tx_height,
+        height_agnostic=True,
+    )
+    assert required_iters is not None
+    return required_iters
+
+
+def _pre_sp_tx_height(constants: ConsensusConstants, blocks: BlockRecordsProtocol, block: FullBlock) -> uint32:
+    return pre_sp_tx_block_height(
+        constants=constants,
+        blocks=blocks,
+        prev_b_hash=block.prev_header_hash,
+        sp_index=block.reward_chain_block.signage_point_index,
+        finished_sub_slots=len(block.finished_sub_slots),
+    )
+
+
 class TestWeightProof:
+    @pytest.mark.anyio
+    @pytest.mark.limit_consensus_modes(
+        allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
+        reason="needs a fixture containing V2 proofs",
+    )
+    async def test_recent_chain_v2_required_iters_use_pre_sp_tx_height(
+        self,
+        default_400_blocks: list[FullBlock],
+        blockchain_constants: ConsensusConstants,
+    ) -> None:
+        blocks = default_400_blocks
+        _, _, sub_blocks, _ = await load_blocks_dont_validate(blocks, blockchain_constants)
+        block_cache = BlockCache(sub_blocks, mmr_manager=StubMMRManager())
+        target = next(
+            block
+            for block in reversed(blocks)
+            if block.reward_chain_block.proof_of_space.version == 1 and block.height > 0
+        )
+        pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, block_cache, target)
+        assert pre_sp_tx_height < target.height
+        # The filter reduction is after the pre-SP transaction block and at the block itself.
+        constants = _height_dependent_compensation_constants(blockchain_constants, target.height)
+        difficulty = uint64(sub_blocks[target.header_hash].weight - sub_blocks[target.prev_header_hash].weight)
+        expected = _block_required_iters(constants, block_cache, target, difficulty, pre_sp_tx_height)
+        assert expected != _block_required_iters(constants, block_cache, target, difficulty, target.height)
+
+        challenge = target.reward_chain_block.pos_ss_cc_challenge_hash
+        required_iters = weight_proof._validate_pospace_recent_chain(
+            constants, block_cache, get_block_header(target), challenge, difficulty, False, challenge
+        )
+
+        assert required_iters == expected
+
+    @pytest.mark.anyio
+    @pytest.mark.limit_consensus_modes(
+        allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
+        reason="needs a fixture containing V2 proofs",
+    )
+    async def test_sub_epoch_sample_v2_required_iters_follow_filter_reduction(
+        self,
+        default_1000_blocks: list[FullBlock],
+        blockchain_constants: ConsensusConstants,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        blocks = default_1000_blocks
+        header_cache, height_to_hash, sub_blocks, summaries = await load_blocks_dont_validate(
+            blocks, blockchain_constants
+        )
+        blockchain = BlockchainMock(sub_blocks, header_cache, height_to_hash, summaries)
+        wp = await WeightProofHandler(blockchain_constants, blockchain).get_proof_of_weight(blocks[-1].header_hash)
+        assert wp is not None
+        wp_summaries, _ = weight_proof_module._validate_sub_epoch_summaries(blockchain_constants, wp)
+        assert wp_summaries is not None
+        # The filter reduction starts at the first block of sub-epoch 2.
+        reduction_height = 2 * blockchain_constants.SUB_EPOCH_BLOCKS + wp_summaries[2].num_blocks_overflow
+        constants = _height_dependent_compensation_constants(blockchain_constants, reduction_height)
+
+        sampled: list[tuple[SubSlotData, uint64]] = []
+        validate_pospace = getattr(weight_proof_module, "__validate_pospace")
+
+        def record_validate_pospace(*args: Any, **kwargs: Any) -> uint64 | None:
+            required_iters: uint64 | None = validate_pospace(*args, **kwargs)
+            assert required_iters is not None
+            segment, idx = args[1], args[2]
+            sampled.append((segment.sub_slots[idx], required_iters))
+            return required_iters
+
+        monkeypatch.setattr(weight_proof_module, "__validate_pospace", record_validate_pospace)
+
+        # Sample every segment of every sub-epoch, not only the segment the seeded RNG picks.
+        # Some forced samples fail a later slot-end VDF check that does not depend on proof of
+        # space; that failure also occurs without the filter changes. The recorded proof-of-space
+        # results come before it, so this loop does not require every sample to validate.
+        segments_by_sub_epoch = weight_proof_module.map_segments_by_sub_epoch(wp.sub_epoch_segments)
+        peak_height = wp.recent_chain_data[-1].reward_chain_block.height
+        for choice in range(max(len(segments) for segments in segments_by_sub_epoch.values())):
+            rng = cast(random.Random, SimpleNamespace(choice=lambda seq, c=choice: seq[min(c, len(seq) - 1)]))
+            weight_proof_module._validate_sub_epoch_segments(
+                constants, rng, wp.sub_epoch_segments, wp_summaries, peak_height
+            )
+        # The seeded RNG sample, as used by real validation, must pass.
+        assert (
+            weight_proof_module._validate_sub_epoch_segments(
+                constants,
+                random.Random(wp_summaries[-2].get_hash()),
+                wp.sub_epoch_segments,
+                wp_summaries,
+                peak_height,
+            )
+            is not None
+        )
+
+        # Total iterations identify a block. The same proof of space can appear in more than one block.
+        blocks_by_total_iters = {block.total_iters: block for block in blocks}
+        checked_post_reduction = 0
+        for sub_slot, required_iters in sampled:
+            assert sub_slot.proof_of_space is not None
+            if sub_slot.proof_of_space.version != 1:
+                continue
+            assert sub_slot.total_iters is not None
+            block = blocks_by_total_iters[sub_slot.total_iters]
+            assert block.reward_chain_block.proof_of_space == sub_slot.proof_of_space
+            pre_sp_tx_height = _pre_sp_tx_height(constants, blockchain, block)
+            difficulty = uint64(sub_blocks[block.header_hash].weight - sub_blocks[block.prev_header_hash].weight)
+            expected = _block_required_iters(constants, blockchain, block, difficulty, pre_sp_tx_height)
+            # Samples carry no transaction context. They may use a later filter era, which can only
+            # lower the required iterations, but never an earlier one.
+            assert required_iters <= expected
+            if pre_sp_tx_height >= reduction_height:
+                assert required_iters == expected
+                if expected != _block_required_iters(constants, blockchain, block, difficulty, uint32(0)):
+                    checked_post_reduction += 1
+
+        assert checked_post_reduction > 0
+
     @pytest.mark.anyio
     @pytest.mark.limit_consensus_modes(
         allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
@@ -703,6 +873,7 @@ class TestWeightProof:
             uint64(constants.DIFFICULTY_STARTING),
             None,
             True,
+            uint32(0),
             uint32(0),
         )
         assert result is None
