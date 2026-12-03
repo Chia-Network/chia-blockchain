@@ -49,7 +49,6 @@ from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
     SINGLETON_LAUNCHER_HASH,
     SINGLETON_MOD_HASH,
 )
-from chia.wallet.uncurried_puzzle import UncurriedPuzzle, uncurry_puzzle
 from chia.wallet.util.curry_and_treehash import curry_and_treehash
 from chia.wallet.vc_wallet.vc_drivers import (
     COVENANT_LAYER_HASH,
@@ -404,16 +403,20 @@ class CRCAT(
         )
 
     @staticmethod
-    def is_cr_cat(puzzle_reveal: UncurriedPuzzle) -> tuple[bool, str]:
+    def is_cr_cat(puzzle_reveal: UnknownPuzzle) -> tuple[bool, str]:
         """
         This takes an (uncurried) puzzle reveal and returns a boolean for whether the puzzle is a CR-CAT and an error
         message for if the puzzle is a mismatch.
         """
-        if puzzle_reveal.mod != CATCorePuzzles().cat_mod:
-            return False, "top most layer is not a CAT"
-        layer_below_cat: UncurriedPuzzle = uncurry_puzzle(uncurry_puzzle(puzzle_reveal.args.at("rrf")).mod)
+        if puzzle_reveal.mod != CATCorePuzzles().cat_mod or puzzle_reveal.curried_args is None:
+            return False, "top most layer is not a CAT"  # pragma: no cover
+        inner = UnknownPuzzle(known_program=puzzle_reveal.curried_args[2])
+        if inner.mod is None:
+            return False, "CAT is not credential restricted"  # pragma: no cover
+        layer_below_cat = UnknownPuzzle(known_program=inner.mod)
+
         if layer_below_cat.mod != CREDENTIAL_RESTRICTION:
-            return False, "CAT is not credential restricted"
+            return False, "CAT is not credential restricted"  # pragma: no cover
 
         return True, ""
 

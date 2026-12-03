@@ -260,8 +260,8 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
         # Now make the ownership coin
         FAKE_SINGLETON_MOD = Program.to([2, 5, 11])  # (a 5 11) | (mod (_ INNER_PUZ inner_sol) (a INNER_PUZ inner_sol))
         FAKE_CAT_MOD = Program.to([2, 11, 23])  # (a 11 23) or (mod (_ _ INNER_PUZ inner_sol) (a INNER_PUZ inner_sol))
-        FAKE_TAIL = bytes32([2] * 32)
         FAKE_LAUNCHER_ID = bytes32.zeros
+        FAKE_TAIL = bytes32([2] * 32)
         # Match the pre-driver test shape: (FAKE_MOD_HASH, (launcher_id, launcher_id)).
         monkeypatch.setattr(
             SingletonStruct,

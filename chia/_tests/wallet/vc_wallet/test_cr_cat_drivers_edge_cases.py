@@ -10,7 +10,6 @@ from chia.types.coin_spend import make_spend
 from chia.wallet.cat_wallet.cat_utils import CATPuzzle
 from chia.wallet.conditions import Remark
 from chia.wallet.puzzles.puzzle_drivers import ACSPuzzle, ACSSolution, UnknownPuzzle, UnknownSolution
-from chia.wallet.uncurried_puzzle import uncurry_puzzle
 from chia.wallet.vc_wallet.cr_cat_drivers import (
     CRCAT,
     CREDENTIAL_RESTRICTION,
@@ -105,10 +104,10 @@ def test_get_next_from_coin_spend_unknown_proofs_checker() -> None:
 
 
 def test_crcat_is_cr_cat_and_spend_errors() -> None:
-    assert CRCAT.is_cr_cat(uncurry_puzzle(ACSPuzzle().program)) == (False, "top most layer is not a CAT")
+    assert CRCAT.is_cr_cat(UnknownPuzzle(known_program=ACSPuzzle().program)) == (False, "top most layer is not a CAT")
 
     cat_only = CATPuzzle(tail_hash=bytes32.zeros, inner_puzzle=ACSPuzzle())
-    assert CRCAT.is_cr_cat(uncurry_puzzle(cat_only.program)) == (False, "CAT is not credential restricted")
+    assert CRCAT.is_cr_cat(UnknownPuzzle(known_program=cat_only.program)) == (False, "CAT is not credential restricted")
 
     coin = Coin(bytes32.zeros, bytes32.zeros, uint64(1))
     non_cat_spend = make_spend(coin, ACSPuzzle().program, Program.to([]))

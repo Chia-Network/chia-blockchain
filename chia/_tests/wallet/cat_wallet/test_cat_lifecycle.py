@@ -405,7 +405,14 @@ async def test_genesis_by_id(cost_logger: CostLogger, consensus_mode: ConsensusM
 
         await sim_client.push_tx(
             WalletSpendBundle(
-                [make_spend(starting_coin, ACS, Program.to([[51, cat_ph, starting_coin.amount]]))], G2Element()
+                [
+                    make_spend(
+                        starting_coin,
+                        ACS,
+                        ACSSolution(conditions=[CreateCoin(cat_ph, uint64(starting_coin.amount))]).program,
+                    )
+                ],
+                G2Element(),
             )
         )
         await sim.farm_block()
@@ -650,3 +657,17 @@ async def test_delegated_tail(cost_logger: CostLogger, consensus_mode: Consensus
             cost_logger=cost_logger,
             cost_log_msg="Cat Eve Spend - create one child (TAIL: delegated_tail - genesis_by_id)",
         )
+
+
+def test_tail_condition() -> None:
+    tail = Program.to("tail")
+    solution = Program.to(["args", 1])
+    condition = TAILCondition(
+        puzzle=UnknownPuzzle(known_program=tail),
+        solution=UnknownSolution(program=solution),
+    )
+    assert condition.to_program() == Program.to([51, None, -113, tail, solution])
+
+    parsed = TAILCondition.from_program(condition.to_program())
+    assert parsed.puzzle.program == tail
+    assert parsed.solution.program == solution
