@@ -249,18 +249,24 @@ class TestWeightProof:
         blocks = default_400_blocks
         _, _, sub_blocks, _ = await load_blocks_dont_validate(blocks, blockchain_constants)
         block_cache = BlockCache(sub_blocks, mmr_manager=StubMMRManager())
-        target = next(
-            block
-            for block in reversed(blocks)
-            if block.reward_chain_block.proof_of_space.version == 1 and block.height > 0
-        )
-        pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, block_cache, target)
-        assert pre_sp_tx_height < target.height
-        # The filter reduction is after the pre-SP transaction block and at the block itself.
-        constants = _height_dependent_compensation_constants(blockchain_constants, target.height)
-        difficulty = uint64(sub_blocks[target.header_hash].weight - sub_blocks[target.prev_header_hash].weight)
-        expected = _block_required_iters(constants, block_cache, target, difficulty, pre_sp_tx_height)
-        assert expected != _block_required_iters(constants, block_cache, target, difficulty, target.height)
+
+        # The filter reduction is after the pre-SP transaction block and at the block itself. A very good
+        # proof hits the 1-iteration floor under both compensations, so pick a block where they differ.
+        def candidate(block: FullBlock) -> tuple[FullBlock, ConsensusConstants, uint64, uint64] | None:
+            if block.reward_chain_block.proof_of_space.version != 1 or block.height == 0:
+                return None
+            pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, block_cache, block)
+            if pre_sp_tx_height >= block.height:
+                return None
+            constants = _height_dependent_compensation_constants(blockchain_constants, block.height)
+            difficulty = uint64(sub_blocks[block.header_hash].weight - sub_blocks[block.prev_header_hash].weight)
+            expected = _block_required_iters(constants, block_cache, block, difficulty, pre_sp_tx_height)
+            if expected == _block_required_iters(constants, block_cache, block, difficulty, block.height):
+                return None
+            return block, constants, difficulty, expected
+
+        found = next(c for c in map(candidate, reversed(blocks)) if c is not None)
+        target, constants, difficulty, expected = found
 
         challenge = target.reward_chain_block.pos_ss_cc_challenge_hash
         required_iters = weight_proof._validate_pospace_recent_chain(
