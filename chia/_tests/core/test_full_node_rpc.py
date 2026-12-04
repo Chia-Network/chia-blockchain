@@ -79,7 +79,9 @@ async def test_network_space_transition(
     # reduces to 256 at its independently configured relative height.
     v1_space = 0.78 * (50 / 2000) * constants.DIFFICULTY_CONSTANT_FACTOR * 256
     v2_space = scale * (256 if prev_tx_height >= 100 + v2_filter_reduction else 512)
-    assert result["space"] == int((1 - phase_out_progress) * v1_space + phase_out_progress * v2_space)
+    assert result["space_v1"] == int((1 - phase_out_progress) * v1_space)
+    assert result["space_v2"] == int(phase_out_progress * v2_space)
+    assert result["space"] == result["space_v1"] + result["space_v2"]
     assert store.get_block_record.await_count == 2
     store.get_full_block_bytes.assert_not_awaited()
 
@@ -873,6 +875,8 @@ async def test_get_blockchain_state(
         assert state["difficulty"] > 0
         assert state["sub_slot_iters"] > 0
         assert state["space"] == 0
+        assert state["space_v1"] == 0
+        assert state["space_v2"] == 0
         assert state["average_block_time"] is None
 
         blocks: list[FullBlock] = bt.get_consecutive_blocks(num_blocks)
@@ -905,6 +909,7 @@ async def test_get_blockchain_state(
         state = await client.get_blockchain_state()
 
         assert state["space"] > 0
+        assert state["space"] == state["space_v1"] + state["space_v2"]
         assert state["average_block_time"] > 0
 
         block_records = []

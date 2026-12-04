@@ -59,6 +59,8 @@ def assert_default_values(receiver: Receiver) -> None:
     assert receiver.duplicates() == []
     assert receiver.total_plot_size() == 0
     assert receiver.total_effective_plot_size() == 0
+    assert receiver.total_effective_plot_size_v1() == 0
+    assert receiver.total_effective_plot_size_v2() == 0
     assert receiver.harvesting_mode() is None
 
 
@@ -149,16 +151,22 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
     expected_plot_count = 1 + group_size if version == "0.0.39" else 1
     assert receiver.to_dict(True)["plot_count"] == expected_plot_count
     assert receiver.total_plot_size() == 100 * expected_file_count
-    expected_effective_plot_size: float = 0
+    expected_effective_plot_size_v1: float = 0
+    expected_effective_plot_size_v2: float = 0
     for plot in synced_plots:
         plot_size = float(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
         if isinstance(plot, Plot2) and plot.is_v2():
             assert plot.group_size is not None
-            plot_size *= plot.group_size
+            expected_effective_plot_size_v2 += plot_size * plot.group_size
         else:
-            plot_size *= UI_ACTUAL_SPACE_CONSTANT_FACTOR
-        expected_effective_plot_size += plot_size
-    assert receiver.total_effective_plot_size() == int(expected_effective_plot_size)
+            expected_effective_plot_size_v1 += plot_size * UI_ACTUAL_SPACE_CONSTANT_FACTOR
+    assert receiver.total_effective_plot_size() == int(
+        expected_effective_plot_size_v1 + expected_effective_plot_size_v2
+    )
+    assert receiver.total_effective_plot_size_v1() == int(expected_effective_plot_size_v1)
+    assert receiver.total_effective_plot_size_v2() == int(expected_effective_plot_size_v2)
+    if version == "0.0.37":
+        assert receiver.total_effective_plot_size_v2() == 0
     if version == "0.0.39":
         assert [plot.group_size for plot in receiver.to_dict()["plots"]] == [None, group_size]
     else:
@@ -312,6 +320,20 @@ def plot_sync_setup(seeded_random: random.Random) -> tuple[Receiver, list[SyncSt
             for plot in receiver.plots().values()
         )
     )
+    receiver._total_effective_plot_size_v1 = int(
+        sum(
+            UI_ACTUAL_SPACE_CONSTANT_FACTOR * int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
+            for plot in receiver.plots().values()
+            if not plot.is_v2()
+        )
+    )
+    receiver._total_effective_plot_size_v2 = int(
+        sum(
+            int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS)) * plot.plot_count()
+            for plot in receiver.plots().values()
+            if plot.is_v2()
+        )
+    )
     sync_steps: list[SyncStepData] = [
         SyncStepData(
             State.idle,
@@ -394,6 +416,12 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
         5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
         + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
     )
+    assert plot_sync_dict_1["total_effective_plot_size_v1"] == int(
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_1["total_effective_plot_size_v2"] == int(
+        5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
+    )
     assert plot_sync_dict_1["syncing"] is None
     assert plot_sync_dict_1["last_sync_time"] is None
     assert plot_sync_dict_1["connection"] == {
@@ -442,6 +470,12 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
     assert plot_sync_dict_3["total_effective_plot_size"] == int(
         5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
         + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_3["total_effective_plot_size_v1"] == int(
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_3["total_effective_plot_size_v2"] == int(
+        5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
     )
     assert plot_sync_dict_3["last_sync_time"] > 0
     assert plot_sync_dict_3["syncing"] is None
