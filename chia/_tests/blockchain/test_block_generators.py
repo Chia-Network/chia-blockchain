@@ -176,6 +176,16 @@ def test_generator_root_activation() -> None:
     assert not validate_generator_root(b"malformed", root, constants, uint32(10))
 
 
+def test_reencode_2026_input_size_limit() -> None:
+    from chia_rs import reencode_2026, solution_generator_2026
+
+    generator = solution_generator_2026([])
+    assert reencode_2026(generator, len(generator), 0) == generator
+
+    with pytest.raises(ValueError, match=r"^bad encoding$"):
+        reencode_2026(generator, len(generator) - 1, 0)
+
+
 def test_generator_root_ignores_interned_encoding() -> None:
     constants = test_constants.replace(HARD_FORK2_HEIGHT=uint32(0))
     canonical = bytes.fromhex("fdff32303236 01 01 41 03 00 02 01")

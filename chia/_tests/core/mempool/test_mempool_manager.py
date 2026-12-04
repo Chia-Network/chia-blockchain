@@ -13,6 +13,7 @@ import pytest
 from chia_rs import (
     ELIGIBLE_FOR_DEDUP,
     ELIGIBLE_FOR_FF,
+    INTERNED_SPEND_LIST,
     AugSchemeMPL,
     CoinRecord,
     CoinSpend,
@@ -23,6 +24,7 @@ from chia_rs import (
     SpendConditions,
     check_time_locks,
     get_conditions_from_spendbundle,
+    get_flags_for_height_and_constants,
     run_block_generator2,
     supports_fast_forward,
 )
@@ -3682,6 +3684,40 @@ async def test_create_block_generator_custom_spend(
                 assert removal in removals
 
         invariant_check_mempool(mempool_manager.mempool)
+
+
+@pytest.mark.anyio
+async def test_hf2_generator_valid_at_declared_cost() -> None:
+    constants = DEFAULT_CONSTANTS.replace(HARD_FORK2_HEIGHT=uint32(0))
+    flags = get_flags_for_height_and_constants(TEST_HEIGHT, constants)
+    assert flags & INTERNED_SPEND_LIST
+
+    amount = uint64(TEST_COIN.amount - 1)
+    bundle = spend_bundle_from_conditions([[ConditionOpcode.CREATE_COIN, IDENTITY_PUZZLE_HASH, amount]])
+    async with instantiate_mempool_manager(
+        get_coin_records_for_test_coins, constants=constants, minimum_block_fee_per_cost=uint64(0)
+    ) as mempool_manager:
+        _, status, error = await add_spendbundle(mempool_manager, bundle, bundle.name())
+        assert (status, error) == (MempoolInclusionStatus.SUCCESS, None)
+
+        assert mempool_manager.peak is not None
+        generator = mempool_manager.create_block_generator2(mempool_manager.peak.header_hash, 10.0)
+        assert generator is not None
+        assert generator.removals == [TEST_COIN]
+        assert generator.additions == [Coin(TEST_COIN_ID, IDENTITY_PUZZLE_HASH, amount)]
+
+        err, err_msg, conditions = run_block_generator2(
+            bytes(generator.program),
+            generator.generator_refs,
+            generator.cost,
+            flags,
+            generator.signature,
+            None,
+            constants,
+        )
+        assert err is None, err_msg
+        assert conditions is not None
+        assert conditions.cost == generator.cost
 
 
 @pytest.mark.anyio
