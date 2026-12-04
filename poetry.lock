@@ -1856,25 +1856,22 @@ files = [
 
 [[package]]
 name = "diff-cover"
-version = "10.5.1"
+version = "11.0.4"
 description = "Run coverage and linting reports on diffs"
 optional = true
-python-versions = ">=3.10"
+python-versions = ">=3.11"
 groups = ["main"]
 markers = "extra == \"dev\""
 files = [
-    {file = "diff_cover-10.5.1-py3-none-any.whl", hash = "sha256:67ce07494e605b5d7d7b04aeec2cf524950ed0c12f026dd176883cf33c74fba0"},
-    {file = "diff_cover-10.5.1.tar.gz", hash = "sha256:f1c9417c62111e40a81c482c692c5cdd131ff93317baa993044cb291912ebba3"},
+    {file = "diff_cover-11.0.4-py3-none-any.whl", hash = "sha256:41555d73bc237dc35e42927feb70729dc2fb0a6d2ece8c14cfb10d5f4a48b551"},
+    {file = "diff_cover-11.0.4.tar.gz", hash = "sha256:595b03ab755c49bce82c0dd9572e3d3466dd25e32bf19856e8d101991a536921"},
 ]
 
 [package.dependencies]
 chardet = ">=3.0.0"
-Jinja2 = ">=2.7.1"
+jinja2 = ">=2.7.1"
 pluggy = ">=0.13.1,<2"
-Pygments = ">=2.19.1,<3.0.0"
-
-[package.extras]
-toml = ["tomli (>=1.2.1)"]
+pygments = ">=2.19.1,<3"
 
 [[package]]
 name = "distlib"
@@ -5223,4 +5220,4 @@ upnp = ["miniupnpc"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11, <4"
-content-hash = "29ee5d6c7c758b526029d4524628217761966d5ddaa5e2ee660a4906263907ff"
+content-hash = "e8ee56dc8930b1c970e55fe320c8b2c1dd68d4c038e2283ca4fe941ed056345e"
