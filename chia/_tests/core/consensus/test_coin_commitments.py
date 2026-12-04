@@ -70,6 +70,8 @@ def _make_conds(spends: list[tuple[bytes32, list[tuple[bytes32, int, bytes | Non
         0,  # num_atoms
         0,  # num_pairs
         0,  # heap_size
+        0,  # peak_atoms
+        0,  # peak_pairs
     )
 
 
