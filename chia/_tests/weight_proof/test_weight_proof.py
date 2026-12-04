@@ -41,6 +41,7 @@ from chia.full_node.weight_proof import (
     __validate_pospace as _validate_pospace_impl,
 )
 from chia.simulator.block_tools import BlockTools
+from chia.types.blockchain_format.proof_of_space import is_v2_plot
 from chia.util.priority_thread_pool_executor import PriorityThreadPoolExecutor
 
 
@@ -246,28 +247,37 @@ class TestWeightProof:
         default_400_blocks: list[FullBlock],
         blockchain_constants: ConsensusConstants,
     ) -> None:
-        blocks = default_400_blocks
-        _, _, sub_blocks, _ = await load_blocks_dont_validate(blocks, blockchain_constants)
+        _, _, sub_blocks, _ = await load_blocks_dont_validate(default_400_blocks, blockchain_constants)
         block_cache = BlockCache(sub_blocks, mmr_manager=StubMMRManager())
-        target = next(
-            block
-            for block in reversed(blocks)
-            if block.reward_chain_block.proof_of_space.version == 1 and block.height > 0
-        )
-        pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, block_cache, target)
-        assert pre_sp_tx_height < target.height
-        # The filter reduction is after the pre-SP transaction block and at the block itself.
-        constants = _height_dependent_compensation_constants(blockchain_constants, target.height)
-        difficulty = uint64(sub_blocks[target.header_hash].weight - sub_blocks[target.prev_header_hash].weight)
-        expected = _block_required_iters(constants, block_cache, target, difficulty, pre_sp_tx_height)
-        assert expected != _block_required_iters(constants, block_cache, target, difficulty, target.height)
+        distinguishes_heights = False
+        for block in default_400_blocks:
+            rcb = block.reward_chain_block
+            if block.height == 0 or not is_v2_plot(rcb.proof_of_space):
+                continue
 
-        challenge = target.reward_chain_block.pos_ss_cc_challenge_hash
-        required_iters = weight_proof._validate_pospace_recent_chain(
-            constants, block_cache, get_block_header(target), challenge, difficulty, False, challenge
-        )
+            pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, block_cache, block)
+            assert pre_sp_tx_height < block.height
+            # Place the reduction at the block height so the two heights select different filter eras.
+            constants = _height_dependent_compensation_constants(blockchain_constants, block.height)
+            difficulty = uint64(sub_blocks[block.header_hash].weight - sub_blocks[block.prev_header_hash].weight)
+            expected = _block_required_iters(constants, block_cache, block, difficulty, pre_sp_tx_height)
+            if expected != _block_required_iters(constants, block_cache, block, difficulty, block.height):
+                distinguishes_heights = True
 
-        assert required_iters == expected
+            # Supply the proof's challenge for both cases to isolate the height selection.
+            challenge = rcb.pos_ss_cc_challenge_hash
+            required_iters = weight_proof._validate_pospace_recent_chain(
+                constants,
+                block_cache,
+                get_block_header(block),
+                challenge,
+                difficulty,
+                is_overflow_block(constants, rcb.signage_point_index),
+                challenge,
+            )
+            assert required_iters == expected, f"required iterations differ at block height {block.height}"
+
+        assert distinguishes_heights, "no V2 block in the fixture distinguishes the two filter eras"
 
     @pytest.mark.anyio
     @pytest.mark.limit_consensus_modes(
