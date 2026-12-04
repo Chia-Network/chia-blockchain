@@ -167,11 +167,14 @@ jobs:
       arch: intel
       arch-emoji: 🌀
       collect-junit: false
+  # On the private repo, pull requests skip macOS tests. Merges keep them, and a
+  # developer can run them on a branch with "Run workflow", unticking the other OSes.
   macos-arm:
     if: |
       !cancelled() &&
       needs.configure.result == 'success' &&
-      (github.event_name != 'workflow_dispatch' || inputs.run-macos-arm)
+      (github.event_name != 'workflow_dispatch' || inputs.run-macos-arm) &&
+      !(github.event.repository.visibility == 'private' && github.event_name == 'pull_request')
     uses: ./.github/workflows/test-single.yml
     needs: configure
     with:
@@ -246,7 +249,12 @@ jobs:
       collect-junit: false
 
   coverage:
-    if: always() && github.repository_owner == 'Chia-Network' && needs.configure.result != 'skipped'
+    # Private repo runs only collect coverage on Linux, so a manual run without Linux has none to report.
+    if: |
+      always() &&
+      github.repository_owner == 'Chia-Network' &&
+      needs.configure.result != 'skipped' &&
+      !(github.event.repository.visibility == 'private' && github.event_name == 'workflow_dispatch' && !inputs.run-linux-intel)
     name: ${{ matrix.os.emoji }} Coverage - ${{ matrix.python.name }}
     runs-on: ${{ github.event.repository.visibility == 'private' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.os.runs-on }}
     needs:
@@ -276,7 +284,9 @@ jobs:
         id: alls-green
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ github.event.repository.visibility == 'private' && 'macos-intel,ubuntu-arm' || '[]' }}
+          # A private manual run may skip any OS left unticked. Public runs allow no skips, so a
+          # partial manual run there never uploads partial coverage to Coveralls.
+          allowed-skips: ${{ github.event.repository.visibility == 'private' && (github.event_name == 'workflow_dispatch' && 'macos-intel,macos-arm,ubuntu-intel,ubuntu-arm,windows' || 'macos-intel,macos-arm,ubuntu-arm') || '[]' }}
 
       - uses: actions/checkout@v7
         with:
