@@ -7,7 +7,6 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64, uint128
 
 from chia.protocols import timelord_protocol
-from chia.timelord.iters_from_block import iters_from_block
 from chia.timelord.types import Chain, StateType
 from chia.types.blockchain_format.classgroup import ClassgroupElement
 
@@ -66,14 +65,9 @@ class LastState:
                 self.last_tx_block_block_height = state.reward_chain_block.height
                 self.last_tx_block_total_iters = self.total_iters
                 self.last_tx_block_sp_index = state.reward_chain_block.signage_point_index
-            _, self.last_ip = iters_from_block(
-                self.constants,
-                state.reward_chain_block,
-                state.sub_slot_iters,
-                state.difficulty,
-                state.reward_chain_block.height,
-                self.last_tx_block_block_height,
-            )
+            # Block validation requires the CC IP VDF to end at the block's ip_iters. The timelord
+            # does not know the pre-SP transaction height that V2 strength compensation needs.
+            self.last_ip = state.reward_chain_block.challenge_chain_ip_vdf.number_of_iterations
             self.reward_challenge_cache = state.previous_reward_challenges
             self.last_challenge_sb_or_eos_total_iters = self.peak.last_challenge_sb_or_eos_total_iters
             self.new_epoch = False

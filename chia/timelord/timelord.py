@@ -589,7 +589,9 @@ class Timelord:
                             self.last_state.get_sub_slot_iters(),
                             self.last_state.get_difficulty(),
                             self.get_height(),
-                            uint32(0),
+                            # Use the same transaction height as scheduling, so the V2 strength
+                            # compensation matches the infusion iterations that were scheduled.
+                            self.last_state.get_last_tx_height(),
                         )
                     except Exception as e:
                         log.error(f"Error {e}")
