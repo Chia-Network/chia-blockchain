@@ -16,10 +16,9 @@ from chia.util.streamable import Streamable, streamable
 from chia.wallet.cat_wallet.cat_constants import DEFAULT_CATS
 from chia.wallet.cat_wallet.cat_info import RCATInfo
 from chia.wallet.cat_wallet.cat_utils import (
-    CAT_MOD_HASH,
     CAT_MOD_HASH_HASH,
     QUOTED_CAT_MOD_HASH,
-    construct_cat_puzzle,
+    CATPuzzle,
 )
 from chia.wallet.cat_wallet.cat_wallet import CATWallet
 from chia.wallet.cat_wallet.lineage_store import CATLineageStore
@@ -34,7 +33,10 @@ from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle, UnknownSolution
 from chia.wallet.util.curry_and_treehash import curry_and_treehash
 from chia.wallet.util.wallet_types import WalletType
-from chia.wallet.vc_wallet.vc_drivers import RevocationLayer, RevocationLayerSolution
+from chia.wallet.vc_wallet.vc_drivers import (
+    RevocationLayer,
+    RevocationLayerSolution,
+)
 from chia.wallet.wallet import Wallet
 from chia.wallet.wallet_info import WalletInfo
 from chia.wallet.wallet_protocol import WalletProtocol
@@ -280,12 +282,10 @@ class RCATWallet(CATWallet):
             inner_puzzle=UnknownPuzzle(known_tree_hash=hint),
         ).tree_hash
         if (
-            construct_cat_puzzle(
-                Program.to(CAT_MOD_HASH),
-                self.info.limitations_program_hash,
-                hint_inner_hash,
-                mod_code_hash=CAT_MOD_HASH_HASH,
-            ).get_tree_hash_precalc(hint, CAT_MOD_HASH, CAT_MOD_HASH_HASH, hint_inner_hash)
+            CATPuzzle(
+                tail_hash=self.info.limitations_program_hash,
+                inner_puzzle=UnknownPuzzle(known_tree_hash=hint_inner_hash),
+            ).tree_hash
             == coin.puzzle_hash
         ):
             return True
