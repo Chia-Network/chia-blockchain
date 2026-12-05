@@ -758,6 +758,8 @@ data_layer:
   # Data for running a data layer server.
   host_ip: 0.0.0.0
   host_port: 8575
+  # Use UPnP to attempt to open host_port on your gateway for the data layer HTTP server
+  enable_upnp: True
   # Data for running a data layer client.
   manage_data_interval: 60
   selected_network: *selected_network
