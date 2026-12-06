@@ -6,21 +6,15 @@ from typing import TYPE_CHECKING, ClassVar
 
 from chia_rs.sized_ints import uint64
 
+from chia.consensus.pot_iterations import is_overflow_block
 from chia.protocols import timelord_protocol
 from chia.protocols.timelord_protocol import NewPeakTimelord
 from chia.rpc.rpc_server import StateChangedProtocol
 from chia.server.api_protocol import ApiMetadata
-from chia.timelord.iters_from_block import iters_from_block
 from chia.timelord.timelord import Timelord
 from chia.timelord.types import Chain, IterationType, StateType
 
 log = logging.getLogger(__name__)
-
-
-def overflow_sp_total_iters(
-    overflow_ip_total_iters: int, ip_iters: uint64, sp_iters: uint64, sub_slot_iters: uint64
-) -> int:
-    return overflow_ip_total_iters - int(ip_iters) + int(sp_iters) - int(sub_slot_iters)
 
 
 class TimelordAPI:
@@ -148,23 +142,15 @@ class TimelordAPI:
         async with self.timelord.lock:
             if self.timelord.bluebox_mode:
                 return None
-            try:
-                # The infusion height is an upper bound for the pre-SP transaction height, so a valid V2
-                # block cannot fail here with required iterations above the consensus value. This ip_iters
-                # is an estimate: it is below the SP iterations exactly for overflow blocks, and its error
-                # is less than one SP interval. Infusion uses the validated total_iters instead.
-                sp_iters, ip_iters = iters_from_block(
-                    self.timelord.constants,
-                    new_unfinished_block.reward_chain_block,
-                    self.timelord.last_state.get_sub_slot_iters(),
-                    self.timelord.last_state.get_difficulty(),
-                    self.timelord.get_height(),
-                    self.timelord.get_height(),
-                )
-            except Exception:
+            # The full node validated the block, so the timelord does not check the proof of space again.
+            # Infusion uses the validated total_iters. Reject an invalid SP index here, because the iteration
+            # helpers raise for it and cached blocks are also processed outside this handler.
+            signage_point_index = new_unfinished_block.reward_chain_block.signage_point_index
+            if signage_point_index >= self.timelord.constants.NUM_SPS_SUB_SLOT:
+                log.warning(f"Dropping unfinished block with invalid signage point index {signage_point_index}")
                 return None
             last_ip_iters = self.timelord.last_state.get_last_ip()
-            if sp_iters > ip_iters:
+            if is_overflow_block(self.timelord.constants, signage_point_index):
                 current_total_iters = int(self.timelord.last_state.get_total_iters())
                 overflow_ip_total_iters = int(new_unfinished_block.reward_chain_block.total_iters)
                 # If the IP is already behind us, this overflow block can only block future peaks.
@@ -176,18 +162,10 @@ class TimelordAPI:
                     self.timelord.overflow_blocks.append(new_unfinished_block)
                     log.debug(f"Overflow unfinished block, total {self.timelord.total_unfinished}")
                     return None
-                # Schedule late overflow only when this EOS is between its SP and IP.
-                if (
-                    overflow_sp_total_iters(
-                        overflow_ip_total_iters, ip_iters, sp_iters, self.timelord.last_state.get_sub_slot_iters()
-                    )
-                    >= current_total_iters
-                ):
-                    self.timelord.overflow_blocks.append(new_unfinished_block)
-                    log.debug(f"Overflow unfinished block, total {self.timelord.total_unfinished}")
-                    return None
+                # Schedule late overflow only when this EOS is between its SP and IP. An overflow block has its SP
+                # in the sub-slot before its IP, so _can_infuse_unfinished_block accepts it only when its validated
+                # total_iters is in the sub-slot that this EOS starts.
                 overflow_iters = self.timelord._can_infuse_unfinished_block(new_unfinished_block)
-                # The overflow is in this EOS window and can be infused now.
                 if overflow_iters:
                     self._schedule_unfinished_block(new_unfinished_block, overflow_iters)
                     log.debug(f"Late overflow unfinished block, total {self.timelord.total_unfinished}")

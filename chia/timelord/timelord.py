@@ -37,7 +37,6 @@ from chia.protocols.protocol_message_types import ProtocolMessageTypes
 from chia.rpc.rpc_server import StateChangedProtocol, default_get_connections
 from chia.server.server import ChiaServer
 from chia.server.ws_connection import WSChiaConnection
-from chia.timelord.iters_from_block import iters_from_block
 from chia.timelord.timelord_state import LastState
 from chia.timelord.types import Chain, IterationType, StateType
 from chia.types.blockchain_format.classgroup import ClassgroupElement
@@ -272,7 +271,7 @@ class Timelord:
         Return the block's infusion iterations from the start of the current sub-slot, or None if the
         infusion point is not in the current sub-slot.
         The full node validated total_iters with the pre-SP transaction height. V2 strength compensation
-        depends on that height, which the timelord does not know, so iters_from_block can only estimate it.
+        depends on that height, which the timelord does not know, so it cannot calculate these iterations itself.
         """
         sub_slot_start_total_iters = int(self.last_state.get_total_iters()) - int(self.last_state.get_last_ip())
         ip_iters = int(block.reward_chain_block.total_iters) - sub_slot_start_total_iters
@@ -283,23 +282,11 @@ class Timelord:
     def _can_infuse_unfinished_block(self, block: timelord_protocol.NewUnfinishedBlockTimelord) -> uint64 | None:
         assert self.last_state is not None
         sub_slot_iters = self.last_state.get_sub_slot_iters()
-        difficulty = self.last_state.get_difficulty()
         ip_iters = self.last_state.get_last_ip()
-        rc_block = block.reward_chain_block
-        try:
-            # Only the SP iterations are used. The infusion height is an upper bound for the pre-SP
-            # transaction height, so the V2 required iterations are never above the consensus value.
-            block_sp_iters, _ = iters_from_block(
-                self.constants,
-                rc_block,
-                sub_slot_iters,
-                difficulty,
-                self.get_height(),
-                self.get_height(),
-            )
-        except Exception as e:
-            log.warning(f"Received invalid unfinished block: {e}.")
-            return None
+        # The full node validated the proof of space and total_iters, so the timelord does not check the proof again.
+        block_sp_iters = calculate_sp_iters(
+            self.constants, sub_slot_iters, block.reward_chain_block.signage_point_index
+        )
         block_ip_iters = self.unfinished_block_ip_iters(block)
         if block_ip_iters is None:
             return None

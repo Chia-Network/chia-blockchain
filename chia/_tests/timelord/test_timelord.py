@@ -23,9 +23,7 @@ from chia._tests.weight_proof.test_weight_proof import (
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.consensus.pot_iterations import calculate_ip_iters, is_overflow_block
 from chia.protocols import timelord_protocol
-from chia.timelord import iters_from_block as iters_from_block_module
 from chia.timelord import timelord as timelord_module
-from chia.timelord.iters_from_block import iters_from_block
 from chia.timelord.timelord import Timelord
 from chia.timelord.timelord_api import TimelordAPI
 from chia.timelord.timelord_service import TimelordService
@@ -39,38 +37,6 @@ from chia.types.blockchain_format.vdf import VDFInfo, VDFProof
 async def test_timelord_has_no_server(timelord_service: TimelordService) -> None:
     timelord_server = timelord_service._node.server
     assert timelord_server.webserver is None
-
-
-@pytest.mark.limit_consensus_modes(
-    allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
-    reason="needs a fixture containing V2 proofs",
-)
-def test_iters_from_block_validates_v2_pospace_height_agnostically(
-    default_400_blocks: list[FullBlock],
-    blockchain_constants: ConsensusConstants,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    target_block = next(
-        block for block in default_400_blocks if block.reward_chain_block.proof_of_space.version == 1
-    ).reward_chain_block
-    captured_kwargs: dict[str, object] = {}
-
-    def capture_validate_pospace(*args: object, **kwargs: object) -> uint64:
-        captured_kwargs.update(kwargs)
-        return uint64(1)
-
-    monkeypatch.setattr(iters_from_block_module, "validate_pospace_and_get_required_iters", capture_validate_pospace)
-
-    iters_from_block(
-        blockchain_constants,
-        target_block,
-        blockchain_constants.SUB_SLOT_ITERS_STARTING,
-        blockchain_constants.DIFFICULTY_STARTING,
-        target_block.height,
-        uint32(0),
-    )
-
-    assert captured_kwargs["height_agnostic"] is True
 
 
 def _difficulty(block_records: dict[bytes32, BlockRecord], block: FullBlock) -> uint64:
@@ -132,13 +98,11 @@ async def test_peak_last_ip_ignores_filter_reduction_at_peak_height(
         constants, peak_record.sub_slot_iters, rcb.signage_point_index, exact_required_iters
     )
     assert rcb.challenge_chain_ip_vdf.number_of_iterations == exact_ip_iters
-    _, ip_iters_after_reduction = iters_from_block(
-        constants,
-        rcb,
-        peak_record.sub_slot_iters,
-        _difficulty(block_records, peak),
-        peak.height,
-        peak.height,
+    required_iters_after_reduction = _block_required_iters(
+        constants, blockchain, peak, _difficulty(block_records, peak), peak.height
+    )
+    ip_iters_after_reduction = calculate_ip_iters(
+        constants, peak_record.sub_slot_iters, rcb.signage_point_index, required_iters_after_reduction
     )
     assert ip_iters_after_reduction != rcb.challenge_chain_ip_vdf.number_of_iterations
 
