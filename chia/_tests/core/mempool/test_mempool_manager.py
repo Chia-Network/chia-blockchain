@@ -41,12 +41,15 @@ from chia.full_node.eligible_coin_spends import (
     IdenticalSpendDedup,
     SkipDedup,
 )
-from chia.full_node.mempool import MAX_SKIPPED_ITEMS, PRIORITY_TX_THRESHOLD
+from chia.full_node.mempool import (
+    DEFAULT_MINIMUM_BLOCK_FEE_PER_COST,
+    MAX_SKIPPED_ITEMS,
+    MINIMUM_BLOCK_FEE_EXPIRATION,
+    PRIORITY_TX_THRESHOLD,
+)
 from chia.full_node.mempool_manager import (
     DEFAULT_MAX_SPENDS_PER_ITEM,
-    DEFAULT_MINIMUM_BLOCK_FEE_PER_COST,
     MEMPOOL_MIN_FEE_INCREASE,
-    MINIMUM_BLOCK_FEE_EXPIRATION,
     LogMempoolMode,
     MempoolManager,
     TimelockConditions,
@@ -106,6 +109,7 @@ TEST_COIN3 = Coin(IDENTITY_PUZZLE_HASH, IDENTITY_PUZZLE_HASH, TEST_COIN_AMOUNT3)
 TEST_COIN_ID3 = TEST_COIN3.name()
 TEST_COIN_RECORD3 = CoinRecord(TEST_COIN3, uint32(0), uint32(0), False, TEST_TIMESTAMP)
 TEST_HEIGHT = uint32(5)
+TEST_MINIMUM_FEE_ESTIMATE_PER_COST = 5
 
 
 @pytest.fixture(name="test_bundles")
@@ -454,6 +458,8 @@ def make_test_conds(
         num_atoms,
         num_pairs,
         0,
+        num_atoms,
+        num_pairs,
     )
 
 
@@ -3829,6 +3835,27 @@ async def test_new_peak_txs_added(condition_and_error: tuple[ConditionOpcode, Er
         # The item gets retried successfully now
         assert new_peak_info.spend_bundle_ids == [sb_name]
         assert mempool_manager.get_mempool_item(sb_name, include_pending=False) is not None
+
+
+@pytest.mark.anyio
+# The minimum fee estimate applies until it expires
+@pytest.mark.parametrize(
+    "peak_timestamp, minimum_fee_estimate_per_cost",
+    [(MINIMUM_BLOCK_FEE_EXPIRATION - 1, TEST_MINIMUM_FEE_ESTIMATE_PER_COST), (MINIMUM_BLOCK_FEE_EXPIRATION, 0)],
+)
+async def test_fee_estimates_use_minimum_fee_estimate(peak_timestamp: int, minimum_fee_estimate_per_cost: int) -> None:
+    """
+    Covers fee estimates to make sure they don't go below the minimum fee
+    estimate per cost until it expires.
+    """
+    async with instantiate_mempool_manager(
+        get_coin_records=zero_calls_get_coin_records,
+        block_timestamp=uint64(peak_timestamp),
+        minimum_block_fee_per_cost=uint64(0),
+    ) as mempool_manager:
+        # The estimate should be the minimum fee estimate as we have no data
+        fee_rate = mempool_manager.mempool.fee_estimator.estimate_fee_rate(time_offset_seconds=60)
+        assert fee_rate.mojos_per_clvm_cost == minimum_fee_estimate_per_cost
 
 
 @pytest.mark.anyio

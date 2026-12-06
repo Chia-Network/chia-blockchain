@@ -1299,33 +1299,33 @@ pytest = ">=8.3.3,<9.0.0"
 
 [[package]]
 name = "chia-rs"
-version = "0.55.0"
+version = "0.56.1"
 description = ""
 optional = false
 python-versions = "*"
 groups = ["main"]
 files = [
-    {file = "chia_rs-0.55.0-cp311-cp311-macosx_13_0_arm64.whl", hash = "sha256:2789db3b7ece8b040f4a5537753a18a2534f90d327b962b5c32cf3b99f3f7d4d"},
-    {file = "chia_rs-0.55.0-cp311-cp311-macosx_13_0_x86_64.whl", hash = "sha256:7029d0b7b885576b8d7040efa2450c8ced47f78ad834506cd9db86872c43488e"},
-    {file = "chia_rs-0.55.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:3b9519f72c7625be943d40ffc9762ffa564bfb504c25bb1e77a9d8067cd9d538"},
-    {file = "chia_rs-0.55.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:bf6b37b1d6ad055e16cd4401bc518d1251361ae91cc49826445d75cd8d4ad7e4"},
-    {file = "chia_rs-0.55.0-cp311-cp311-win_amd64.whl", hash = "sha256:5420f07e1c0143dc91ae3cd2bdd2cd486d4a7f40be3b43eeb1d7832211207908"},
-    {file = "chia_rs-0.55.0-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:3f3c3e2bd36f4805fb5dafd2fb817056eefcfcce50394bdf0b2097610524c2fb"},
-    {file = "chia_rs-0.55.0-cp312-cp312-macosx_13_0_x86_64.whl", hash = "sha256:b9a63b8b05bda4c55619acbf16d18875a1673a80a2170661e8727e51a7a1ba6a"},
-    {file = "chia_rs-0.55.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:4c3e20e958471659fbffb58fce44693d5a78ed4e8e168713b6fcac79f354bfb5"},
-    {file = "chia_rs-0.55.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:32c5b5a65f96616a3bf5da55adb5057a6181af658c37f520d46fe85ac6447c94"},
-    {file = "chia_rs-0.55.0-cp312-cp312-win_amd64.whl", hash = "sha256:9a72d1136cee378a57c2af1e6e239db5649c687ce7a7bf3289a8fe52b5729bb3"},
-    {file = "chia_rs-0.55.0-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:ad0c4b250741cb21e618ea2d8fcf72a136bcfafbe1a244d00b3e4e5dea03cd69"},
-    {file = "chia_rs-0.55.0-cp313-cp313-macosx_13_0_x86_64.whl", hash = "sha256:81df458877a353311dbc06540fa1d2ff8db7662593636171d7836a3272815009"},
-    {file = "chia_rs-0.55.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:d8037a1d129647c1b41f5b3c1f1a675822c589ae9f3b4aecb404e53899cb53e5"},
-    {file = "chia_rs-0.55.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:7c4d0956b07afcbf424a4267f26e311e32073db37d60c2e3219ff300115acde7"},
-    {file = "chia_rs-0.55.0-cp313-cp313-win_amd64.whl", hash = "sha256:be666a443ffc24cf2172b38723761dcad6c100d3139905d01fe16c609cca8400"},
-    {file = "chia_rs-0.55.0-cp314-cp314-macosx_13_0_arm64.whl", hash = "sha256:edcb47da414bd90db05fe399403f618cf8fdd1457f68e7001271febef7123c8c"},
-    {file = "chia_rs-0.55.0-cp314-cp314-macosx_13_0_x86_64.whl", hash = "sha256:bba6ff514915090e37018641911e377ea40b8036ce04837017e710736dbfe930"},
-    {file = "chia_rs-0.55.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:042d0ba0e6098e5968ca8c9e8d1ce64cbea4b24e2de1108aaad615fc766bcabb"},
-    {file = "chia_rs-0.55.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:67f95571b0084d2f9dda4408fb44b4eebfa3d90d91f638483eaa1794c2886dab"},
-    {file = "chia_rs-0.55.0-cp314-cp314-win_amd64.whl", hash = "sha256:5b58fe87e42e2d2cfdb79bb77d36d2563da4df522d2056d2e3e74bf5ed4820ca"},
-    {file = "chia_rs-0.55.0.tar.gz", hash = "sha256:7795856f1c3857f91b4a4bf28829d547ecf12b6ba02b34dbd0e7385bda6e1054"},
+    {file = "chia_rs-0.56.1-cp311-cp311-macosx_13_0_arm64.whl", hash = "sha256:69a95a61e6a9dca4f2a07a02aea1d89c395432bc63b0d197d2ae8f5d981f2069"},
+    {file = "chia_rs-0.56.1-cp311-cp311-macosx_13_0_x86_64.whl", hash = "sha256:3f43a867560f6b77cbb020475772e1e9bbc3696237add4471c6b65f79a35e3a3"},
+    {file = "chia_rs-0.56.1-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:b0e217dd5bcd1063f6be8039b7e3600b93e45039e8e62e8911c0830d441cfc5c"},
+    {file = "chia_rs-0.56.1-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:83c0cb353c0683c4cf15b6bfcba6becd99e97b4daddd096d0e3471259821cb61"},
+    {file = "chia_rs-0.56.1-cp311-cp311-win_amd64.whl", hash = "sha256:3fc40674293d9a9cc74cb0bc0fb9e1bbb726e1acb9a57b98a71efadb43a41cd9"},
+    {file = "chia_rs-0.56.1-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:ee3e4bbe6c0e8b4c1bda4492b2290619d1a27ab850b1ae9ff4f81185aa84955e"},
+    {file = "chia_rs-0.56.1-cp312-cp312-macosx_13_0_x86_64.whl", hash = "sha256:d189de354b643f7d0670150d48ec56cc0989e27d595aedec21bc713a29233501"},
+    {file = "chia_rs-0.56.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:298eebe8f4a1586b6d8879c3588336f9966691d395b8e4162b8de3b21140fd6e"},
+    {file = "chia_rs-0.56.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:faefe4d7e7661321f9a9b62f20750df0f61e58f6f6039258857fc44b466a8f86"},
+    {file = "chia_rs-0.56.1-cp312-cp312-win_amd64.whl", hash = "sha256:77e8a2cf9260d888a09b78457b3f08bb4e6f90779c4b296fa6e29144ff5d7f4f"},
+    {file = "chia_rs-0.56.1-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:700bbace6f0c3322f6502f949ea805f827e8fe014ca41751c154f86e0c18e53b"},
+    {file = "chia_rs-0.56.1-cp313-cp313-macosx_13_0_x86_64.whl", hash = "sha256:13661e7d0e78a5e70915f2435b8a5018f4b0ba57d3733b25ca3c8b71ccf1ea12"},
+    {file = "chia_rs-0.56.1-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:d6235ca6d4024ef43216e6936d0631b2a13aadb9186978cf47c7293a9bf334c4"},
+    {file = "chia_rs-0.56.1-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:987950dbf616161b9c9f9165cbce2b1d4619bdfac1d341f25061c1e8697f6301"},
+    {file = "chia_rs-0.56.1-cp313-cp313-win_amd64.whl", hash = "sha256:153f3fdb2e333f3153c584498c149c9ad054585862d1932751a775688d382ab6"},
+    {file = "chia_rs-0.56.1-cp314-cp314-macosx_13_0_arm64.whl", hash = "sha256:1c873ba71c268fd58bd8f607303856653ab2aa7012098a030d15d112aa66ccc9"},
+    {file = "chia_rs-0.56.1-cp314-cp314-macosx_13_0_x86_64.whl", hash = "sha256:e556879d29bf3df145ea67acb8294728e2f5300c8e27787432de2bfbe4eaae10"},
+    {file = "chia_rs-0.56.1-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:afbba481af5eec9a54d8b7ccc1f5c3564255b30a892e18dd0e0896693c630dc5"},
+    {file = "chia_rs-0.56.1-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:e1916af0fbb0da92d1ffbf6f556e94484c681af90cf0a56b1a8f88940be7931c"},
+    {file = "chia_rs-0.56.1-cp314-cp314-win_amd64.whl", hash = "sha256:99f6cae400719bf0c52df409ce03a3a2a973a638acd158899b81cf54ae95f965"},
+    {file = "chia_rs-0.56.1.tar.gz", hash = "sha256:59d4456a156331d9916641332d873ab8f457df9f114e5286be0ddddaeb340a02"},
 ]
 
 [package.dependencies]
@@ -5223,4 +5223,4 @@ upnp = ["miniupnpc"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11, <4"
-content-hash = "d76f56fb61ac5cc0c919d5d4482be8727bc8b30ec5a26cc9bf35d09ab01cde32"
+content-hash = "29ee5d6c7c758b526029d4524628217761966d5ddaa5e2ee660a4906263907ff"

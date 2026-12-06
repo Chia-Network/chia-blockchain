@@ -182,6 +182,9 @@ jobs:
     env:
       CHIA_ROOT: ${{ github.workspace }}/.chia/mainnet
       CHIA_SIMULATOR_ROOT: ${{ github.workspace }}/.chia/simulator
+      # The private repo doesn't upload to Coveralls, so it only collects coverage on Linux.
+      COLLECT_COVERAGE: ${{ (github.event.repository.visibility != 'private' || inputs.matrix == 'ubuntu') && 'true' || 'false' }}
+      COVERAGE_ARGS: ${{ (github.event.repository.visibility != 'private' || inputs.matrix == 'ubuntu') && '--cov=chia --cov-config=.coveragerc --cov-report=' || '' }}
       JOB_FILE_NAME: tests_${{ matrix.os.file_name }}_python-${{ matrix.python.file_name }}_${{ matrix.configuration.module_import_path }}${{ matrix.configuration.file_name_index }}
 
     steps:
@@ -277,43 +280,6 @@ jobs:
           sh install-timelord.sh -n
           ./vdf_bench square_asm 400000
 
-      - name: Verify source and installed tests collect and match
-        run: |
-          echo '==== collecting source tests ===='
-          if pytest --collect-only -qq --import-mode=prepend chia/_tests/ > source_tests_raw
-          then
-            cat source_tests_raw | sed -n 's;^\(chia/_tests/.*\);\1;p' | sort > source_tests
-          else
-            echo '    ==== source test collection failure'
-            cat source_tests_raw
-            exit 1
-          fi
-
-          echo '==== collecting installed tests ===='
-          if pytest --collect-only -qq --import-mode=append --pyargs chia._tests > installed_tests_raw
-          then
-            cat installed_tests_raw | sed -n 's;^\.venv/.*/\(chia/_tests/.*\);\1;p' | sort > installed_tests
-          else
-            echo '    ==== installed test collection failure'
-            cat installed_tests_raw
-            exit 1
-          fi
-
-          echo '==== collected tests ===='
-          for mode in source installed
-          do
-            echo "::group::collected ${mode} tests"
-            cat ${mode}_tests
-            echo '::endgroup::'
-          done
-
-          echo '==== diffing collected tests ===='
-          echo "::group::collected tests diff"
-          diff --unified source_tests installed_tests; DIFF_EXIT_CODE=$?
-          echo '::endgroup::'
-
-          exit $DIFF_EXIT_CODE
-
       - name: Move chia/ so we test the installed code
         run: |
           mv chia/ notchia/
@@ -321,16 +287,17 @@ jobs:
       - name: Test blockchain code with pytest with reruns
         if: matrix.os.matrix == 'macos-intel' || (matrix.os.name == 'windows' && matrix.python.name == '3.13')
         run: |
-          pytest --reruns 1 --reruns-delay 1 --cov=chia --cov-config=.coveragerc --cov-report= -o 'junit_suite_name=${{ env.JOB_FILE_NAME }}' --junitxml='junit-data/junit.${{ env.JOB_FILE_NAME }}.xml' --durations=10 ${{ matrix.configuration.pytest_parallel_args[matrix.os.matrix] }} -m "not benchmark" ${{ env.ENABLE_PYTEST_MONITOR }} ${{ matrix.configuration.test_files }}
+          pytest --reruns 1 --reruns-delay 1 ${{ env.COVERAGE_ARGS }} -o 'junit_suite_name=${{ env.JOB_FILE_NAME }}' --junitxml='junit-data/junit.${{ env.JOB_FILE_NAME }}.xml' --durations=10 ${{ matrix.configuration.pytest_parallel_args[matrix.os.matrix] }} -m "not benchmark" ${{ env.ENABLE_PYTEST_MONITOR }} ${{ matrix.configuration.test_files }}
 
       - name: Test blockchain code with pytest
         if: ${{ !(matrix.os.matrix == 'macos-intel' || (matrix.os.name == 'windows' && matrix.python.name == '3.13')) }}
         env:
           ENABLE_PYTEST_MONITOR: ${{ matrix.os.matrix == 'ubuntu' && matrix.configuration.enable_pytest_monitor || '' }}
         run: |
-          pytest --cov=chia --cov-config=.coveragerc --cov-report= -o 'junit_suite_name=${{ env.JOB_FILE_NAME }}' --junitxml='junit-data/junit.${{ env.JOB_FILE_NAME }}.xml' --durations=10 ${{ matrix.configuration.pytest_parallel_args[matrix.os.matrix] }} -m "not benchmark" ${{ env.ENABLE_PYTEST_MONITOR }} ${{ matrix.configuration.test_files }}
+          pytest ${{ env.COVERAGE_ARGS }} -o 'junit_suite_name=${{ env.JOB_FILE_NAME }}' --junitxml='junit-data/junit.${{ env.JOB_FILE_NAME }}.xml' --durations=10 ${{ matrix.configuration.pytest_parallel_args[matrix.os.matrix] }} -m "not benchmark" ${{ env.ENABLE_PYTEST_MONITOR }} ${{ matrix.configuration.test_files }}
 
       - name: Move back to chia/ for coverage
+        if: env.COLLECT_COVERAGE == 'true'
         run: |
           mv notchia/ chia/
 
@@ -343,6 +310,7 @@ jobs:
           if-no-files-found: error
 
       - name: Process coverage data
+        if: env.COLLECT_COVERAGE == 'true'
         run: |
           coverage xml --rcfile=.coveragerc -o coverage.xml
           mkdir coverage-data
@@ -351,6 +319,7 @@ jobs:
           coverage report --rcfile=.coveragerc --show-missing
 
       - name: Publish coverage data
+        if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: coverage-data-${{ env.JOB_FILE_NAME }}

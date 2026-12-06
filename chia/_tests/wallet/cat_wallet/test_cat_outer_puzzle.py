@@ -8,20 +8,31 @@ from clvm_tools.binutils import disassemble
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
-from chia.wallet.cat_wallet.cat_utils import CAT_MOD, construct_cat_puzzle
+from chia.wallet.cat_wallet.cat_utils import (
+    CAT_MOD,
+    CATCorePuzzles,
+    CATPuzzle,
+)
 from chia.wallet.conditions import CreateCoin
 from chia.wallet.outer_puzzles import construct_puzzle, get_inner_puzzle, get_inner_solution, match_puzzle, solve_puzzle
 from chia.wallet.puzzle_drivers import PuzzleInfo, Solver
 from chia.wallet.puzzles.puzzle_drivers import ACSSolution, UnknownPuzzle
+from chia.wallet.util.curry_and_treehash import calculate_hash_of_quoted_mod_hash
+
+
+def test_cat_core_puzzles_computed_hashes() -> None:
+    puzzles = CATCorePuzzles(cat_mod_hash_pre_computed=None, hash_of_quoted_mod_hash_pre_computed=None)
+    assert puzzles.cat_mod_hash == CAT_MOD.get_tree_hash()
+    assert puzzles.hash_of_quoted_mod_hash == calculate_hash_of_quoted_mod_hash(puzzles.cat_mod_hash)
 
 
 def test_cat_outer_puzzle() -> None:
     ACS = Program.to(1)
     tail = bytes32.zeros
-    cat_puzzle: Program = construct_cat_puzzle(CAT_MOD, tail, ACS)
-    double_cat_puzzle: Program = construct_cat_puzzle(CAT_MOD, tail, cat_puzzle)
-    uncurried_cat_puzzle = UnknownPuzzle(known_program=double_cat_puzzle)
-    cat_driver: PuzzleInfo | None = match_puzzle(uncurried_cat_puzzle)
+    cat_puzzle: Program = CATPuzzle(tail_hash=tail, inner_puzzle=UnknownPuzzle(known_program=ACS)).program
+    double_cat_puzzle: Program = CATPuzzle(tail_hash=tail, inner_puzzle=UnknownPuzzle(known_program=cat_puzzle)).program
+    unknown_cat_puzzle = UnknownPuzzle(known_program=double_cat_puzzle)
+    cat_driver: PuzzleInfo | None = match_puzzle(unknown_cat_puzzle)
 
     assert cat_driver is not None
     assert cat_driver.type() == "CAT"
@@ -31,7 +42,7 @@ def test_cat_outer_puzzle() -> None:
     assert inside_cat_driver.type() == "CAT"
     assert inside_cat_driver["tail"] == tail
     assert construct_puzzle(cat_driver, ACS) == double_cat_puzzle
-    assert get_inner_puzzle(cat_driver, uncurried_cat_puzzle) == ACS
+    assert get_inner_puzzle(cat_driver, unknown_cat_puzzle) == ACS
 
     # Set up for solve
     parent_coin = Coin(tail, double_cat_puzzle.get_tree_hash(), uint64(100))

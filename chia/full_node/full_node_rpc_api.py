@@ -194,6 +194,8 @@ class FullNodeRpcApi:
                     "difficulty": 0,
                     "sub_slot_iters": 0,
                     "space": 0,
+                    "space_v1": 0,
+                    "space_v2": 0,
                     "average_block_time": None,
                     "mempool_size": 0,
                     "mempool_cost": 0,
@@ -245,7 +247,7 @@ class FullNodeRpcApi:
             )
             average_block_time = await get_average_block_time(self.service.blockchain, peak, 4608)
         else:
-            space = {"space": uint128(0)}
+            space = {"space": uint128(0), "space_v1": uint128(0), "space_v2": uint128(0)}
 
         if self.service.mempool_manager is not None:
             mempool_size = self.service.mempool_manager.mempool.size()
@@ -281,6 +283,8 @@ class FullNodeRpcApi:
                 "difficulty": difficulty,
                 "sub_slot_iters": sub_slot_iters,
                 "space": space["space"],
+                "space_v1": space["space_v1"],
+                "space_v2": space["space_v2"],
                 "average_block_time": average_block_time,
                 "mempool_size": mempool_size,
                 "mempool_cost": mempool_cost,
@@ -702,6 +706,8 @@ class FullNodeRpcApi:
             * additional_difficulty_constant
             * eligible_plots_filter_multiplier
         )
+        space_v1 = network_space_bytes_estimate
+        space_v2 = 0.0
         constants = self.service.constants
         prev_tx_height = newer_block.prev_transaction_block_height
         if prev_tx_height > constants.HARD_FORK2_HEIGHT:
@@ -716,10 +722,16 @@ class FullNodeRpcApi:
             phase_out_progress = min(1.0, (prev_tx_height - constants.HARD_FORK2_HEIGHT) / phase_out_duration)
             v2_filter_bits = calculate_base_plot_filter_bits(prev_tx_height, constants)
             v2_space = weight_div_iters * constants.DIFFICULTY_CONSTANT_FACTOR * (1 << v2_filter_bits)
-            network_space_bytes_estimate = (
-                1 - phase_out_progress
-            ) * network_space_bytes_estimate + phase_out_progress * v2_space
-        return {"space": uint128(network_space_bytes_estimate)}
+            # the same approximation splits the estimate into v1 and v2 space
+            space_v1 = (1 - phase_out_progress) * network_space_bytes_estimate
+            space_v2 = phase_out_progress * v2_space
+        space_v1_bytes = uint128(space_v1)
+        space_v2_bytes = uint128(space_v2)
+        return {
+            "space": uint128(space_v1_bytes + space_v2_bytes),
+            "space_v1": space_v1_bytes,
+            "space_v2": space_v2_bytes,
+        }
 
     async def get_constants(self, request: dict[str, Any]) -> EndpointResult:
         return {"constants": self.service.constants.to_json_dict()}
