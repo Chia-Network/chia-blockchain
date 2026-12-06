@@ -167,7 +167,9 @@ async def test_unfinished_block_infuses_at_validated_total_iters(
             if exact_ip_iters <= last_ip:
                 continue
             # The timelord used to estimate the pre-SP transaction height with its last transaction peak.
-            if ip_iters_at(timelord.last_state.last_tx_block_block_height) != exact_ip_iters:
+            # With only the previous block as its peak, that was prev.height or 0.
+            old_tx_height_estimate = prev.height if prev.is_transaction_block() else uint32(0)
+            if ip_iters_at(old_tx_height_estimate) != exact_ip_iters:
                 era = "earlier era" if reduction_height <= pre_sp_tx_height else "later era"
                 distinguishing[era].append(block.height)
 

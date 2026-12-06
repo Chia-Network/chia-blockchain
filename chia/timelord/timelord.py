@@ -260,12 +260,6 @@ class Timelord:
         except Exception as e:
             log.error(f"Exception in stop chain: {type(e)} {e}")
 
-    def get_height(self) -> uint32:
-        if self.last_state.state_type == StateType.FIRST_SUB_SLOT:
-            return uint32(0)
-        else:
-            return uint32(self.last_state.get_height() + 1)
-
     def unfinished_block_ip_iters(self, block: timelord_protocol.NewUnfinishedBlockTimelord) -> uint64 | None:
         """
         Return the block's infusion iterations from the start of the current sub-slot, or None if the
@@ -656,7 +650,6 @@ class Timelord:
                     ):
                         # We don't know when the last block was, so we can't make peaks
                         return
-                    assert self.last_state.last_tx_block_block_height is not None
                     sp_total_iters = (
                         ip_total_iters
                         - ip_iters
