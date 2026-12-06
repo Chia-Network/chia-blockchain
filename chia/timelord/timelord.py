@@ -267,6 +267,19 @@ class Timelord:
         else:
             return uint32(self.last_state.get_height() + 1)
 
+    def unfinished_block_ip_iters(self, block: timelord_protocol.NewUnfinishedBlockTimelord) -> uint64 | None:
+        """
+        Return the block's infusion iterations from the start of the current sub-slot, or None if the
+        infusion point is not in the current sub-slot.
+        The full node validated total_iters with the pre-SP transaction height. V2 strength compensation
+        depends on that height, which the timelord does not know, so iters_from_block can only estimate it.
+        """
+        sub_slot_start_total_iters = int(self.last_state.get_total_iters()) - int(self.last_state.get_last_ip())
+        ip_iters = int(block.reward_chain_block.total_iters) - sub_slot_start_total_iters
+        if ip_iters < 0 or ip_iters >= self.last_state.get_sub_slot_iters():
+            return None
+        return uint64(ip_iters)
+
     def _can_infuse_unfinished_block(self, block: timelord_protocol.NewUnfinishedBlockTimelord) -> uint64 | None:
         assert self.last_state is not None
         sub_slot_iters = self.last_state.get_sub_slot_iters()
@@ -274,16 +287,21 @@ class Timelord:
         ip_iters = self.last_state.get_last_ip()
         rc_block = block.reward_chain_block
         try:
-            block_sp_iters, block_ip_iters = iters_from_block(
+            # Only the SP iterations are used. The infusion height is an upper bound for the pre-SP
+            # transaction height, so the V2 required iterations are never above the consensus value.
+            block_sp_iters, _ = iters_from_block(
                 self.constants,
                 rc_block,
                 sub_slot_iters,
                 difficulty,
                 self.get_height(),
-                self.last_state.get_last_tx_height(),
+                self.get_height(),
             )
         except Exception as e:
             log.warning(f"Received invalid unfinished block: {e}.")
+            return None
+        block_ip_iters = self.unfinished_block_ip_iters(block)
+        if block_ip_iters is None:
             return None
         block_sp_total_iters = self.last_state.total_iters - ip_iters + block_sp_iters
         if is_overflow_block(self.constants, block.reward_chain_block.signage_point_index):
@@ -579,27 +597,13 @@ class Timelord:
             else:
                 chain_count = 2
             if len(proofs_with_iter) == chain_count:
-                block = None
-                ip_iters = None
-                for unfinished_block in self.unfinished_blocks:
-                    try:
-                        _, ip_iters = iters_from_block(
-                            self.constants,
-                            unfinished_block.reward_chain_block,
-                            self.last_state.get_sub_slot_iters(),
-                            self.last_state.get_difficulty(),
-                            self.get_height(),
-                            # Use the same transaction height as scheduling, so the V2 strength
-                            # compensation matches the infusion iterations that were scheduled.
-                            self.last_state.get_last_tx_height(),
-                        )
-                    except Exception as e:
-                        log.error(f"Error {e}")
-                        continue
-                    if ip_iters - self.last_state.get_last_ip() == iteration:
-                        block = unfinished_block
-                        break
-                assert ip_iters is not None
+                # Match on the full node's validated total_iters. Block validation requires the CC IP VDF
+                # to end there, and the timelord cannot compute the V2 compensation height itself.
+                ip_iters = uint64(self.last_state.get_last_ip() + iteration)
+                block = next(
+                    (b for b in self.unfinished_blocks if self.unfinished_block_ip_iters(b) == ip_iters),
+                    None,
+                )
                 if block is not None:
                     ip_total_iters = self.last_state.get_total_iters() + iteration
                     challenge = block.reward_chain_block.get_hash()

@@ -166,9 +166,6 @@ class LastState:
     def get_last_block_total_iters(self) -> uint128 | None:
         return self.last_tx_block_total_iters
 
-    def get_last_tx_height(self) -> uint32:
-        return self.last_tx_block_block_height
-
     def get_passed_ses_height_but_not_yet_included(self) -> bool:
         return self.passed_ses_height_but_not_yet_included
 

@@ -149,13 +149,17 @@ class TimelordAPI:
             if self.timelord.bluebox_mode:
                 return None
             try:
+                # The infusion height is an upper bound for the pre-SP transaction height, so a valid V2
+                # block cannot fail here with required iterations above the consensus value. This ip_iters
+                # is an estimate: it is below the SP iterations exactly for overflow blocks, and its error
+                # is less than one SP interval. Infusion uses the validated total_iters instead.
                 sp_iters, ip_iters = iters_from_block(
                     self.timelord.constants,
                     new_unfinished_block.reward_chain_block,
                     self.timelord.last_state.get_sub_slot_iters(),
                     self.timelord.last_state.get_difficulty(),
                     self.timelord.get_height(),
-                    self.timelord.last_state.get_last_tx_height(),
+                    self.timelord.get_height(),
                 )
             except Exception:
                 return None
@@ -192,7 +196,8 @@ class TimelordAPI:
                 self.timelord.overflow_blocks.append(new_unfinished_block)
                 log.debug(f"Overflow unfinished block, total {self.timelord.total_unfinished}")
                 return None
-            elif ip_iters > last_ip_iters:
+            block_ip_iters = self.timelord.unfinished_block_ip_iters(new_unfinished_block)
+            if block_ip_iters is not None and block_ip_iters > last_ip_iters:
                 new_block_iters: uint64 | None = self.timelord._can_infuse_unfinished_block(new_unfinished_block)
                 # Non-overflow blocks can be scheduled immediately when the IP is still ahead.
                 if new_block_iters:
