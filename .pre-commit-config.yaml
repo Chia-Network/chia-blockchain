@@ -96,6 +96,6 @@ repos:
         pass_filenames: false
       - id: ty
         name: ty
-        entry: ./activated.py ty check
+        entry: ./activated.py python tools/ty_precommit.py
         language: system
         pass_filenames: false

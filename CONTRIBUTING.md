@@ -76,10 +76,12 @@ To install pre-commit on your system see https://pre-commit.com/#installation. A
 with `pre-commit run` or let it trigger the hooks automatically before each commit by installing the
 provided configuration with `pre-commit install`.
 
-The `ty` hook mirrors the strictness of `mypy.ini.template` where ty has equivalents, and
-checks against `ty-baseline.json` for existing diagnostics. Run `ty check` in the development
-environment to see new diagnostics. After fixing existing errors, run
-`ty check --update-baseline` and review the diff before committing it. The hook never updates the baseline.
+The `ty` hook is opt-in for now: set `CHIA_ENABLE_TY=1` (or `true`/`yes`/`on`) in your
+environment to run it under pre-commit. It mirrors the strictness of `mypy.ini.template`
+where ty has equivalents, and checks against `ty-baseline.json` for existing diagnostics.
+Run `ty check` in the development environment to see new diagnostics. After fixing existing
+errors, run `ty check --update-baseline` and review the diff before committing it. The hook
+never updates the baseline.
 
 ## Testnets and review environments
 
