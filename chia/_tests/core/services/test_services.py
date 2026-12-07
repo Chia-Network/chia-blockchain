@@ -23,6 +23,7 @@ from chia.full_node.full_node_rpc_client import FullNodeRpcClient
 from chia.harvester.harvester_rpc_client import HarvesterRpcClient
 from chia.rpc.rpc_client import RpcClient
 from chia.simulator.socket import find_available_listen_port
+from chia.solver.solver_rpc_client import SolverRpcClient
 from chia.util.config import lock_and_load_config, save_config
 from chia.util.timing import adjusted_timeout
 from chia.wallet.wallet_rpc_client import WalletRpcClient
@@ -91,6 +92,7 @@ async def test_daemon_terminates(signal_number: signal.Signals, chia_root: ChiaR
         [FullNodeRpcClient.create_as_context, "chia.full_node.start_full_node", "full_node"],
         [HarvesterRpcClient.create_as_context, "chia.harvester.start_harvester", "harvester"],
         [WalletRpcClient.create_as_context, "chia.wallet.start_wallet", "wallet"],
+        [SolverRpcClient.create_as_context, "chia.solver.start_solver", "solver"],
         [None, "chia.introducer.start_introducer", "introducer"],
         # TODO: fails...  make it not do that
         # [None, "chia.seeder.start_crawler", "crawler"],
