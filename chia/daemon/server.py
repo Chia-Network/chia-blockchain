@@ -50,7 +50,7 @@ from chia.util.lock import Lockfile, LockfileError, service_launch_lock_path
 from chia.util.log_exceptions import log_exceptions
 from chia.util.network import WebServer
 from chia.util.safe_cancel_task import cancel_task_safe
-from chia.util.service_groups import validate_service
+from chia.util.service_groups import SOLVER_STARTS_WITH_FARMER, validate_service
 from chia.util.setproctitle import setproctitle
 from chia.util.task_referencer import create_referenced_task
 from chia.util.ws_message import WsRpcMessage, create_payload, format_response
@@ -122,6 +122,7 @@ if getattr(sys, "frozen", False):
         "chia_full_node_simulator": "start_simulator",
         "chia_seeder": "start_seeder",
         "chia_crawler": "start_crawler",
+        "chia_solver": "start_solver",
     }
 
     def executable_for_service(service_name: str) -> str:
@@ -1314,7 +1315,14 @@ class WebSocketServer:
             self.log.info(f"Service {service_command} already registered")
             already_running = True
 
-        if already_running:
+        if error is None and service_command == "chia_farmer" and SOLVER_STARTS_WITH_FARMER:
+            solver_response = await self.start_service(
+                websocket=websocket, request={"service": "chia_solver", "testing": testing}
+            )
+            if not solver_response["success"]:
+                error = "chia_solver failed to start"
+
+        if already_running and error is None:
             success = True
         elif error is None:
             try:
@@ -1333,7 +1341,16 @@ class WebSocketServer:
 
     async def stop_service(self, websocket: WebSocketResponse, request: dict[str, Any]) -> dict[str, Any]:
         service_name = request["service"]
-        result = await kill_service(self.root_path, self.services, service_name)
+        # Stop the solver along with the farmer only if we launched that farmer
+        if service_name == "chia_farmer" and SOLVER_STARTS_WITH_FARMER and service_name in self.services:
+            # Stopping both at once keeps the wait within one grace period
+            # inside the client's timeout.
+            result, _ = await asyncio.gather(
+                kill_service(self.root_path, self.services, service_name),
+                kill_service(self.root_path, self.services, "chia_solver"),
+            )
+        else:
+            result = await kill_service(self.root_path, self.services, service_name)
         response = {"success": result, "service_name": service_name}
         return response
 
