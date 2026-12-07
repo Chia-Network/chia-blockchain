@@ -6,6 +6,7 @@ import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from time import time
 from types import TracebackType
 from typing import Any, Self, cast
@@ -29,6 +30,7 @@ from chia.farmer.farmer import (
     strip_old_entries,
 )
 from chia.farmer.farmer_service import FarmerService
+from chia.farmer.start_farmer import create_farmer_service
 from chia.harvester.harvester_service import HarvesterService
 from chia.pools.pool_config import PoolingShareState
 from chia.protocols import farmer_protocol, harvester_protocol, pool_protocol
@@ -43,11 +45,14 @@ from chia.protocols.pool_protocol import (
 )
 from chia.server.ws_connection import WSChiaConnection
 from chia.simulator.block_tools import BlockTools
+from chia.ssl.create_ssl import create_all_ssl
 from chia.types.blockchain_format.proof_of_space import (
     generate_plot_public_key,
     make_pos,
     verify_and_get_quality_string,
 )
+from chia.types.peer_info import UnresolvedPeerInfo
+from chia.util.config import load_config
 from chia.util.hash import std_hash
 from chia.wallet.derive_keys import master_sk_to_singleton_owner_sk, master_sk_to_wallet_sk_unhardened
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
@@ -1675,3 +1680,27 @@ async def test_farmer_to_pool_protocol(
         pool_config.version = 1337
         with pytest.raises(ValueError, match=r"Unknown pool protocol version specified in pooling config"):
             await farmer_service._node._get_current_authentication_token(pool_config, uint8(10))
+
+
+@pytest.mark.parametrize("solver_starts_with_farmer", [True, False])
+def test_farmer_connects_to_configured_solver(
+    solver_starts_with_farmer: bool, root_path_populated_with_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Covers starting the farmer with the default config.yaml to make sure it
+    connects to the local solver listed there from 3.0 on and not before that.
+    """
+    monkeypatch.setattr("chia.farmer.start_farmer.SOLVER_STARTS_WITH_FARMER", solver_starts_with_farmer)
+    create_all_ssl(root_path=root_path_populated_with_config)
+    config = load_config(root_path_populated_with_config, "config.yaml")
+    full_node = UnresolvedPeerInfo(host="localhost", port=uint16(8444))
+    local_solver = UnresolvedPeerInfo(host="localhost", port=uint16(8666))
+    farmer_service = create_farmer_service(
+        root_path=root_path_populated_with_config,
+        config=config,
+        config_pool=config["pool"],
+        consensus_constants=DEFAULT_CONSTANTS,
+        connect_to_daemon=False,
+    )
+    expected_peers = {full_node, local_solver} if solver_starts_with_farmer else {full_node}
+    assert farmer_service._connect_peers == expected_peers
