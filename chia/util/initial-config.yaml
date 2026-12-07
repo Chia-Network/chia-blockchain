@@ -36,20 +36,35 @@ network_overrides: &network_overrides
       DIFFICULTY_CONSTANT_FACTOR: 10052721566054
       DIFFICULTY_STARTING: 30
       EPOCH_BLOCKS: 768
+      FILTER_WINDOW_SIZE: 16
       GENESIS_CHALLENGE: 37a90eb5185a9c4439a91ddc98bbadce7b4feba060d50116a067de66bf236615
       GENESIS_PRE_FARM_FARMER_PUZZLE_HASH: 08296fc227decd043aee855741444538e4cc9a31772c4d1a9e6242d1e777e42a
       GENESIS_PRE_FARM_POOL_PUZZLE_HASH: 3ef7c233fc0785f3c0cae5992c1d35e7c955ca37a423571c1607ba392a9d12f7
+      MAX_EFFECTIVE_PLOT_FILTER_BITS: 13
+      MAX_PLOT_STRENGTH: 17
       MEMPOOL_BLOCK_BUFFER: 10
       MIN_PLOT_SIZE_V1: 18
       NETWORK_TYPE: 1
+      NUMBER_ZERO_BITS_PLOT_FILTER_V2: 8
       SUB_SLOT_ITERS_STARTING: 67108864
-      # Forks activated from the beginning on this network
-      HARD_FORK_HEIGHT: 0
+      HARD_FORK_HEIGHT: 0 # Activated from genesis on this network
+      HARD_FORK2_HEIGHT: 5086000
       SOFT_FORK8_HEIGHT: 3755000
       SOFT_FORK9_HEIGHT: 3924000
       PLOT_FILTER_128_HEIGHT: 6029568
       PLOT_FILTER_64_HEIGHT: 11075328
       PLOT_FILTER_32_HEIGHT: 16121088
+      PLOT_FILTER_V2_RELATIVE_HEIGHT:
+        - 5000000
+        - 4000000
+        - 3000000
+        - 2000000
+        - 1000000
+        - 18432
+        - 13824
+        - 9216
+        - 4608
+      PLOT_V1_PHASE_OUT_EPOCH_BITS: 5
     testneta:
       AGG_SIG_ME_ADDITIONAL_DATA: b0a306abe27407130586c8e13d06dc057d4538c201dbd36c8f8c481f5e51af5c
       DIFFICULTY_CONSTANT_FACTOR: 10052721566054
@@ -343,6 +358,12 @@ full_node:
   # Maximum number of coin spends allowed in a single mempool transaction.
   # Bundles that exceed this limit are rejected. Defaults to 1000 if unset.
   # max_spends_per_item: 1000
+
+  # Minimum fee in mojos per CLVM cost for transactions selected for blocks.
+  # Transactions below it stay in the mempool, but aren't included in blocks
+  # this node creates. Defaults to 4 if unset. Set to 0 to disable. The minimum
+  # stops applying on 2027-11-03 00:00:00 UTC.
+  # minimum_block_fee_per_cost: 4
 
   # the number of threads used to read from the blockchain database
   # concurrently. There's always only 1 writer, but the number of readers is

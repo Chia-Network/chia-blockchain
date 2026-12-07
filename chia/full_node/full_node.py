@@ -61,14 +61,16 @@ from chia.consensus.make_sub_epoch_summary import next_sub_epoch_summary
 from chia.consensus.multiprocess_validation import PreValidationResult, pre_validate_block
 from chia.consensus.pot_iterations import calculate_ip_iters, calculate_sp_iters
 from chia.consensus.signage_point import SignagePoint
+from chia.full_node.block_archive_protocol import BlockArchiveProtocol
 from chia.full_node.block_store import BlockStore
 from chia.full_node.check_fork_next_block import check_fork_next_block
 from chia.full_node.coin_store import CoinStore
+from chia.full_node.explorer_store_protocol import ExplorerStoreProtocol
 from chia.full_node.full_node_api import FullNodeAPI
 from chia.full_node.full_node_store import FullNodeStore, FullNodeStorePeakResult, UnfinishedBlockEntry
 from chia.full_node.hint_management import get_hints_and_subscription_coin_ids
 from chia.full_node.hint_store import HintStore
-from chia.full_node.mempool import MempoolRemoveInfo
+from chia.full_node.mempool import DEFAULT_MINIMUM_BLOCK_FEE_PER_COST, MempoolRemoveInfo
 from chia.full_node.mempool_manager import DEFAULT_MAX_SPENDS_PER_ITEM, LogMempoolMode, MempoolManager
 from chia.full_node.subscriptions import PeerSubscriptions, peers_for_spend_bundle
 from chia.full_node.sync_store import Peak, SyncStore
@@ -316,8 +318,8 @@ class FullNode:
                                 pass
 
             self._block_store = await BlockStore.create(self.db_wrapper)
-            self._hint_store = await HintStore.create(self.db_wrapper)
             self._coin_store = await CoinStore.create(self.db_wrapper, block_store=self._block_store)
+            self._hint_store = await HintStore.create(self._coin_store)
             self.log.info("Initializing blockchain from disk")
             start_time = time.monotonic()
             single_threaded = self.config.get("single_threaded", False)
@@ -351,13 +353,16 @@ class FullNode:
 
             async with MempoolManager.managed(
                 get_coin_records=self.coin_store.get_coin_records,
-                get_unspent_lineage_info_for_puzzle_hash=self.coin_store.get_unspent_lineage_info_for_puzzle_hash,
+                get_unspent_lineage_info_for_puzzle_hash=self.hint_store.get_unspent_lineage_info_for_puzzle_hash,
                 consensus_constants=self.constants,
                 pool=self.pool,
                 validation_timeout=self.config.get("block_creation_timeout", 2.0),
                 max_spends_per_item=self.config.get("max_spends_per_item", DEFAULT_MAX_SPENDS_PER_ITEM),
                 log_mempool=self._log_mempool_mode(),
                 root_path=self.root_path,
+                minimum_block_fee_per_cost=uint64(
+                    self.config.get("minimum_block_fee_per_cost", DEFAULT_MINIMUM_BLOCK_FEE_PER_COST)
+                ),
             ) as self._mempool_manager:
                 # Transactions go into this queue from the server, and get sent to respond_transaction
                 self._transaction_queue = TransactionQueue(
@@ -484,6 +489,10 @@ class FullNode:
         return self._block_store
 
     @property
+    def block_archive(self) -> BlockArchiveProtocol:
+        return self.block_store
+
+    @property
     def timelord_lock(self) -> asyncio.Lock:
         assert self._timelord_lock is not None
         return self._timelord_lock
@@ -524,7 +533,7 @@ class FullNode:
         return self._db_wrapper
 
     @property
-    def hint_store(self) -> HintStore:
+    def hint_store(self) -> ExplorerStoreProtocol:
         assert self._hint_store is not None
         return self._hint_store
 
@@ -1725,19 +1734,15 @@ class FullNode:
         # callers keep fork_info across batches but release the chain lock
         # between them, so a reorg may have replaced the fork point. fail
         # rather than roll back to a stale fork height
-        if fork_info.fork_height >= 0:
-            if len(fork_info.block_hashes) == 0:
-                fork_hash = fork_info.peak_hash
-            else:
-                first_fork_block = await self.blockchain.get_block_record_from_db(fork_info.block_hashes[0])
-                assert first_fork_block is not None
-                fork_hash = first_fork_block.prev_hash
-            if self.blockchain.height_to_hash(uint32(fork_info.fork_height)) != fork_hash:
-                self.log.warning(
-                    f"fork point {fork_hash.hex()} at height {fork_info.fork_height} is no longer canonical, "
-                    f"failing batch from {peer_info}"
-                )
-                return False, None
+        if (
+            fork_info.fork_height >= 0
+            and self.blockchain.height_to_hash(uint32(fork_info.fork_height)) != fork_info.fork_hash
+        ):
+            self.log.warning(
+                f"fork point {fork_info.fork_hash.hex()} at height {fork_info.fork_height} is no longer canonical, "
+                f"failing batch from {peer_info}"
+            )
+            return False, None
 
         pre_validate_start = time.monotonic()
         blocks_to_validate = await self.skip_blocks(blockchain, all_blocks, fork_info, vs)
@@ -3430,7 +3435,7 @@ class FullNode:
         - Checks if the provided vdf_info is correct, assuming it refers to the start of sub-slot.
         - Checks if the existing proof was non-compact. Ignore this proof if we already have a compact proof.
         """
-        is_fully_compactified = await self.block_store.is_fully_compactified(header_hash)
+        is_fully_compactified = await self.block_archive.is_fully_compactified(header_hash)
         if is_fully_compactified is None or is_fully_compactified:
             self.log.info(f"Already compactified block: {header_hash}. Ignoring.")
             return False
@@ -3498,7 +3503,7 @@ class FullNode:
         if new_block is None:
             return False
         try:
-            await self.block_store.replace_proof(header_hash, new_block)
+            await self.block_archive.replace_proof(header_hash, new_block)
             return True
         except BaseException as e:
             self.log.error(
@@ -3536,7 +3541,7 @@ class FullNode:
         if peak is None or peak.height - request.height < 5:
             self.log.info(f"Ignoring new_compact_vdf, height {request.height} too recent.")
             return None
-        is_fully_compactified = await self.block_store.is_fully_compactified(request.header_hash)
+        is_fully_compactified = await self.block_archive.is_fully_compactified(request.header_hash)
         if is_fully_compactified is None or is_fully_compactified:
             return None
         header_block = await self.blockchain.get_header_block_by_height(
@@ -3673,7 +3678,7 @@ class FullNode:
                 connected_timelords = self.server.get_connections(NodeType.TIMELORD)
 
                 total_target_uncompact_proofs = target_uncompact_proofs * max(1, len(connected_timelords))
-                heights = await self.block_store.get_random_not_compactified(total_target_uncompact_proofs)
+                heights = await self.block_archive.get_random_not_compactified(total_target_uncompact_proofs)
                 self.log.info("Heights found for bluebox to compact: [%s]", ", ".join(map(str, heights)))
 
                 for h in heights:

@@ -87,6 +87,20 @@ MAX_SPENDS_PER_BLOCK = 6000
 MAX_BLOCK_ATOMS = 60_000_000
 MAX_BLOCK_PAIRS = 60_000_000
 
+# The minimum block fee used when the full_node config doesn't specify one, in
+# mojos per CLVM cost.
+DEFAULT_MINIMUM_BLOCK_FEE_PER_COST = uint64(4)
+# Fee estimates don't go below this, in mojos per CLVM cost, until the minimum
+# block fee policy expires.
+MINIMUM_FEE_ESTIMATE_PER_COST = uint64(5)
+# The minimum block fee policy expires at this timestamp (2027-11-03 00:00:00
+# UTC). Once the peak has reached it, the configured minimum is ignored.
+MINIMUM_BLOCK_FEE_EXPIRATION = uint64(1_825_200_000)
+
+
+def minimum_fee_for_cost(cost: int, fee_per_cost: uint64) -> int:
+    return cost * fee_per_cost
+
 
 @dataclass
 class MempoolRemoveInfo:
@@ -378,7 +392,12 @@ class Mempool:
                     for row in cursor:
                         name = bytes32(row[0])
                         internal_item = self._items[name]
-                        item = MempoolItemInfo(int(row[1]), int(row[2]), internal_item.height_added_to_mempool)
+                        item = MempoolItemInfo(
+                            cost=int(row[1]),
+                            fee=int(row[2]),
+                            height_added_to_mempool=internal_item.height_added_to_mempool,
+                            name=name,
+                        )
                         removed_items.append(item)
 
         removed_internal_items = {name: self._items.pop(name) for name in items}
@@ -514,7 +533,12 @@ class Mempool:
         self._total_fee += item.fee
 
         info = FeeMempoolInfo(self.mempool_info, self.total_mempool_cost(), self.total_mempool_fees(), datetime.now())
-        self.fee_estimator.add_mempool_item(info, MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+        self.fee_estimator.add_mempool_item(
+            info,
+            MempoolItemInfo(
+                cost=item.cost, fee=item.fee, height_added_to_mempool=item.height_added_to_mempool, name=item_name
+            ),
+        )
         return MempoolAddInfo(removals, None)
 
     # each tuple holds new_coin_id, current_coin_id, mempool item name
@@ -534,13 +558,17 @@ class Mempool:
         constants: ConsensusConstants,
         prev_tx_height: uint32,
         timeout: float,
+        *,
+        minimum_fee_per_cost: uint64,
     ) -> NewBlockGenerator | None:
         """
         prev_tx_height is needed in case we fast-forward a transaction and we
         need to re-run its puzzle.
         """
 
-        mempool_bundle = self.create_bundle_from_mempool_items(constants, prev_tx_height, timeout)
+        mempool_bundle = self.create_bundle_from_mempool_items(
+            constants, prev_tx_height, timeout, minimum_fee_per_cost=minimum_fee_per_cost
+        )
         if mempool_bundle is None:
             return None
 
@@ -601,7 +629,12 @@ class Mempool:
         )
 
     def create_bundle_from_mempool_items(
-        self, constants: ConsensusConstants, prev_tx_height: uint32, timeout: float = 1.0
+        self,
+        constants: ConsensusConstants,
+        prev_tx_height: uint32,
+        timeout: float = 1.0,
+        *,
+        minimum_fee_per_cost: uint64,
     ) -> tuple[SpendBundle, list[Coin]] | None:
         cost_sum = 0  # Checks that total cost does not exceed block maximum
         fee_sum = 0  # Checks that total fees don't exceed 64 bits
@@ -641,6 +674,8 @@ class Mempool:
             try:
                 assert item.conds is not None
                 cost = item.conds.cost
+                if fee < minimum_fee_for_cost(cost, minimum_fee_per_cost):
+                    continue
                 if skipped_items >= PRIORITY_TX_THRESHOLD:
                     # If we've encountered `PRIORITY_TX_THRESHOLD` number of
                     # transactions that don't fit in the remaining block size,
@@ -761,7 +796,12 @@ class Mempool:
         return agg, additions
 
     def create_block_generator2(
-        self, constants: ConsensusConstants, prev_tx_height: uint32, timeout: float
+        self,
+        constants: ConsensusConstants,
+        prev_tx_height: uint32,
+        timeout: float,
+        *,
+        minimum_fee_per_cost: uint64,
     ) -> NewBlockGenerator | None:
         fee_sum = 0  # Checks that total fees don't exceed 64 bits
         additions: list[Coin] = []
@@ -825,6 +865,8 @@ class Mempool:
             item = self._items[name]
             try:
                 assert item.conds is not None
+                if fee < minimum_fee_for_cost(item.conds.cost, minimum_fee_per_cost):
+                    continue
                 cost = item.conds.condition_cost + item.conds.execution_cost
                 if skipped_items >= PRIORITY_TX_THRESHOLD:
                     # If we've encountered `PRIORITY_TX_THRESHOLD` number of

@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Literal, Self, TypeVar
@@ -30,9 +31,15 @@ from chiabip158 import PyBIP158
 from chia.consensus.block_record import BlockRecordProtocol
 from chia.full_node.bitcoin_fee_estimator import create_bitcoin_fee_estimator
 from chia.full_node.eligible_coin_spends import can_fast_forward_singleton
-from chia.full_node.fee_estimation import FeeBlockInfo, MempoolInfo, MempoolItemInfo
+from chia.full_node.fee_estimation import FeeBlockInfo, FeeMempoolInfo, MempoolInfo, MempoolItemInfo
 from chia.full_node.fee_estimator_interface import FeeEstimatorInterface
-from chia.full_node.mempool import MEMPOOL_ITEM_FEE_LIMIT, Mempool, MempoolRemoveInfo, MempoolRemoveReason
+from chia.full_node.mempool import (
+    MEMPOOL_ITEM_FEE_LIMIT,
+    MINIMUM_BLOCK_FEE_EXPIRATION,
+    Mempool,
+    MempoolRemoveInfo,
+    MempoolRemoveReason,
+)
 from chia.full_node.pending_tx_cache import ConflictTxCache, PendingTxCache
 from chia.types.blockchain_format.coin import Coin
 from chia.types.clvm_cost import QUOTE_BYTES, QUOTE_EXECUTION_COST, CLVMCost
@@ -334,6 +341,7 @@ class MempoolManager:
     max_block_clvm_cost: uint64
     max_tx_clvm_cost: uint64
     max_spends_per_item: int
+    minimum_block_fee_per_cost: uint64
     validation_timeout: float
     log_mempool: LogMempoolMode
     root_path: Path | None
@@ -350,6 +358,7 @@ class MempoolManager:
         max_spends_per_item: int = DEFAULT_MAX_SPENDS_PER_ITEM,
         log_mempool: LogMempoolMode = "false",
         root_path: Path | None = None,
+        minimum_block_fee_per_cost: uint64,
     ):
         self.constants: ConsensusConstants = consensus_constants
         self.log_mempool = log_mempool
@@ -370,6 +379,7 @@ class MempoolManager:
         # transactions. This prevents spam. This is equivalent to 0.055 XCH per block, or about 0.00005 XCH for two
         # spends.
         self.nonzero_fee_minimum_fpc = 5
+        self.minimum_block_fee_per_cost = minimum_block_fee_per_cost
 
         # We need to deduct the block overhead, which consists of the wrapping
         # quote opcode's bytes cost as well as its execution cost.
@@ -413,6 +423,7 @@ class MempoolManager:
         max_spends_per_item: int = DEFAULT_MAX_SPENDS_PER_ITEM,
         log_mempool: LogMempoolMode = "false",
         root_path: Path | None = None,
+        minimum_block_fee_per_cost: uint64,
     ) -> AsyncGenerator[Self, None]:
         self = cls(
             get_coin_records,
@@ -421,6 +432,7 @@ class MempoolManager:
             pool,
             max_tx_clvm_cost=max_tx_clvm_cost,
             max_spends_per_item=max_spends_per_item,
+            minimum_block_fee_per_cost=minimum_block_fee_per_cost,
             validation_timeout=validation_timeout,
             log_mempool=log_mempool,
             root_path=root_path,
@@ -444,6 +456,17 @@ class MempoolManager:
     ) -> None:
         self.shut_down()
 
+    def effective_minimum_fee_per_cost(self) -> uint64:
+        """
+        Returns the minimum fee, in mojos per CLVM cost, for selecting
+        transactions into a block on top of the current peak
+        """
+        assert self.peak is not None
+        assert self.peak.timestamp is not None
+        if self.peak.timestamp >= MINIMUM_BLOCK_FEE_EXPIRATION:
+            return uint64(0)
+        return self.minimum_block_fee_per_cost
+
     # TODO: remove this, use create_generator() instead
     def create_bundle_from_mempool(self, last_tb_header_hash: bytes32) -> tuple[SpendBundle, list[Coin]] | None:
         """
@@ -452,7 +475,11 @@ class MempoolManager:
         """
         if self.peak is None or self.peak.header_hash != last_tb_header_hash:
             return None
-        return self.mempool.create_bundle_from_mempool_items(self.constants, self.peak.height)
+        return self.mempool.create_bundle_from_mempool_items(
+            self.constants,
+            self.peak.height,
+            minimum_fee_per_cost=self.effective_minimum_fee_per_cost(),
+        )
 
     def create_block_generator(self, last_tb_header_hash: bytes32, timeout: float) -> NewBlockGenerator | None:
         """
@@ -460,7 +487,12 @@ class MempoolManager:
         """
         if self.peak is None or self.peak.header_hash != last_tb_header_hash:
             return None
-        return self.mempool.create_block_generator(self.constants, self.peak.height, timeout)
+        return self.mempool.create_block_generator(
+            self.constants,
+            self.peak.height,
+            timeout,
+            minimum_fee_per_cost=self.effective_minimum_fee_per_cost(),
+        )
 
     def create_block_generator2(self, last_tb_header_hash: bytes32, timeout: float) -> NewBlockGenerator | None:
         """
@@ -468,7 +500,12 @@ class MempoolManager:
         """
         if self.peak is None or self.peak.header_hash != last_tb_header_hash:
             return None
-        return self.mempool.create_block_generator2(self.constants, self.peak.height, timeout)
+        return self.mempool.create_block_generator2(
+            self.constants,
+            self.peak.height,
+            timeout,
+            minimum_fee_per_cost=self.effective_minimum_fee_per_cost(),
+        )
 
     def get_filter(self) -> bytes:
         all_transactions: set[bytes32] = set()
@@ -583,10 +620,10 @@ class MempoolManager:
         finally:
             self._worker_queue_size -= 1
 
-        if sbc.num_atoms > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
+        if sbc.peak_atoms > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
             raise ValueError("too many atoms")
 
-        if sbc.num_pairs > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
+        if sbc.peak_pairs > sbc.cost * 60_000_000 / self.constants.MAX_BLOCK_COST_CLVM:
             raise ValueError("too many pairs")
 
         if spend_bundle_id is None:
@@ -970,8 +1007,11 @@ class MempoolManager:
         if self.peak == new_peak:
             return NewPeakInfo([], [])
         assert new_peak.timestamp is not None
-        self.fee_estimator.new_block_height(new_peak.height)
+        self.fee_estimator.new_block_height(block_height=new_peak.height, timestamp=new_peak.timestamp)
         included_items: list[MempoolItemInfo] = []
+        # For fee estimation, tracks the items this new peak removes from the
+        # mempool without them getting into its block.
+        evicted_items: list[MempoolItemInfo] = []
         new_peak_start = time.monotonic()
 
         expired = self.mempool.new_tx_block(new_peak.height, new_peak.timestamp)
@@ -1011,7 +1051,14 @@ class MempoolManager:
                     if bcs is not None and bcs.latest_singleton_lineage is None:
                         # this is a regular coin spend that's now made it into
                         # a block and we just evict its mempool item
-                        included_items.append(MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+                        included_items.append(
+                            MempoolItemInfo(
+                                cost=item.cost,
+                                fee=item.fee,
+                                height_added_to_mempool=item.height_added_to_mempool,
+                                name=item_name,
+                            )
+                        )
                         self.remove_seen(item_name)
                         spendbundle_ids_to_remove.add(item_name)
                         continue
@@ -1028,6 +1075,9 @@ class MempoolManager:
                 item_name = item.spend_bundle_name
                 if item_name in spendbundle_ids_to_remove:
                     continue
+                item_info = MempoolItemInfo(
+                    cost=item.cost, fee=item.fee, height_added_to_mempool=item.height_added_to_mempool, name=item_name
+                )
                 # there may be multiple matching spends in the mempool
                 # item, for the same singleton
                 found_matches = 0
@@ -1045,6 +1095,7 @@ class MempoolManager:
                         # just need to evict this mempool item
                         self.remove_seen(item_name)
                         spendbundle_ids_to_remove.add(item_name)
+                        evicted_items.append(item_info)
                         break
 
                     spends_to_update.append((lineage_info.coin_id, spend, item_name))
@@ -1061,6 +1112,7 @@ class MempoolManager:
                     # we don't expect this to happen, so evict the
                     # item as a precaution
                     spendbundle_ids_to_remove.add(item_name)
+                    evicted_items.append(item_info)
 
             if len(spends_to_update) > 0:
                 self.mempool.update_spend_index(spends_to_update)
@@ -1112,14 +1164,36 @@ class MempoolManager:
                 # Only add to `seen` if inclusion worked, so it can be resubmitted in case of a reorg
                 if info.status == MempoolInclusionStatus.SUCCESS:
                     self.add_and_maybe_pop_seen(item.spend_bundle_name)
+                    continue
+                item_info = MempoolItemInfo(
+                    cost=item.cost,
+                    fee=item.fee,
+                    height_added_to_mempool=item.height_added_to_mempool,
+                    name=item.spend_bundle_name,
+                )
                 # If the spend bundle was confirmed or conflicting (can no longer be in mempool), it won't be
                 # successfully added to the new mempool.
                 if info.status == MempoolInclusionStatus.FAILED and info.error == Err.DOUBLE_SPEND:
                     # Item was in mempool, but after the new block it's a double spend.
                     # Item is most likely included in the block.
-                    included_items.append(MempoolItemInfo(item.cost, item.fee, item.height_added_to_mempool))
+                    included_items.append(item_info)
+                else:
+                    evicted_items.append(item_info)
 
             old_pool.close()
+
+        # The fee estimator sees the block first, so the items that left the
+        # mempool, and the ones the caches let in, count from the new height.
+        self.mempool.fee_estimator.new_block(FeeBlockInfo(new_peak.height, included_items))
+        if len(evicted_items) > 0:
+            fee_mempool_info = FeeMempoolInfo(
+                mempool_info=self.mempool.mempool_info,
+                current_mempool_cost=self.mempool.total_mempool_cost(),
+                current_mempool_fees=self.mempool.total_mempool_fees(),
+                time=datetime.now(),
+            )
+            for evicted_item in evicted_items:
+                self.fee_estimator.remove_mempool_item(mempool_info=fee_mempool_info, mempool_item=evicted_item)
 
         potential_txs = self._pending_cache.drain(new_peak.height)
         potential_txs.update(self._conflict_cache.drain())
@@ -1141,7 +1215,6 @@ class MempoolManager:
             f"cost: {self.mempool.total_mempool_cost()} "
             f"minimum fee rate (in FPC) to get in for 5M cost tx: {self.mempool.get_min_fee_rate(5000000)}"
         )
-        self.mempool.fee_estimator.new_block(FeeBlockInfo(new_peak.height, included_items))
         duration = time.monotonic() - new_peak_start
         log.log(logging.WARNING if duration > 1 else logging.INFO, f"new_peak() took {duration:0.2f} seconds")
         return NewPeakInfo(txs_added, mempool_item_removals)
@@ -1172,10 +1245,6 @@ def optional_min(a: T | None, b: T | None) -> T | None:
     return min((v for v in [a, b] if v is not None), default=None)
 
 
-def optional_max(a: T | None, b: T | None) -> T | None:
-    return max((v for v in [a, b] if v is not None), default=None)
-
-
 def can_replace(conflicting_items: list[MempoolItem], new_item: MempoolItem) -> bool:
     """
     This function implements the mempool replacement rules. Given a Mempool item
@@ -1186,9 +1255,6 @@ def can_replace(conflicting_items: list[MempoolItem], new_item: MempoolItem) -> 
 
     conflicting_fees = 0
     conflicting_cost = 0
-    assert_height: uint32 | None = None
-    assert_before_height: uint32 | None = None
-    assert_before_seconds: uint64 | None = None
     # we don't allow replacing mempool items with new ones that remove
     # eligibility for dedup and fast-forward. Doing so could be abused by
     # denying such spends from operating as intended
@@ -1214,9 +1280,30 @@ def can_replace(conflicting_items: list[MempoolItem], new_item: MempoolItem) -> 
             if bcs.eligible_for_dedup:
                 existing_dedup_spends.add(bytes32(coin_id))
 
-        assert_height = optional_max(assert_height, item.assert_height)
-        assert_before_height = optional_min(assert_before_height, item.assert_before_height)
-        assert_before_seconds = optional_min(assert_before_seconds, item.assert_before_seconds)
+        # Preserve the effective height/time locks of conflicting items
+        if new_item.assert_height != item.assert_height:
+            log.debug(
+                "Rejecting conflicting tx due to changing ASSERT_HEIGHT constraints %s -> %s",
+                item.assert_height,
+                new_item.assert_height,
+            )
+            return False
+
+        if new_item.assert_before_height != item.assert_before_height:
+            log.debug(
+                "Rejecting conflicting tx due to changing ASSERT_BEFORE_HEIGHT constraints %s -> %s",
+                item.assert_before_height,
+                new_item.assert_before_height,
+            )
+            return False
+
+        if new_item.assert_before_seconds != item.assert_before_seconds:
+            log.debug(
+                "Rejecting conflicting tx due to changing ASSERT_BEFORE_SECONDS constraints %s -> %s",
+                item.assert_before_seconds,
+                new_item.assert_before_seconds,
+            )
+            return False
 
     # New item must have higher fee per cost
     conflicting_fees_per_cost = conflicting_fees / conflicting_cost
@@ -1231,31 +1318,6 @@ def can_replace(conflicting_items: list[MempoolItem], new_item: MempoolItem) -> 
     fee_increase = new_item.fee - conflicting_fees
     if fee_increase < MEMPOOL_MIN_FEE_INCREASE:
         log.debug(f"Rejecting conflicting tx due to low fee increase ({fee_increase})")
-        return False
-
-    # New item may not have a different effective height/time lock (time-lock rule)
-    if new_item.assert_height != assert_height:
-        log.debug(
-            "Rejecting conflicting tx due to changing ASSERT_HEIGHT constraints %s -> %s",
-            assert_height,
-            new_item.assert_height,
-        )
-        return False
-
-    if new_item.assert_before_height != assert_before_height:
-        log.debug(
-            "Rejecting conflicting tx due to changing ASSERT_BEFORE_HEIGHT constraints %s -> %s",
-            assert_before_height,
-            new_item.assert_before_height,
-        )
-        return False
-
-    if new_item.assert_before_seconds != assert_before_seconds:
-        log.debug(
-            "Rejecting conflicting tx due to changing ASSERT_BEFORE_SECONDS constraints %s -> %s",
-            assert_before_seconds,
-            new_item.assert_before_seconds,
-        )
         return False
 
     if len(existing_ff_spends) > 0 or len(existing_dedup_spends) > 0:
