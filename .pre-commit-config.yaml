@@ -94,3 +94,8 @@ repos:
         entry: ./activated.py mypy
         language: system
         pass_filenames: false
+      - id: ty
+        name: ty
+        entry: ./activated.py ty check
+        language: system
+        pass_filenames: false
