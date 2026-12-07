@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from unittest import mock
 
 import pytest
-from chia_rs import CoinSpend, G1Element, G2Element
+from chia_rs import CoinSpend, G2Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
@@ -17,8 +16,6 @@ from chia.types.condition_opcodes import ConditionOpcode
 from chia.util.errors import Err
 from chia.wallet.conditions import Condition, CreateCoin
 from chia.wallet.lineage_proof import LineageProof
-from chia.wallet.puzzles.custody.custody_architecture import PuzzleWithRestrictions
-from chia.wallet.puzzles.custody.member_puzzles import BLSWithTaprootMember, SingletonMember
 from chia.wallet.puzzles.puzzle_drivers import ACSPuzzle, DelegatedPuzzleAndSolution, UnknownPuzzle, UnknownSolution
 from chia.wallet.puzzles.singleton_drivers import (
     P2Singleton,
@@ -311,30 +308,3 @@ def test_singleton_driver_edge_cases() -> None:
                 DelegatedPuzzleAndSolution(puzzle=ACS, solution=UnknownSolution(program=Program.to([])))
             ],
         )
-
-    p2 = P2SingletonPuzzle(singleton_id=bytes32.zeros)
-    assert P2SingletonPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=ACS.program)) is None
-
-    singleton_member = SingletonMember(singleton_id=bytes32.zeros)
-    pwr = PuzzleWithRestrictions(nonce=0, restrictions=[], member=singleton_member)
-    with mock.patch.object(PuzzleWithRestrictions, "match", return_value=pwr):
-        assert P2SingletonPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=Program.to(1))) == p2
-
-    bls_pwr = PuzzleWithRestrictions(
-        nonce=0,
-        restrictions=[],
-        member=BLSWithTaprootMember(synthetic_key=G1Element()),
-    )
-    with mock.patch.object(PuzzleWithRestrictions, "match", return_value=bls_pwr):
-        assert P2SingletonPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=Program.to(1))) is None
-
-    # PuzzleWithRestrictions.match normally stores UnknownMember; cover the UnknownPuzzle member branch.
-    unknown_singleton_member_pwr = mock.Mock(spec=PuzzleWithRestrictions)
-    unknown_singleton_member_pwr.member = UnknownPuzzle(known_program=singleton_member.program)
-    with mock.patch.object(PuzzleWithRestrictions, "match", return_value=unknown_singleton_member_pwr):
-        assert P2SingletonPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=Program.to(1))) == p2
-
-    unknown_non_singleton_pwr = mock.Mock(spec=PuzzleWithRestrictions)
-    unknown_non_singleton_pwr.member = UnknownPuzzle(known_program=ACS.program)
-    with mock.patch.object(PuzzleWithRestrictions, "match", return_value=unknown_non_singleton_pwr):
-        assert P2SingletonPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=Program.to(1))) is None

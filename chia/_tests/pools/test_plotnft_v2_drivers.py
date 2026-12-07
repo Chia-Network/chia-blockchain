@@ -131,18 +131,12 @@ async def test_plotnft_transitions(cost_logger: CostLogger) -> None:
 
         with pytest.raises(ValueError, match=re.escape("Cannot exit to waiting room while self pooling.")):
             plotnft.exit_to_waiting_room(
-                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(
-                    puzzle=NilPuzzle(),
-                    solution=NilSolution(),
-                )
+                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(puzzle=NilPuzzle(), solution=NilSolution())
             )
 
         with pytest.raises(ValueError, match=re.escape("Cannot exit waiting room while self pooling.")):
             plotnft.exit_waiting_room(
-                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(
-                    puzzle=NilPuzzle(),
-                    solution=NilSolution(),
-                )
+                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(puzzle=NilPuzzle(), solution=NilSolution())
             )
 
         # Join a pool
@@ -181,10 +175,7 @@ async def test_plotnft_transitions(cost_logger: CostLogger) -> None:
 
         with pytest.raises(ValueError, match=re.escape("Cannot exit waiting room while not in it")):
             plotnft.exit_waiting_room(
-                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(
-                    puzzle=NilPuzzle(),
-                    solution=NilSolution(),
-                )
+                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(puzzle=NilPuzzle(), solution=NilSolution())
             )
 
         with pytest.raises(ValueError, match=re.escape("Cannot create a new user config for a pooling PlotNFT")):
@@ -195,8 +186,7 @@ async def test_plotnft_transitions(cost_logger: CostLogger) -> None:
 
         # Attempt to leave without waiting room
         quick_exit_dpuz_and_solution = DelegatedPuzzleAndSolution(
-            puzzle=ACSPuzzle(),
-            solution=ACSSolution(conditions=[CreateCoin(bytes32.zeros, uint64(1))]),
+            puzzle=ACSPuzzle(), solution=ACSSolution(conditions=[CreateCoin(bytes32.zeros, uint64(1))])
         )
         singing_info = plotnft.inner_puzzle.modify_delegated_puzzle_and_solution(quick_exit_dpuz_and_solution)
         coin_spends = plotnft.exit_to_waiting_room(quick_exit_dpuz_and_solution)
@@ -262,10 +252,7 @@ async def test_plotnft_transitions(cost_logger: CostLogger) -> None:
 
         with pytest.raises(ValueError, match=re.escape("Already exiting to waiting room, cannot exit again")):
             plotnft.exit_to_waiting_room(
-                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(
-                    puzzle=NilPuzzle(),
-                    solution=NilSolution(),
-                )
+                delegated_puzzle_and_solution=DelegatedPuzzleAndSolution(puzzle=NilPuzzle(), solution=NilSolution())
             )
 
         # Return to self-pooling
@@ -367,10 +354,7 @@ async def test_plotnft_pooling_claim(
             plotnft.claim_pool_rewards(
                 rewards_to_claim=[reward],
                 reward_delegated_puzzles_and_solutions=[
-                    DelegatedPuzzleAndSolution(
-                        puzzle=NilPuzzle(),
-                        solution=NilSolution(),
-                    )
+                    DelegatedPuzzleAndSolution(puzzle=NilPuzzle(), solution=NilSolution())
                 ],
             )
 
@@ -588,7 +572,11 @@ def test_plotnft_errors(monkeypatch: pytest.MonkeyPatch) -> None:
         PlotNFT.get_next_from_coin_spend(
             coin_spend=FAUX_SPEND,
             pre_uncurry=wrap_inner_puz(
-                P2Conditions(conditions=[CreateCoin(puzzle_hash=bytes32.zeros, amount=uint64(1))]).program
+                P2Conditions(
+                    conditions=[
+                        CreateCoin(puzzle_hash=bytes32.zeros, amount=uint64(1)),
+                    ],
+                ).program
             ),
             genesis_challenge=bytes32.zeros,
         )
@@ -609,7 +597,7 @@ def test_plotnft_errors(monkeypatch: pytest.MonkeyPatch) -> None:
                                 )
                             ),
                         )
-                    ]
+                    ],
                 ).program
             ),
             genesis_challenge=bytes32.zeros,
@@ -631,10 +619,10 @@ def test_plotnft_errors(monkeypatch: pytest.MonkeyPatch) -> None:
                                         PuzzleWithRestrictions.spec_namespace,
                                         [None, [[None, bytes32.zeros, None]], None, [bytes32.zeros, None]],
                                     ),
-                                )
+                                ),
                             ),
                         )
-                    ]
+                    ],
                 ).program
             ),
             genesis_challenge=bytes32.zeros,
@@ -665,7 +653,7 @@ def test_plotnft_errors(monkeypatch: pytest.MonkeyPatch) -> None:
                                 )
                             ),
                         )
-                    ]
+                    ],
                 ).program
             ),
             genesis_challenge=bytes32.zeros,
