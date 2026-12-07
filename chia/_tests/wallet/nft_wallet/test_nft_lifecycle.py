@@ -260,7 +260,6 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
         # Now make the ownership coin
         FAKE_SINGLETON_MOD = Program.to([2, 5, 11])  # (a 5 11) | (mod (_ INNER_PUZ inner_sol) (a INNER_PUZ inner_sol))
         FAKE_CAT_MOD = Program.to([2, 11, 23])  # (a 11 23) or (mod (_ _ INNER_PUZ inner_sol) (a INNER_PUZ inner_sol))
-        FAKE_LAUNCHER_ID = bytes32.zeros
         FAKE_TAIL = bytes32([2] * 32)
         monkeypatch.setattr(
             SingletonStruct,
@@ -285,7 +284,7 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
         TRADE_PRICE_PERCENTAGE = 5000  # 50%
         # Build with a non-default singleton struct (fake mods), matching the pre-driver test shape.
         transfer_program = DefaultTransferProgram(
-            self_launcher_id=FAKE_LAUNCHER_ID,
+            self_launcher_id=FAKE_SINGLETON.launcher_id,
             royalty_address=ROYALTY_ADDRESS,
             royalty_basis_points=TRADE_PRICE_PERCENTAGE,
         )
@@ -345,7 +344,7 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
                                 ACS_PH: 100,
                                 FAKE_CAT.tree_hash: 100,
                             },
-                            new_owner=FAKE_LAUNCHER_ID,
+                            new_owner=FAKE_SINGLETON.launcher_id,
                             new_owner_inner_puzzle_hash=ACS_PH,
                         ),
                     ]
@@ -356,11 +355,11 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
         did_announcement_spend = make_spend(
             singleton_coin,
             FAKE_SINGLETON.program,
-            Program.to([ACSSolution(conditions=[CreatePuzzleAnnouncement(msg=FAKE_LAUNCHER_ID)]).program]),
+            Program.to([ACSSolution(conditions=[CreatePuzzleAnnouncement(msg=FAKE_SINGLETON.launcher_id)]).program]),
         )
 
         expected_announcement_data = Program.to(
-            (FAKE_LAUNCHER_ID, [[ROYALTY_ADDRESS, 50, [ROYALTY_ADDRESS]]])
+            (FAKE_SINGLETON.launcher_id, [[ROYALTY_ADDRESS, 50, [ROYALTY_ADDRESS]]])
         ).get_tree_hash()
         xch_announcement_spend = make_spend(
             xch_coin,
@@ -396,7 +395,7 @@ async def test_default_transfer_program(cost_logger: CostLogger, monkeypatch: py
 
         # Finally, make sure we can just clear the DID label off
         new_ownership_puzzle = OwnershipLayer(
-            current_owner=FAKE_LAUNCHER_ID,
+            current_owner=FAKE_SINGLETON.launcher_id,
             transfer_program=transfer_program,
             inner_puzzle=ACSPuzzle(),
         )

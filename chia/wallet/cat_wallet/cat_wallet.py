@@ -567,12 +567,12 @@ class CATWallet:
                         proofs_checker=crcat.inner_puzzle.proofs_checker,
                     )
                 elif wallet_type is RCATWallet:
+                    assert revocation_layer_match is not None
                     cat_wallet = await RCATWallet.get_or_create_wallet_for_cat(
                         wallet_state_manager,
                         wallet_state_manager.main_wallet,
                         parent_data.tail_program_hash,
-                        # too complicated for mypy but semantics guarantee this not to be None
-                        hidden_puzzle_hash=revocation_layer_match.hidden_puzzle.tree_hash,  # type: ignore[union-attr]
+                        hidden_puzzle_hash=revocation_layer_match.hidden_puzzle.tree_hash,
                     )
                 else:
                     cat_wallet = await CATWallet.get_or_create_wallet_for_cat(
