@@ -45,7 +45,7 @@ from chia.consensus.block_generator_info import (
     get_transactions_generator_bytes,
 )
 from chia.consensus.blockchain import AddBlockResult, Blockchain, BlockchainMutexPriority, StateChangeSummary
-from chia.consensus.blockchain_interface import BlockchainInterface, BlockRecordsProtocol
+from chia.consensus.blockchain_interface import BlockchainInterface
 from chia.consensus.coin_store_protocol import CoinStoreProtocol
 from chia.consensus.condition_tools import pkm_pairs
 from chia.consensus.difficulty_adjustment import get_next_sub_slot_iters_and_difficulty
@@ -2413,8 +2413,16 @@ class FullNode:
                             f" {pre_validation_result.error_msg or ''}"
                         )
                 else:
-                    if recompress:
-                        smaller = await self.smaller_generator(block, self.blockchain, len(block.finished_sub_slots))
+                    generator = block.transactions_generator_buffer
+                    if recompress and generator is not None:
+                        pre_sp_tx_height = pre_sp_tx_block_height(
+                            constants=self.constants,
+                            blocks=self.blockchain,
+                            prev_b_hash=block.prev_header_hash,
+                            sp_index=block.reward_chain_block.signage_point_index,
+                            finished_sub_slots=len(block.finished_sub_slots),
+                        )
+                        smaller = await self.smaller_generator(generator, pre_sp_tx_height)
                         if smaller is not None:
                             block = block.replace(transactions_generator_buffer=smaller)
                     if fork_info is None:
@@ -2556,9 +2564,8 @@ class FullNode:
 
     async def smaller_generator(
         self,
-        block: FullBlock | UnfinishedBlock,
-        blocks: BlockRecordsProtocol,
-        finished_sub_slots: int,
+        generator: bytes,
+        pre_sp_tx_height: uint32,
         nice: tuple[int] = (0,),
     ) -> bytes | None:
         """
@@ -2566,16 +2573,6 @@ class FullNode:
         or None to keep the one it has. The block commits to the generator's
         tree hash, so the header hash and partial hash stay the same.
         """
-        generator = block.transactions_generator_buffer
-        if generator is None:
-            return None
-        pre_sp_tx_height = pre_sp_tx_block_height(
-            constants=self.constants,
-            blocks=blocks,
-            prev_b_hash=block.prev_header_hash,
-            sp_index=block.reward_chain_block.signage_point_index,
-            finished_sub_slots=finished_sub_slots,
-        )
         smaller: bytes = await self.pool.run_in_loop(
             recompress_generator, generator, self.constants, pre_sp_tx_height, nice=nice
         )
@@ -2672,6 +2669,7 @@ class FullNode:
         # transactions to get validated
         conds: SpendBundleConditions | None = None
         pre_validation_time = None
+        prev_tx_height: uint32 | None = None
 
         async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high):
             start_header_time = time.monotonic()
@@ -2754,9 +2752,12 @@ class FullNode:
 
         assert validate_result.required_iters is not None
 
-        smaller = await self.smaller_generator(block, self.blockchain, finished_sub_slots, nice=(5 + unfinished_count,))
-        if smaller is not None:
-            block = block.replace(transactions_generator_buffer=smaller)
+        generator = block.transactions_generator_buffer
+        if generator is not None:
+            assert prev_tx_height is not None
+            smaller = await self.smaller_generator(generator, prev_tx_height, nice=(5 + unfinished_count,))
+            if smaller is not None:
+                block = block.replace(transactions_generator_buffer=smaller)
 
         # Perform another check, in case we have already concurrently added the same unfinished block
         existing, _, has_better = self.full_node_store.get_unfinished_block2(block_hash, foliage_tx_hash)
