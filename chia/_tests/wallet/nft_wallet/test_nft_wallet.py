@@ -693,7 +693,9 @@ async def test_nft_wallet_creation_and_transfer(wallet_environments: WalletTestF
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
 @pytest.mark.anyio
-async def test_nft_wallet_rpc_creation_and_list(wallet_environments: WalletTestFramework) -> None:
+async def test_nft_wallet_rpc_creation_list_and_sign(
+    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = wallet_environments.environments[0]
     wallet = env.xch_wallet
 
@@ -740,9 +742,11 @@ async def test_nft_wallet_rpc_creation_and_list(wallet_environments: WalletTestF
         ]
     )
 
-    await wait_rpc_state_condition(
+    first_mint = await wait_rpc_state_condition(
         30, env.rpc_client.fetch, ["nft_get_nfts", dict(wallet_id=env.wallet_aliases["nft"])], lambda x: x["nft_list"]
     )
+    [first_nft] = first_mint["nft_list"]
+    await check_nft_message_signatures(wallet_environments, env, NFTInfo.from_json_dict(first_nft).nft_id, capsys)
     await mint_nft_via_cli(
         wallet_environments,
         env,
@@ -807,60 +811,12 @@ async def test_nft_wallet_rpc_creation_and_list(wallet_environments: WalletTestF
         await env.rpc_client.count_nfts(NFTCountNFTs(wallet_id=uint32(50)))
 
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
-@pytest.mark.anyio
-async def test_sign_message_by_nft_id(
-    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
+async def check_nft_message_signatures(
+    wallet_environments: WalletTestFramework,
+    env: WalletEnvironment,
+    nft_id: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    env = wallet_environments.environments[0]
-    wallet = env.xch_wallet
-
-    env.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-    }
-
-    await create_nft_wallet_via_cli(wallet_environments, env, name="NFT WALLET 1")
-    assert env.wallet_aliases["nft"] in env.wallet_state_manager.wallets
-
-    async with wallet.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
-        wallet_ph = await action_scope.get_puzzle_hash(wallet.wallet_state_manager)
-    royalty_address = CliAddress(
-        wallet_ph,
-        encode_puzzle_hash(wallet_ph, AddressType.XCH.hrp(env.node.config)),
-        AddressType.XCH,
-    )
-    await mint_nft_via_cli(
-        wallet_environments,
-        env,
-        wallet_id=env.wallet_aliases["nft"],
-        royalty_address=royalty_address,
-        hash="0xD4584AD463139FA8C0D9F68F4B59F185D4584AD463139FA8C0D9F68F4B59F185",
-        uris=["https://www.chia.net/img/branding/chia-logo.svg"],
-        no_did_ownership=True,
-    )
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},  # tested above
-                    "nft": {"init": True, "pending_coin_removal_count": 1},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},  # tested above
-                    "nft": {
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": 1,
-                    },
-                },
-            )
-        ]
-    )
-
-    nft_list = await env.rpc_client.list_nfts(NFTGetNFTs(wallet_id=uint32(env.wallet_aliases["nft"])))
-    nft_id = nft_list.nft_list[0].nft_id
     nft_cli_address = CliAddress(decode_puzzle_hash(nft_id), nft_id, AddressType.NFT)
 
     # Test CLI signing
@@ -1098,11 +1054,10 @@ async def test_nft_wallet_rpc_update_metadata(
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
 @pytest.mark.anyio
-async def test_nft_with_did_wallet_creation(
+async def test_nft_with_did_wallet_creation_and_mint(
     wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env = wallet_environments.environments[0]
-    wallet_node = env.node
     wallet = env.xch_wallet
 
     env.wallet_aliases = {
@@ -1135,11 +1090,14 @@ async def test_nft_with_did_wallet_creation(
     did_id = bytes32.from_hexstr(hex_did_id)
     hmr_did_id = encode_puzzle_hash(bytes32.from_hexstr(hex_did_id), AddressType.DID.hrp(env.node.config))
 
-    nft_wallet = await NFTWallet.create_new_nft_wallet(
-        wallet_node.wallet_state_manager, wallet, name="NFT WALLET 1", did_id=did_id
+    await create_nft_wallet_via_cli(
+        wallet_environments, env, name="NFT WALLET 1", did_id=CliAddress(did_id, hmr_did_id, AddressType.DID)
+    )
+    nft_wallet = env.wallet_state_manager.get_wallet(
+        id=uint32(env.wallet_aliases["nft_w_did"]), required_type=NFTWallet
     )
 
-    # this shouldn't work
+    # Creating the wallet again returns the original wallet, not a second one.
     res = await env.rpc_client.fetch(
         "create_new_wallet", dict(wallet_type="nft_wallet", name="NFT WALLET 1", did_id=hmr_did_id)
     )
@@ -1196,41 +1154,8 @@ async def test_nft_with_did_wallet_creation(
         "Failed to mint NFT: Disabling DID ownership is not supported for this NFT wallet, it does have a DID"
         in capsys.readouterr().out
     )
-    await mint_nft_via_cli(
-        wallet_environments,
-        env,
-        wallet_id=nft_wallet.id(),
-        target_address=CliAddress(nft_ph, encode_puzzle_hash(nft_ph, "txch"), AddressType.XCH),
-        hash="0xD4584AD463139FA8C0D9F68F4B59F185D4584AD463139FA8C0D9F68F4B59F185",
-        uris=["https://www.chia.net/img/branding/chia-logo.svg"],
-    )
+    did_nft_id = await mint_and_check_did_nft(wallet_environments, env, nft_wallet, nft_ph)
 
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "spendable_balance": -1,
-                        "pending_change": 1,
-                        "pending_coin_removal_count": 1,
-                        "max_send_amount": -1,
-                    },
-                    "nft_w_did": {"pending_coin_removal_count": 1},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "spendable_balance": 1,
-                        "pending_change": -1,
-                        "pending_coin_removal_count": -1,
-                        "max_send_amount": 1,
-                    },
-                    "nft_w_did": {"pending_coin_removal_count": -1, "unspent_coin_count": 1},
-                },
-            )
-        ]
-    )
     # Create a NFT without DID, this will go the unassigned NFT wallet
     resp = await env.rpc_client.mint_nft(
         request=NFTMintNFTRequest(
@@ -1275,6 +1200,7 @@ async def test_nft_with_did_wallet_creation(
     ).nft_list
     assert len(coins) == 1
     did_nft = coins[0]
+    assert did_nft.launcher_id == did_nft_id
     assert did_nft.mint_height > 0
     assert did_nft.supports_did
     assert did_nft.data_uris[0] == "https://www.chia.net/img/branding/chia-logo.svg"
@@ -1302,61 +1228,9 @@ async def test_nft_with_did_wallet_creation(
     assert non_did_nft.owner_did is None
 
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
-@pytest.mark.anyio
-async def test_nft_rpc_mint(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    wallet = env.xch_wallet
-
-    env.wallet_aliases = {
-        "xch": 1,
-        "did": 2,
-        "nft_w_did": 3,
-        "nft_no_did": 4,
-    }
-
-    async with env.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
-        did_wallet = await DIDWallet.create_new_did_wallet(env.wallet_state_manager, wallet, uint64(1), action_scope)
-
-    # use "set_remainder" here because this is more of a DID test issue
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {"init": True, "set_remainder": True},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {"set_remainder": True},
-                },
-            )
-        ]
-    )
-
-    did_id = encode_puzzle_hash(bytes32.from_hexstr(did_wallet.get_my_DID()), AddressType.DID.hrp(env.node.config))
-
-    await create_nft_wallet_via_cli(
-        wallet_environments,
-        env,
-        name="NFT WALLET 1",
-        did_id=CliAddress(decode_puzzle_hash(did_id), did_id, AddressType.DID),
-    )
-    assert env.wallet_aliases["nft_w_did"] in env.wallet_state_manager.wallets
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={"nft_w_did": {"init": True}},
-                post_block_balance_updates={},
-            )
-        ]
-    )
-
-    # Create a NFT with DID
-    async with wallet.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
-        royalty_address = await action_scope.get_puzzle_hash(wallet.wallet_state_manager)
+async def mint_and_check_did_nft(
+    wallet_environments: WalletTestFramework, env: WalletEnvironment, nft_wallet: NFTWallet, royalty_address: bytes32
+) -> bytes32:
     royalty_cli = CliAddress(
         royalty_address,
         encode_puzzle_hash(royalty_address, AddressType.XCH.hrp(env.node.config)),
@@ -1373,7 +1247,7 @@ async def test_nft_rpc_mint(wallet_environments: WalletTestFramework) -> None:
     await mint_nft_via_cli(
         wallet_environments,
         env,
-        wallet_id=env.wallet_aliases["nft_w_did"],
+        wallet_id=nft_wallet.id(),
         royalty_address=royalty_cli,
         target_address=royalty_cli,
         hash=data_hash_param,
@@ -1430,6 +1304,7 @@ async def test_nft_rpc_mint(wallet_environments: WalletTestFramework) -> None:
     assert did_nft.edition_total == st
     assert did_nft.edition_number == sn
     assert did_nft.royalty_percentage == royalty_percentage
+    return did_nft.launcher_id
 
 
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
@@ -2864,7 +2739,9 @@ async def test_nft_set_did(wallet_environments: WalletTestFramework, capsys: pyt
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
 @pytest.mark.anyio
-async def test_set_nft_status(wallet_environments: WalletTestFramework) -> None:
+async def test_nft_sign_message_and_set_status(
+    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = wallet_environments.environments[0]
 
     env.wallet_aliases = {
@@ -2936,6 +2813,9 @@ async def test_set_nft_status(wallet_environments: WalletTestFramework) -> None:
     coin = coins[0]
     assert coin.owner_did is None
     assert not coin.pending_transaction
+    await check_nft_message_signatures(
+        wallet_environments, env, encode_puzzle_hash(coin.launcher_id, AddressType.NFT.value), capsys
+    )
     nft_coin_id = coin.nft_coin_id
     # Set status
     await env.rpc_client.set_nft_status(
@@ -2949,141 +2829,6 @@ async def test_set_nft_status(wallet_environments: WalletTestFramework) -> None:
     assert len(coins) == 1
     coin = coins[0]
     assert coin.pending_transaction
-
-
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [1], "reuse_puzhash": True, "trusted": True}],
-    indirect=True,
-)
-@pytest.mark.anyio
-async def test_nft_sign_message(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-
-    env.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-    }
-
-    await create_nft_wallet_via_cli(wallet_environments, env, name="NFT WALLET 1")
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {},
-                    "nft": {"init": True},
-                },
-                post_block_balance_updates={
-                    "xch": {},
-                    "nft": {},
-                },
-            )
-        ]
-    )
-
-    # Create a NFT without DID
-    await mint_nft_via_cli(
-        wallet_environments,
-        env,
-        wallet_id=env.wallet_aliases["nft"],
-        hash="0xD4584AD463139FA8C0D9F68F4B59F185D4584AD463139FA8C0D9F68F4B59F185",
-        uris=["https://www.chia.net/img/branding/chia-logo.svg"],
-        metadata_uris="https://www.chia.net/img/branding/chia-logo.svg",
-    )
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -1,
-                        "<=#spendable_balance": -1,
-                        ">=#pending_change": 1,  # any amount increase
-                        "<=#max_send_amount": -1,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "nft": {"init": True, "pending_coin_removal_count": 1},
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -1,
-                        ">=#spendable_balance": 1,  # any amount increase
-                        "<=#pending_change": -1,  # any amount decrease
-                        ">=#max_send_amount": 1,  # any amount increase
-                        "pending_coin_removal_count": -1,
-                    },
-                    "nft": {"pending_coin_removal_count": -1, "unspent_coin_count": 1},
-                },
-            )
-        ]
-    )
-
-    # Check DID NFT
-    coins = (
-        await env.rpc_client.list_nfts(
-            NFTGetNFTs(wallet_id=uint32(env.wallet_aliases["nft"]), start_index=uint32(0), num=uint32(1))
-        )
-    ).nft_list
-    assert len(coins) == 1
-    coin = coins[0]
-    assert coin.owner_did is None
-    assert not coin.pending_transaction
-    # Test general string
-    message = "Hello World"
-    sign_by_id_res = await env.rpc_client.sign_message_by_id(
-        SignMessageByID(id=encode_puzzle_hash(coin.launcher_id, AddressType.NFT.value), message=message)
-    )
-    puzzle = Program.to((CHIP_0002_SIGN_MESSAGE_PREFIX, message))
-    assert AugSchemeMPL.verify(
-        sign_by_id_res.pubkey,
-        puzzle.get_tree_hash(),
-        sign_by_id_res.signature,
-    )
-    # Test hex string
-    message = "0123456789ABCDEF"
-    sign_by_id_res = await env.rpc_client.sign_message_by_id(
-        SignMessageByID(id=encode_puzzle_hash(coin.launcher_id, AddressType.NFT.value), message=message, is_hex=True)
-    )
-    puzzle = Program.to((CHIP_0002_SIGN_MESSAGE_PREFIX, bytes.fromhex(message)))
-    assert AugSchemeMPL.verify(
-        sign_by_id_res.pubkey,
-        puzzle.get_tree_hash(),
-        sign_by_id_res.signature,
-    )
-    # Test BLS sign string
-    message = "Hello World"
-    sign_by_id_res = await env.rpc_client.sign_message_by_id(
-        SignMessageByID(
-            id=encode_puzzle_hash(coin.launcher_id, AddressType.NFT.value),
-            message=message,
-            is_hex=False,
-            safe_mode=False,
-        )
-    )
-
-    assert AugSchemeMPL.verify(
-        sign_by_id_res.pubkey,
-        bytes(message, "utf-8"),
-        sign_by_id_res.signature,
-    )
-    # Test BLS sign hex
-    message = "0123456789ABCDEF"
-    sign_by_id_res = await env.rpc_client.sign_message_by_id(
-        SignMessageByID(
-            id=encode_puzzle_hash(coin.launcher_id, AddressType.NFT.value),
-            message=message,
-            is_hex=True,
-            safe_mode=False,
-        )
-    )
-
-    assert AugSchemeMPL.verify(
-        sign_by_id_res.pubkey,
-        bytes.fromhex(message),
-        sign_by_id_res.signature,
-    )
 
 
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
