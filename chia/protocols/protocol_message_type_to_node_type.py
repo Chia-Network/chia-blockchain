@@ -35,6 +35,7 @@ ProtocolMessageTypeToNodeType: dict[ProtocolMessageTypes, set[NodeType]] = {
     ProtocolMessageTypes.request_signed_values: {NodeType.FULL_NODE},
     ProtocolMessageTypes.signed_values: {NodeType.FARMER},
     ProtocolMessageTypes.farming_info: {NodeType.HARVESTER},
+    ProtocolMessageTypes.farming_info2: {NodeType.HARVESTER},
     ProtocolMessageTypes.solution_response: {NodeType.SOLVER},
     # Timelord protocol (timelord <-> full_node)
     ProtocolMessageTypes.new_peak_timelord: {NodeType.FULL_NODE},

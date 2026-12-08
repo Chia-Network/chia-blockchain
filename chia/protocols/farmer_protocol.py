@@ -100,6 +100,18 @@ class FarmingInfo(Streamable):
     lookup_time: uint64
 
 
+# Sent instead of FarmingInfo to farmers on protocol 0.0.40 or later. The
+# FarmingInfo fields keep their meaning: passed counts v1 and v2 plots, proofs
+# counts v1 proofs. passed == passed_v1 + passed_v2. v2 plots find qualities
+# (partial proofs) instead of proofs.
+@streamable
+@dataclass(frozen=True)
+class FarmingInfo2(FarmingInfo):
+    passed_v1: uint32
+    passed_v2: uint32
+    qualities_v2: uint32
+
+
 @streamable
 @dataclass(frozen=True)
 class SignedValues(Streamable):
