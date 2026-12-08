@@ -2269,8 +2269,8 @@ class FullNode:
             return None
 
         pre_validation_result: PreValidationResult | None = None
-        # a generator taken from the unfinished block cache is already recompressed
-        recompress = True
+        # Recompress live blocks and reuse generators from the unfinished block cache.
+        recompress = fork_info is None
         if (
             block.is_transaction_block()
             and block.transactions_info is not None
@@ -2356,25 +2356,10 @@ class FullNode:
                 return await self.add_block(new_block, peer, bls_cache)
             # else: the block carries its generator but we have no cached result, so it is validated
             # normally during pre-validation below.
-        state_change_summary: StateChangeSummary | None = None
-        ppp_result: PeakPostProcessingResult | None = None
-        async with (
-            self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high),
-            enable_profiler(self.profile_block_validation) as pr,
-        ):
-            # After acquiring the lock, check again, because another asyncio thread might have added it
-            if self.blockchain.contains_block(header_hash, block.height):
-                if fork_info is not None:
-                    await self.blockchain.run_single_block(block, fork_info)
-                return None
-            validation_start = time.monotonic()
-            # Tries to add the block to the blockchain, if we already validated transactions, don't do it again
-            conds = None
-            if pre_validation_result is not None and pre_validation_result.conds is not None:
-                conds = pre_validation_result.conds
 
-            # Don't validate signatures because we want to validate them in the main thread later, since we have a
-            # cache available
+        async def prevalidate(
+            block: FullBlock, conds: SpendBundleConditions | None
+        ) -> tuple[PreValidationResult, uint64]:
             prev_b = None
             prev_ses_block = None
             if block.height > 0:
@@ -2395,7 +2380,50 @@ class FullNode:
                 conds,
                 ValidationState(ssi, diff, prev_ses_block),
             )
-            pre_validation_result = await future
+            return await future, ssi
+
+        state_change_summary: StateChangeSummary | None = None
+        ppp_result: PeakPostProcessingResult | None = None
+        async with contextlib.AsyncExitStack() as validation:
+            await validation.enter_async_context(
+                self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high)
+            )
+            pr = await validation.enter_async_context(enable_profiler(self.profile_block_validation))
+            # Another task may have added the block while we waited for the lock.
+            if self.blockchain.contains_block(header_hash, block.height):
+                if fork_info is not None:
+                    await self.blockchain.run_single_block(block, fork_info)
+                return None
+            validation_start = time.monotonic()
+            conds = pre_validation_result.conds if pre_validation_result is not None else None
+            pre_validation_result, ssi = await prevalidate(block, conds)
+
+            generator = block.transactions_generator_buffer
+            if pre_validation_result.error is None and recompress and generator is not None:
+                pre_sp_tx_height = pre_sp_tx_block_height(
+                    constants=self.constants,
+                    blocks=self.blockchain,
+                    prev_b_hash=block.prev_header_hash,
+                    sp_index=block.reward_chain_block.signage_point_index,
+                    finished_sub_slots=len(block.finished_sub_slots),
+                )
+                peak_before_recompression = self.blockchain.get_peak()
+                await validation.aclose()
+                smaller = await self.smaller_generator(generator, pre_sp_tx_height)
+                await validation.enter_async_context(
+                    self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high)
+                )
+                if pr is not None:  # pragma: no cover
+                    validation.enter_context(pr)
+                if self.sync_store.get_sync_mode() or self.blockchain.contains_block(header_hash, block.height):
+                    return None
+                if smaller is not None:
+                    block = block.replace(transactions_generator_buffer=smaller)
+                # The generator still has the same tree and conditions. Refresh the validation
+                # context when another task advanced the chain while recompression ran.
+                if self.blockchain.get_peak() != peak_before_recompression:
+                    pre_validation_result, ssi = await prevalidate(block, pre_validation_result.conds)
+
             added: AddBlockResult | None = None
             add_block_start = time.monotonic()
             pre_validation_time = add_block_start - validation_start
@@ -2413,18 +2441,6 @@ class FullNode:
                             f" {pre_validation_result.error_msg or ''}"
                         )
                 else:
-                    generator = block.transactions_generator_buffer
-                    if recompress and generator is not None:
-                        pre_sp_tx_height = pre_sp_tx_block_height(
-                            constants=self.constants,
-                            blocks=self.blockchain,
-                            prev_b_hash=block.prev_header_hash,
-                            sp_index=block.reward_chain_block.signage_point_index,
-                            finished_sub_slots=len(block.finished_sub_slots),
-                        )
-                        smaller = await self.smaller_generator(generator, pre_sp_tx_height)
-                        if smaller is not None:
-                            block = block.replace(transactions_generator_buffer=smaller)
                     if fork_info is None:
                         fork_info = ForkInfo(block.height - 1, block.height - 1, block.prev_header_hash)
                     (added, error_code, state_change_summary) = await self.blockchain.add_block(

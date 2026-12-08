@@ -126,6 +126,7 @@ from chia.util.path import path_from_root
 from chia.util.recursive_replace import recursive_replace
 from chia.util.streamable import Streamable
 from chia.util.task_referencer import create_referenced_task
+from chia.util.timing import adjusted_timeout
 from chia.wallet.estimate_fees import estimate_fees
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
@@ -2255,6 +2256,24 @@ async def test_unfinished_block_with_replaced_generator(
         await full_node_1.full_node.add_unfinished_block(unf, peer)
 
 
+async def _block_with_generator(node: FullNodeSimulator, bt: BlockTools) -> FullBlock:
+    blocks = bt.get_consecutive_blocks(
+        3,
+        block_list_input=await node.get_all_full_blocks(),
+        guarantee_transaction_block=True,
+        farmer_reward_puzzle_hash=bt.pool_ph,
+    )
+    for block in blocks:
+        await node.full_node.add_block(block)
+    wt: WalletTool = bt.get_pool_wallet_tool()
+    coin = find_reward_coin(blocks[-1], bt.pool_ph)
+    tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
+    blocks = bt.get_consecutive_blocks(
+        1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
+    )
+    return blocks[-1]
+
+
 @pytest.mark.anyio
 @pytest.mark.limit_consensus_modes(
     allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
@@ -2271,21 +2290,7 @@ async def test_generator_encoding_stored_and_relayed(
     # partial hash are too. Batch sync preserves the received encoding.
     full_node_1, _, _, _, _, _, bt = wallet_nodes
     full_node = full_node_1.full_node
-    blocks = bt.get_consecutive_blocks(
-        3,
-        block_list_input=await full_node_1.get_all_full_blocks(),
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-    )
-    for block in blocks:
-        await full_node.add_block(block)
-    wt: WalletTool = bt.get_pool_wallet_tool()
-    coin = find_reward_coin(blocks[-1], bt.pool_ph)
-    tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
-    blocks = bt.get_consecutive_blocks(
-        1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
-    )
-    block = blocks[-1]
+    block = await _block_with_generator(full_node_1, bt)
     generator = block.transactions_generator_buffer
     assert generator is not None
     # the decoder ignores trailing bytes: same tree, more bytes
@@ -2330,6 +2335,56 @@ async def test_generator_encoding_stored_and_relayed(
     msg = await full_node_1.request_block(fnp.RequestBlock(block.height, True))
     assert msg is not None
     assert fnp.RespondBlock.from_bytes(msg.data).block.transactions_generator_buffer == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.limit_consensus_modes(
+    allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
+    reason="generator_root is the tree hash only after hard fork 2",
+)
+async def test_duplicate_finished_block_during_recompression(
+    wallet_nodes: tuple[
+        FullNodeSimulator, FullNodeSimulator, ChiaServer, ChiaServer, WalletTool, WalletTool, BlockTools
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node, _, _, _, _, _, bt = wallet_nodes
+    full_node = node.full_node
+    block = await _block_with_generator(node, bt)
+    generator = block.transactions_generator_buffer
+    assert generator is not None
+
+    recompression_started = asyncio.Event()
+    resume_recompression = asyncio.Event()
+    smaller_generator = full_node.smaller_generator
+
+    async def pause_first_recompression(
+        generator: bytes, pre_sp_tx_height: uint32, nice: tuple[int] = (0,)
+    ) -> bytes | None:
+        if not recompression_started.is_set():
+            recompression_started.set()
+            await resume_recompression.wait()
+        return await smaller_generator(generator, pre_sp_tx_height, nice)
+
+    monkeypatch.setattr(full_node, "smaller_generator", pause_first_recompression)
+
+    async with asyncio.timeout(adjusted_timeout(10)), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(full_node.add_block(block))
+        await recompression_started.wait()
+        assert await full_node.block_store.get_full_block(block.header_hash) is None
+
+        second = tasks.create_task(full_node.add_block(block))
+        assert await second is None
+        assert not first.done()
+        assert full_node.blockchain.contains_block(block.header_hash, block.height)
+        stored_by_second = await full_node.block_store.get_full_block(block.header_hash)
+        assert stored_by_second is not None
+        assert stored_by_second.transactions_generator_buffer == generator
+
+        resume_recompression.set()
+        assert await first is None
+
+    assert await full_node.block_store.get_full_block(block.header_hash) == stored_by_second
 
 
 @pytest.mark.anyio
