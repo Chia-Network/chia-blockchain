@@ -17,7 +17,8 @@ from chia.server.server import ChiaServer
 from chia.simulator.block_tools import BlockTools
 from chia.simulator.full_node_simulator import FullNodeSimulator
 from chia.simulator.wallet_tools import WalletTool
-from chia.timelord.timelord_api import TimelordAPI, overflow_sp_total_iters
+from chia.timelord.timelord_api import TimelordAPI
+from chia.timelord.types import IterationType
 
 
 def last_unfinished(tl: TimelordAPI, *, overflow: bool) -> timelord_protocol.NewUnfinishedBlockTimelord:
@@ -54,39 +55,6 @@ def orphaned_unfinished_candidates(
     pytest.fail(  # pragma: no cover
         f"no tip in the last {max_trimmed_blocks + 1} blocks has two candidate blocks in its sub-slot"
     )
-
-
-@pytest.mark.parametrize(
-    "overflow_ip_total_iters, ip_iters, sp_iters, sub_slot_iters, expected_sp_total_iters",
-    [
-        (1050, uint64(50), uint64(900), uint64(1000), 900),
-        (5050, uint64(50), uint64(900), uint64(1000), 4900),
-        (9999, uint64(999), uint64(960), uint64(1000), 8960),
-        (2**80 + 90, uint64(90), uint64(2**20 - 1), uint64(2**20), 2**80 - 1),
-    ],
-)
-def test_overflow_sp_total_iters(
-    overflow_ip_total_iters: int,
-    ip_iters: uint64,
-    sp_iters: uint64,
-    sub_slot_iters: uint64,
-    expected_sp_total_iters: int,
-) -> None:
-    assert (
-        overflow_sp_total_iters(overflow_ip_total_iters, ip_iters, sp_iters, sub_slot_iters) == expected_sp_total_iters
-    )
-
-
-def test_overflow_sp_total_iters_uses_previous_slot() -> None:
-    overflow_ip_total_iters = 5050
-    ip_iters = uint64(50)
-    sp_iters = uint64(900)
-    sub_slot_iters = uint64(1000)
-
-    ip_slot_start_total_iters = overflow_ip_total_iters - int(ip_iters)
-
-    assert ip_slot_start_total_iters == 5000
-    assert overflow_sp_total_iters(overflow_ip_total_iters, ip_iters, sp_iters, sub_slot_iters) == 4900
 
 
 class TestNewPeak:
@@ -462,6 +430,60 @@ class TestNewPeak:
                     timelord_api.timelord.last_state.peak.reward_chain_block.get_hash()
                     == next_peak.reward_chain_block.get_hash()
                 )
+
+    @pytest.mark.anyio
+    async def test_timelord_late_overflow_scheduled_only_in_ip_sub_slot(
+        self, bt: BlockTools, timelord: tuple[TimelordAPI, ChiaServer], default_1000_blocks: list[FullBlock]
+    ) -> None:
+        async with create_blockchain(bt.constants, 2) as (b1, _):
+            timelord_api, _ = timelord
+            for block in default_1000_blocks:
+                await _validate_and_add_block(b1, block)
+
+            peak = timelord_peak_from_block(b1, default_1000_blocks[-1])
+            await timelord_api.new_peak_timelord(peak)
+            await time_out_assert(60, tl_new_peak_is_none, True, timelord_api)
+            assert timelord_api.timelord.last_state.peak is not None
+
+            # Skip slots, so that the overflow block has an EOS before the sub-slot of its SP.
+            overflow_block = bt.get_consecutive_blocks(
+                1, default_1000_blocks, skip_slots=2, force_overflow=True, time_per_block=9
+            )[-1]
+            assert is_overflow_block(bt.constants, overflow_block.reward_chain_block.signage_point_index)
+            assert len(overflow_block.finished_sub_slots) >= 2
+            await _validate_and_add_block(b1, overflow_block)
+
+            block_record = b1.block_record(overflow_block.header_hash)
+            sub_slot_iters, difficulty = get_next_sub_slot_iters_and_difficulty(
+                bt.constants, True, b1.block_record(overflow_block.prev_header_hash), b1
+            )
+            unfinished = timelord_protocol.NewUnfinishedBlockTimelord(
+                overflow_block.reward_chain_block.get_unfinished(),
+                difficulty,
+                sub_slot_iters,
+                overflow_block.foliage,
+                next_sub_epoch_summary(bt.constants, b1, block_record.required_iters, overflow_block, True),
+                await get_rc_prev(b1, overflow_block),
+                None,
+            )
+            tl = timelord_api.timelord
+
+            # At the EOS before the sub-slot of the SP, the IP is in a later sub-slot.
+            for sub_slot in overflow_block.finished_sub_slots[:-1]:
+                tl.last_state.set_state(sub_slot)
+            await timelord_api.new_unfinished_block_timelord(unfinished)
+            assert tl.overflow_blocks[-1].get_hash() == unfinished.get_hash()
+            assert unfinished.get_hash() not in {b.get_hash() for b in tl.unfinished_blocks}
+
+            # At the EOS between the SP and the IP, the IP is in the current sub-slot.
+            tl.overflow_blocks = []
+            tl.last_state.set_state(overflow_block.finished_sub_slots[-1])
+            await timelord_api.new_unfinished_block_timelord(unfinished)
+            assert tl.overflow_blocks == []
+            assert tl.unfinished_blocks[-1].get_hash() == unfinished.get_hash()
+            ip_iters = int(overflow_block.total_iters) - int(tl.last_state.get_total_iters())
+            assert ip_iters == overflow_block.reward_chain_block.challenge_chain_ip_vdf.number_of_iterations
+            assert tl.iteration_to_proof_type[uint64(ip_iters)] == IterationType.INFUSION_POINT
 
     @pytest.mark.anyio
     async def test_timelord_new_peak_unfinished_eos(

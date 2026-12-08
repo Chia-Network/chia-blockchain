@@ -37,8 +37,6 @@ class LastState:
         self.total_iters: uint128 = uint128(0)
         self.last_challenge_sb_or_eos_total_iters = uint128(0)
         self.last_tx_block_total_iters: uint128 | None = None
-        self.last_tx_block_block_height: uint32 = uint32(0)
-        self.last_tx_block_sp_index: uint8 = uint8(0)
         self.last_peak_challenge: bytes32 = constants.GENESIS_CHALLENGE
         self.difficulty: uint64 = constants.DIFFICULTY_STARTING
         self.sub_slot_iters: uint64 = constants.SUB_SLOT_ITERS_STARTING
@@ -62,9 +60,7 @@ class LastState:
             self.difficulty = state.difficulty
             self.sub_slot_iters = state.sub_slot_iters
             if state.reward_chain_block.is_transaction_block:
-                self.last_tx_block_block_height = state.reward_chain_block.height
                 self.last_tx_block_total_iters = self.total_iters
-                self.last_tx_block_sp_index = state.reward_chain_block.signage_point_index
             # Block validation requires the CC IP VDF to end at the block's ip_iters. The timelord
             # does not know the pre-SP transaction height that V2 strength compensation needs.
             self.last_ip = state.reward_chain_block.challenge_chain_ip_vdf.number_of_iterations
@@ -165,9 +161,6 @@ class LastState:
 
     def get_last_block_total_iters(self) -> uint128 | None:
         return self.last_tx_block_total_iters
-
-    def get_last_tx_height(self) -> uint32:
-        return self.last_tx_block_block_height
 
     def get_passed_ses_height_but_not_yet_included(self) -> bool:
         return self.passed_ses_height_but_not_yet_included
