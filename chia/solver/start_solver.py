@@ -19,6 +19,7 @@ from chia.solver.solver import Solver
 from chia.solver.solver_api import SolverAPI
 from chia.solver.solver_rpc_api import SolverRpcApi
 from chia.solver.solver_service import SolverService
+from chia.ssl.create_ssl import create_node_ssl_if_missing
 from chia.util.chia_logging import initialize_service_logging
 from chia.util.config import apply_config_cli_overrides, load_config
 from chia.util.default_root import resolve_root_path
@@ -51,6 +52,10 @@ def create_solver_service(
     rpc_info = None
     if service_config.get("start_rpc_server", True):
         rpc_info = (SolverRpcApi, service_config["rpc_port"])
+
+    # Roots created before 2.5.7 have no solver certs and `chia init` doesn't
+    # add them to an existing root so they're created here when missing.
+    create_node_ssl_if_missing(root_path=root_path, node_name=SERVICE_NAME)
 
     return Service(
         root_path=root_path,

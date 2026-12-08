@@ -18,7 +18,7 @@ from chia.data_layer.util.plugin import load_plugin_configurations
 from chia.protocols.outbound_message import NodeType
 from chia.server.signal_handlers import SignalHandlers
 from chia.service.start_service import RpcInfo, Service, async_run
-from chia.ssl.create_ssl import create_all_ssl
+from chia.ssl.create_ssl import create_node_ssl_if_missing
 from chia.util.chia_logging import initialize_logging
 from chia.util.config import apply_config_cli_overrides, load_config
 from chia.util.default_root import resolve_root_path
@@ -103,12 +103,7 @@ async def async_main(root_path: pathlib.Path) -> int:
         root_path=root_path,
     )
 
-    create_all_ssl(
-        root_path=root_path,
-        private_node_names=["data_layer"],
-        public_node_names=["data_layer"],
-        overwrite=False,
-    )
+    create_node_ssl_if_missing(root_path=root_path, node_name="data_layer")
 
     plugins_config = config["data_layer"].get("plugins", {})
     service_dir = root_path / SERVICE_NAME
