@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import shutil
 import ssl
+from pathlib import Path
 
 import aiohttp
 import pytest
@@ -15,7 +17,7 @@ from chia.protocols.shared_protocol import default_capabilities
 from chia.server.server import ChiaServer, ssl_context_for_client
 from chia.server.ssl_context import chia_ssl_ca_paths, private_ssl_ca_paths
 from chia.server.ws_connection import WSChiaConnection
-from chia.ssl.create_ssl import generate_ca_signed_cert
+from chia.ssl.create_ssl import create_all_ssl, create_node_ssl_if_missing, generate_ca_signed_cert
 from chia.types.peer_info import PeerInfo
 
 
@@ -200,3 +202,24 @@ class TestSSL:
         )
         ssl_context = ssl_context_for_client(chia_ca_crt_path, chia_ca_key_path, pub_crt, pub_key)
         await establish_connection(introducer_server, self_hostname, ssl_context)
+
+
+@pytest.mark.parametrize("missing", ["solver", "ca/private_ca.key"])
+def test_create_node_ssl_if_missing(root_path_populated_with_config: Path, missing: str) -> None:
+    """
+    Covers creating the certs of a node on a root without them or without the
+    private CA key to make sure the node ends up with its certs and the CA the
+    other services' certs are signed with is never replaced.
+    """
+    create_all_ssl(root_path=root_path_populated_with_config)
+    ssl_dir = root_path_populated_with_config / "config" / "ssl"
+    missing_path = ssl_dir / missing
+    if missing_path.is_dir():
+        shutil.rmtree(missing_path)
+    else:
+        missing_path.unlink()
+    private_ca_crt = (ssl_dir / "ca" / "private_ca.crt").read_bytes()
+    create_node_ssl_if_missing(root_path=root_path_populated_with_config, node_name="solver")
+    solver_files = {path.name for path in (ssl_dir / "solver").iterdir()}
+    assert solver_files == {"private_solver.crt", "private_solver.key", "public_solver.crt", "public_solver.key"}
+    assert (ssl_dir / "ca" / "private_ca.crt").read_bytes() == private_ca_crt
