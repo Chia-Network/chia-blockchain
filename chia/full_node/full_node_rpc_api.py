@@ -447,7 +447,7 @@ class FullNodeRpcApi:
         block_range = []
         for a in range(start, end):
             block_range.append(uint32(a))
-        blocks: list[FullBlock] = await self.service.block_archive.get_full_blocks_at(block_range)
+        blocks: list[FullBlock] = await self.service.block_store.get_full_blocks_at(block_range)
         json_blocks = []
         for block in blocks:
             hh: bytes32 = block.header_hash
@@ -464,8 +464,8 @@ class FullNodeRpcApi:
         compact_blocks = 0
         uncompact_blocks = 0
         with log_exceptions(self.service.log, consume=True):
-            compact_blocks = await self.service.block_archive.count_compactified_blocks()
-            uncompact_blocks = await self.service.block_archive.count_uncompactified_blocks()
+            compact_blocks = await self.service.block_store.count_compactified_blocks()
+            uncompact_blocks = await self.service.block_store.count_uncompactified_blocks()
 
         hint_count = 0
         if self.service.hint_store is not None:
@@ -785,7 +785,7 @@ class FullNodeRpcApi:
             raise RpcError.simple(RpcErrorCodes.NAME_NOT_IN_REQUEST, "Name not in request")
         name = bytes32.from_hexstr(request["name"])
 
-        coin_record: CoinRecord | None = await self.service.coin_store.get_coin_record(name)
+        coin_record: CoinRecord | None = await self.service.get_coin_record(name)
         if coin_record is None:
             raise RpcError(
                 RpcErrorCodes.COIN_RECORD_NOT_FOUND,
@@ -902,7 +902,7 @@ class FullNodeRpcApi:
     async def get_puzzle_and_solution(self, request: dict[str, Any]) -> EndpointResult:
         coin_name: bytes32 = bytes32.from_hexstr(request["coin_id"])
         height = request["height"]
-        coin_record = await self.service.coin_store.get_coin_record(coin_name)
+        coin_record = await self.service.get_coin_record(coin_name)
         if coin_record is None or not coin_record.spent or coin_record.spent_block_index != height:
             raise RpcError(
                 RpcErrorCodes.INVALID_HEIGHT_FOR_COIN,
