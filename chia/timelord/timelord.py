@@ -966,7 +966,8 @@ class Timelord:
         # Labels a proof to the current state only
         proof_label: int | None = None,
     ) -> None:
-        disc: str = create_discriminant(challenge, self.constants.DISCRIMINANT_SIZE_BITS)
+        discriminant_hex = create_discriminant(challenge, self.constants.DISCRIMINANT_SIZE_BITS)
+        discriminant = int(discriminant_hex, 16)
 
         try:
             # Depending on the flag 'bluebox_mode', the timelord tells the vdf_client what to execute.
@@ -978,13 +979,9 @@ class Timelord:
                     writer.write(b"T")
                 await writer.drain()
 
-            prefix = str(len(str(disc)))
-            if len(prefix) == 1:
-                prefix = "00" + prefix
-            if len(prefix) == 2:
-                prefix = "0" + prefix
+            prefix = f"{len(discriminant_hex):03d}"
             async with self.lock:
-                writer.write((prefix + str(disc)).encode())
+                writer.write((prefix + discriminant_hex).encode())
                 await writer.drain()
 
             # Send initial_form prefixed with its length.
@@ -1090,7 +1087,7 @@ class Timelord:
                     self.bluebox_mode,
                 )
 
-                if not validate_vdf(vdf_proof, self.constants, initial_form, vdf_info):
+                if not validate_vdf(vdf_proof, self.constants, initial_form, vdf_info, discriminant=discriminant):
                     log.error("Invalid proof of time!")
                     continue
                 if not self.bluebox_mode:
