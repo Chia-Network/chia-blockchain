@@ -3200,6 +3200,7 @@ async def test_create_block_generator(
             assert expected_removals == set(new_block_gen.removals)
             assert expected_signature == new_block_gen.signature
 
+        assert new_block_gen.cost <= DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM
         err, _err_msg, conds = run_block_generator2(
             bytes(new_block_gen.program),
             new_block_gen.generator_refs,
@@ -3217,7 +3218,6 @@ async def test_create_block_generator(
             assert len(conds.spends) != len(expected_removals)
         else:
             assert len(conds.spends) == len(expected_removals)
-        assert conds.cost < DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM
         assert new_block_gen.cost == conds.cost
 
         num_additions = 0
@@ -3267,6 +3267,7 @@ async def test_create_block_generator_real_bundles(seed: int, old: bool, test_bu
 
         # now, make sure the generator we got is valid
 
+        assert new_block_gen.cost <= DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM
         err, _err_msg, conds = run_block_generator2(
             bytes(new_block_gen.program),
             new_block_gen.generator_refs,
@@ -3661,6 +3662,7 @@ async def test_create_block_generator_custom_spend(
 
             removals = set(generator.removals)
 
+            assert generator.cost <= DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM
             err, _err_msg, conds = run_block_generator2(
                 bytes(generator.program),
                 generator.generator_refs,
@@ -3673,6 +3675,7 @@ async def test_create_block_generator_custom_spend(
 
             assert err is None
             assert conds is not None
+            assert conds.cost == generator.cost
 
             assert len(conds.spends) == len(removals)
 
