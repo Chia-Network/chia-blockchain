@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TextIO, cast, final
 
 from chia_rs import (
+    INTERNED_SPEND_LIST,
     AugSchemeMPL,
     BlockRecord,
     BLSCache,
@@ -50,7 +51,7 @@ from chia.consensus.blockchain import AddBlockResult, Blockchain, BlockchainMute
 from chia.consensus.blockchain_interface import BlockchainInterface
 from chia.consensus.condition_tools import pkm_pairs
 from chia.consensus.difficulty_adjustment import get_next_sub_slot_iters_and_difficulty
-from chia.consensus.generator_validation import validate_generator_root
+from chia.consensus.generator_validation import generator_exceeds_size_limit, validate_generator_root
 from chia.consensus.get_block_challenge import (
     post_hard_fork2,
     post_hard_fork2_block_record,
@@ -2302,6 +2303,37 @@ class FullNode:
 
         self._state_changed("new_peak")
 
+    def _check_received_generator_size(self, block: FullBlock | UnfinishedBlock) -> None:
+        generator = block.transactions_generator_buffer
+        if block.version != 1 or generator is None or not generator_exceeds_size_limit(len(generator), self.constants):
+            return
+
+        blockchain = self.blockchain
+        prev_b = blockchain.try_block_record(block.prev_header_hash)
+        if prev_b is None and block.prev_header_hash != self.constants.GENESIS_CHALLENGE:
+            return
+
+        finished_sub_slots = len(block.finished_sub_slots)
+        try:
+            if isinstance(block, UnfinishedBlock):
+                sub_slot_iters, _ = get_next_sub_slot_iters_and_difficulty(
+                    self.constants, finished_sub_slots > 0, prev_b, blockchain
+                )
+                finished_sub_slots = unfinished_block_sub_slots(self.constants, blockchain, block, sub_slot_iters)
+            prev_tx_height = pre_sp_tx_block_height(
+                constants=self.constants,
+                blocks=blockchain,
+                prev_b_hash=block.prev_header_hash,
+                sp_index=block.reward_chain_block.signage_point_index,
+                finished_sub_slots=finished_sub_slots,
+            )
+        except KeyError:
+            # Validation can resolve ancestry that is outside the current block cache.
+            return
+
+        if get_flags_for_height_and_constants(prev_tx_height, self.constants) & INTERNED_SPEND_LIST:
+            raise ConsensusError(Err.INVALID_TRANSACTIONS_GENERATOR_HASH)
+
     async def add_block(
         self,
         block: FullBlock,
@@ -2322,6 +2354,9 @@ class FullNode:
             if fork_info is not None:
                 await self.blockchain.run_single_block(block, fork_info)
             return None
+
+        if peer is not None:
+            self._check_received_generator_size(block)
 
         pre_validation_result: PreValidationResult | None = None
         if (
@@ -2626,6 +2661,9 @@ class FullNode:
         pos = block.reward_chain_block.proof_of_space
         if pos.version == 1 and pos.quality_string() is None:
             raise ConsensusError(Err.INVALID_POSPACE)
+
+        if peer is not None and not farmed_block:
+            self._check_received_generator_size(block)
 
         # Adds the unfinished block to seen, and check if it's seen before, to prevent
         # processing it twice. This searches for the exact version of the unfinished block (there can be many different

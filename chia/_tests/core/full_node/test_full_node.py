@@ -56,6 +56,7 @@ from chia._tests.util.setup_nodes import (
     setup_simulators_and_wallets,
 )
 from chia._tests.util.time_out_assert import time_out_assert, time_out_assert_custom_interval, time_out_messages
+from chia.consensus import multiprocess_validation
 from chia.consensus.augmented_chain import AugmentedBlockchain
 from chia.consensus.block_body_validation import ForkInfo
 from chia.consensus.block_generator_info import (
@@ -876,10 +877,12 @@ async def test_respond_unfinished(
 
 @pytest.mark.anyio
 @pytest.mark.limit_consensus_modes(
-    allowed=[ConsensusMode.HARD_FORK_2_0],
-    reason="exercises the block-generator cache, which is not consensus-mode specific",
+    allowed=[ConsensusMode.HARD_FORK_3_0],
+    reason="exercises the block-generator cache and activates the HF2 generator size rule",
 )
-@pytest.mark.parametrize("scenario", ["hit_stripped", "hit_attached", "miss_attached", "miss_stripped_fetch"])
+@pytest.mark.parametrize(
+    "scenario", ["hit_stripped", "hit_attached", "miss_attached", "miss_stripped_fetch", "over_limit"]
+)
 async def test_respond_block_generator_execution_paths(
     wallet_nodes: tuple[
         FullNodeSimulator, FullNodeSimulator, ChiaServer, ChiaServer, WalletTool, WalletTool, BlockTools
@@ -894,6 +897,7 @@ async def test_respond_block_generator_execution_paths(
     #   hit_attached        cache hit,  generator attached  -> use cached result
     #   miss_attached       cache miss, generator attached  -> validate normally
     #   miss_stripped_fetch cache miss, generator stripped  -> fetch the generator from a peer, then recurse
+    #   over_limit          attached generator exceeds cap  -> reject before hashing or prevalidation
     full_node_1, _full_node_2, server_1, server_2, wallet_a, wallet_receiver, bt = wallet_nodes
 
     peer = await connect_and_get_peer(server_1, server_2, self_hostname)
@@ -936,6 +940,24 @@ async def test_respond_block_generator_execution_paths(
     block = blocks[-1]
     assert block_has_transactions_generator(block)
     unf = make_unfinished_block(block, bt.constants, force_overflow=True)
+
+    if scenario == "over_limit":
+        node = full_node_1.full_node
+        assert block.version == 1
+        monkeypatch.setattr(full_node_module, "generator_exceeds_size_limit", lambda _size, _constants: True)
+        with pytest.raises(ConsensusError, match="INVALID_TRANSACTIONS_GENERATOR_HASH"):
+            await node.add_block(block, peer)
+        with pytest.raises(ConsensusError, match="INVALID_TRANSACTIONS_GENERATOR_HASH"):
+            await node.add_unfinished_block(unf, peer)
+        assert not node.blockchain.contains_block(block.header_hash, block.height)
+        assert node.full_node_store.get_unfinished_block(unf.partial_hash) is None
+
+        monkeypatch.setattr(multiprocess_validation, "generator_exceeds_size_limit", lambda _size, _constants: True)
+        chain = AugmentedBlockchain(node.blockchain)
+        vs = ValidationState(*(await node.get_sub_slot_iters_difficulty_ses_block(block, None, None)))
+        (future,) = await node.prevalidate_blocks(chain, [block], vs)
+        assert (await future).error == Err.INVALID_TRANSACTIONS_GENERATOR_HASH.value
+        return
 
     cached = scenario.startswith("hit")
     attached = scenario in {"hit_attached", "miss_attached"}

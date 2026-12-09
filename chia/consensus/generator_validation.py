@@ -88,6 +88,10 @@ def max_canonical_blob_size(max_cost: int, cost_per_byte: int) -> int:
     return min(vbytes * width + 3 * width + prefix_length, usize_max)
 
 
+def generator_exceeds_size_limit(generator_size: int, constants: ConsensusConstants) -> bool:
+    return generator_size > max_canonical_blob_size(constants.MAX_BLOCK_COST_CLVM, constants.COST_PER_BYTE)
+
+
 def compute_generator_root(generator: bytes, flags: int) -> bytes32:
     """Commit to the interned tree after activation, or serialized bytes before it."""
     if flags & INTERNED_SPEND_LIST:
@@ -99,9 +103,7 @@ def validate_generator_root(
     generator: bytes, root: bytes32, constants: ConsensusConstants, pre_sp_tx_height: uint32
 ) -> bool:
     flags = get_flags_for_height_and_constants(pre_sp_tx_height, constants)
-    if flags & INTERNED_SPEND_LIST and len(generator) > max_canonical_blob_size(
-        constants.MAX_BLOCK_COST_CLVM, constants.COST_PER_BYTE
-    ):
+    if flags & INTERNED_SPEND_LIST and generator_exceeds_size_limit(len(generator), constants):
         return False
     try:
         return compute_generator_root(generator, flags) == root
