@@ -32,7 +32,11 @@ from chia.consensus.blockchain_interface import BlockRecordsProtocol
 from chia.consensus.difficulty_adjustment import get_next_sub_slot_iters_and_difficulty
 from chia.consensus.full_block_to_block_record import block_to_block_record
 from chia.consensus.generator_tools import get_block_header, tx_removals_and_additions
-from chia.consensus.generator_validation import validate_generator_ref_list, validate_generator_root
+from chia.consensus.generator_validation import (
+    generator_exceeds_size_limit,
+    validate_generator_ref_list,
+    validate_generator_root,
+)
 from chia.consensus.get_block_challenge import (
     get_block_challenge,
     get_filter_challenge_from_chain,
@@ -295,6 +299,15 @@ async def pre_validate_block(
         sp_index=block.reward_chain_block.signage_point_index,
         finished_sub_slots=len(block.finished_sub_slots),
     )
+    generator = block.transactions_generator_buffer
+    if (
+        block.version == 1
+        and generator is not None
+        and generator_exceeds_size_limit(len(generator), constants)
+        and get_flags_for_height_and_constants(prev_tx_height, constants) & INTERNED_SPEND_LIST
+    ):
+        return return_error(Err.INVALID_TRANSACTIONS_GENERATOR_HASH)
+
     required_iters = validate_pospace_and_get_required_iters(
         constants,
         block.reward_chain_block.proof_of_space,
