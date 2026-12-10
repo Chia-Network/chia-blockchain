@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -47,7 +48,7 @@ from chia.wallet.puzzles.puzzle_drivers import (
     UnknownPuzzle,
     UnknownSolution,
 )
-from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
+from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG, TXConfig
 from chia.wallet.util.wallet_types import WalletType
 from chia.wallet.vc_wallet.vc_drivers import RevocationLayer
 from chia.wallet.wallet_info import WalletInfo
@@ -175,6 +176,23 @@ async def mint_cat(
     return cat_wallet
 
 
+async def mint_cat_variants(wallet_environments: WalletTestFramework, amount: uint64) -> AsyncIterator[CATWallet]:
+    # Each scenario starts with just XCH and registers one wallet per asset in each environment.
+    # The "cat" alias follows the current asset; expected balances remain keyed by wallet ID.
+    for wallet_id, wallet_type in enumerate((CATWallet, RCATWallet), start=2):
+        for env in wallet_environments.environments:
+            env.wallet_aliases = {"xch": 1, "cat": wallet_id}
+        yield await mint_cat(
+            wallet_environments,
+            wallet_environments.environments[0],
+            "xch",
+            "cat",
+            amount,
+            wallet_type,
+            wallet_type.__name__,
+        )
+
+
 @pytest.mark.parametrize(
     "wallet_environments",
     [
@@ -186,94 +204,79 @@ async def mint_cat(
     indirect=True,
 )
 @pytest.mark.limit_consensus_modes([ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_cat_creation(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
+async def test_cat_creation(wallet_environments: WalletTestFramework) -> None:
     full_node_api = wallet_environments.full_node
-    wsm = wallet_environments.environments[0].wallet_state_manager
-    wallet = wallet_environments.environments[0].xch_wallet
-    wallet_node = wallet_environments.environments[0].node
-    wallet_environments.environments[0].wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
+    env = wallet_environments.environments[0]
+    wsm = env.wallet_state_manager
+    wallet = env.xch_wallet
+    env.wallet_aliases = {"xch": 1, "rcat": 2, "cat": 3}
     test_amount = uint64(100)
 
-    cat_wallet = await mint_cat(
-        wallet_environments,
-        wallet_environments.environments[0],
-        "xch",
-        "cat",
-        test_amount,
-        wallet_type,
-        "cat wallet",
-    )
-
-    # The next 2 lines are basically a noop, it just adds test coverage
-    cat_wallet = await wallet_type.create(wsm, wallet, cat_wallet.wallet_info)
+    rcat = await mint_cat(wallet_environments, env, "xch", "rcat", test_amount, RCATWallet, "revocable cat")
+    await wsm.add_new_wallet(await RCATWallet.create(wsm, wallet, rcat.wallet_info))
+    cat = await mint_cat(wallet_environments, env, "xch", "cat", test_amount, CATWallet, "cat wallet")
+    cat_wallet = await CATWallet.create(wsm, wallet, cat.wallet_info)
     await wsm.add_new_wallet(cat_wallet)
 
-    if wallet_type is CATWallet:
-        # Test migration
-        all_lineage = await cat_wallet.lineage_store.get_all_lineage_proofs()
-        current_info = cat_wallet.wallet_info
-        data_str = bytes(
-            LegacyCATInfo(cat_wallet.tail_hash, cat_wallet.cat_info.my_tail, list(all_lineage.items()))
-        ).hex()
-        wallet_info = WalletInfo(current_info.id, current_info.name, current_info.type, data_str)
-        new_cat_wallet = await wallet_type.create(wsm, wallet, wallet_info)
-        assert new_cat_wallet.tail_hash == cat_wallet.tail_hash
-        assert new_cat_wallet.cat_info.my_tail == cat_wallet.cat_info.my_tail
-        assert await cat_wallet.lineage_store.get_all_lineage_proofs() == all_lineage
+    # Test migration of a standard CAT's legacy lineage data.
+    all_lineage = await cat_wallet.lineage_store.get_all_lineage_proofs()
+    current_info = cat_wallet.wallet_info
+    data_str = bytes(LegacyCATInfo(cat_wallet.tail_hash, cat_wallet.cat_info.my_tail, list(all_lineage.items()))).hex()
+    wallet_info = WalletInfo(current_info.id, current_info.name, current_info.type, data_str)
+    new_cat_wallet = await CATWallet.create(wsm, wallet, wallet_info)
+    assert new_cat_wallet.tail_hash == cat_wallet.tail_hash
+    assert new_cat_wallet.cat_info.my_tail == cat_wallet.cat_info.my_tail
+    assert await cat_wallet.lineage_store.get_all_lineage_proofs() == all_lineage
 
-        height = full_node_api.full_node.blockchain.get_peak_height()
-        assert height is not None
-        await full_node_api.reorg_from_index_to_new_index(
-            ReorgProtocol(uint32(height - 1), uint32(height + 1), bytes32(32 * b"1"), None)
-        )
-        await full_node_api.wait_for_wallet_synced(wallet_node=wallet_node, peak_height=uint32(height + 1))
-        # The "set_remainder" sections here are due to a peculiarity with how the creation method creates an incoming TX
-        # The creation method is for testing purposes only so we're not going to bother fixing it for any real reason
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        "xch": {
-                            "confirmed_wallet_balance": test_amount,
-                            "unconfirmed_wallet_balance": 0,
-                            "<=#spendable_balance": 1,
-                            "<=#max_send_amount": 1,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        },
-                        "cat": {
-                            "confirmed_wallet_balance": -test_amount,
-                            "spendable_balance": -test_amount,
-                            "max_send_amount": -test_amount,
-                            "unspent_coin_count": -1,
-                            "set_remainder": True,
-                        },
+    height = full_node_api.full_node.blockchain.get_peak_height()
+    assert height is not None
+    await full_node_api.reorg_from_index_to_new_index(
+        ReorgProtocol(uint32(height - 1), uint32(height + 1), bytes32(32 * b"1"), None)
+    )
+    await full_node_api.wait_for_wallet_synced(wallet_node=env.node, peak_height=uint32(height + 1))
+    # The "set_remainder" sections here are due to a peculiarity with how the creation method creates an incoming TX
+    # The creation method is for testing purposes only so we're not going to bother fixing it for any real reason
+    await wallet_environments.process_pending_states(
+        [
+            WalletStateTransition(
+                pre_block_balance_updates={
+                    "xch": {
+                        "confirmed_wallet_balance": test_amount,
+                        "unconfirmed_wallet_balance": 0,
+                        "<=#spendable_balance": 1,
+                        "<=#max_send_amount": 1,
+                        ">=#pending_change": 1,  # any amount increase
+                        "pending_coin_removal_count": 1,
                     },
-                    post_block_balance_updates={
-                        "xch": {
-                            "confirmed_wallet_balance": -test_amount,
-                            "unconfirmed_wallet_balance": 0,
-                            ">=#spendable_balance": 0,
-                            ">=#max_send_amount": 0,
-                            "<=#pending_change": 1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        },
-                        "cat": {
-                            "confirmed_wallet_balance": test_amount,
-                            "spendable_balance": test_amount,
-                            "max_send_amount": test_amount,
-                            "unspent_coin_count": 1,
-                            "set_remainder": True,
-                        },
+                    "cat": {
+                        "confirmed_wallet_balance": -test_amount,
+                        "spendable_balance": -test_amount,
+                        "max_send_amount": -test_amount,
+                        "unspent_coin_count": -1,
+                        "set_remainder": True,
                     },
-                ),
-            ]
-        )
+                },
+                post_block_balance_updates={
+                    "xch": {
+                        "confirmed_wallet_balance": -test_amount,
+                        "unconfirmed_wallet_balance": 0,
+                        ">=#spendable_balance": 0,
+                        ">=#max_send_amount": 0,
+                        "<=#pending_change": 1,  # any amount decrease
+                        "pending_coin_removal_count": -1,
+                    },
+                    "cat": {
+                        "confirmed_wallet_balance": test_amount,
+                        "spendable_balance": test_amount,
+                        "max_send_amount": test_amount,
+                        "unspent_coin_count": 1,
+                        "set_remainder": True,
+                    },
+                },
+            ),
+        ]
+    )
 
 
 @pytest.mark.parametrize(
@@ -291,74 +294,44 @@ async def test_cat_creation(wallet_environments: WalletTestFramework, wallet_typ
 @pytest.mark.limit_consensus_modes([ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_cat_creation_unique_lineage_store(
-    wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]
-) -> None:
-    wallet_environments.environments[0].wallet_aliases = {
+async def test_cat_asset_identity(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
+    env = wallet_environments.environments[0]
+    env.wallet_aliases = {
         "xch": 1,
         "cat1": 2,
         "cat2": 3,
     }
 
-    cat_wallet_1 = await mint_cat(
-        wallet_environments,
-        wallet_environments.environments[0],
-        "xch",
-        "cat1",
-        uint64(100),
-        wallet_type,
-        "cat wallet 1",
-    )
-    cat_wallet_2 = await mint_cat(
-        wallet_environments,
-        wallet_environments.environments[0],
-        "xch",
-        "cat2",
-        uint64(200),
-        wallet_type,
-        "cat wallet 2",
-    )
+    cat_wallet_1 = await mint_cat(wallet_environments, env, "xch", "cat1", uint64(100), wallet_type, "cat wallet 1")
+    cat_wallet_2 = await mint_cat(wallet_environments, env, "xch", "cat2", uint64(200), wallet_type, "cat wallet 2")
 
+    # Both assets and their XCH funding remain settled across an empty block and its reorg.
+    await wallet_environments.process_pending_states([WalletStateTransition()])
+    for cat_wallet in (cat_wallet_1, cat_wallet_2):
+        assert await env.wallet_state_manager.get_wallet_for_asset_id(cat_wallet.get_asset_id()) == cat_wallet
     proofs_1 = await cat_wallet_1.lineage_store.get_all_lineage_proofs()
     proofs_2 = await cat_wallet_2.lineage_store.get_all_lineage_proofs()
     assert len(proofs_1) == len(proofs_2)
     assert proofs_1 != proofs_2
     assert cat_wallet_1.lineage_store.table_name != cat_wallet_2.lineage_store.table_name
 
+    # A default asset takes its configured name on registration, and can be renamed.
+    asset = next(iter(DEFAULT_CATS.values()))
+    asset_id = bytes32.from_hexstr(asset["asset_id"])
+    extra_args: Any = (bytes32.zeros,) if wallet_type is RCATWallet else ()
+    default_cat = await wallet_type.get_or_create_wallet_for_cat(
+        env.wallet_state_manager, env.xch_wallet, asset_id, *extra_args
+    )
+    assert default_cat.get_name() == asset["name"]
+    await default_cat.set_name("Test Name")
+    assert default_cat.get_name() == "Test Name"
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 2,
-            "blocks_needed": [1, 1],
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
-@pytest.mark.anyio
-async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    # Setup
-    env_1: WalletEnvironment = wallet_environments.environments[0]
-    env_2: WalletEnvironment = wallet_environments.environments[1]
-    wallet_node = env_1.node
-    wallet_node_2 = env_2.node
-    wallet2 = env_2.xch_wallet
-    full_node_api = wallet_environments.full_node
 
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_2.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    cat_wallet = await mint_cat(wallet_environments, env_1, "xch", "cat", uint64(100), wallet_type, "cat wallet")
-
+async def _fund_cat_recipient(
+    wallet_environments: WalletTestFramework, wallet_type: type[CATWallet], alias: str, send_config: TXConfig
+) -> tuple[CATWallet, CATWallet]:
+    env_1, env_2 = wallet_environments.environments
+    cat_wallet = await mint_cat(wallet_environments, env_1, "xch", alias, uint64(100), wallet_type, alias)
     assert cat_wallet.tail_hash is not None
     asset_id = cat_wallet.get_asset_id()
 
@@ -367,7 +340,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
     else:
         extra_args = tuple()
     cat_wallet_2 = await wallet_type.get_or_create_wallet_for_cat(
-        wallet_node_2.wallet_state_manager, wallet2, asset_id, *extra_args
+        env_2.wallet_state_manager, env_2.xch_wallet, asset_id, *extra_args
     )
 
     assert cat_wallet.tail_hash == cat_wallet_2.tail_hash
@@ -376,7 +349,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
         wallet_environments.tx_config, push=True
     ) as action_scope:
         cat_2_hash = await action_scope.get_puzzle_hash(cat_wallet_2.wallet_state_manager)
-    async with cat_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
+    async with cat_wallet.wallet_state_manager.new_action_scope(send_config, push=True) as action_scope:
         await cat_wallet.generate_signed_transaction([uint64(60)], [cat_2_hash], action_scope, fee=uint64(1))
     tx_id = None
     for tx_record in action_scope.side_effects.transactions:
@@ -401,7 +374,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
                         "unspent_coin_count": 0,
                         "pending_coin_removal_count": 1,
                     },
-                    "cat": {
+                    alias: {
                         "unconfirmed_wallet_balance": -60,
                         "spendable_balance": -100,
                         "max_send_amount": -100,
@@ -419,7 +392,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
                         "unspent_coin_count": 0,
                         "pending_coin_removal_count": -1,
                     },
-                    "cat": {
+                    alias: {
                         "confirmed_wallet_balance": -60,
                         "spendable_balance": 40,
                         "max_send_amount": 40,
@@ -431,7 +404,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
             ),
             WalletStateTransition(
                 pre_block_balance_updates={
-                    "cat": {
+                    alias: {
                         "init": True,
                         "confirmed_wallet_balance": 0,
                         "unconfirmed_wallet_balance": 0,
@@ -443,7 +416,7 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
                     },
                 },
                 post_block_balance_updates={
-                    "cat": {
+                    alias: {
                         "confirmed_wallet_balance": 60,
                         "unconfirmed_wallet_balance": 60,
                         "spendable_balance": 60,
@@ -465,6 +438,26 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
     memo_response = await env_2.rpc_client.get_transaction_memo(GetTransactionMemo(transaction_id=tx_id))
     assert len(memo_response.memo_dict) == 2
     assert cat_2_hash in {memos[0] for memos in memo_response.memo_dict.values()}
+    return cat_wallet, cat_wallet_2
+
+
+@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
+@pytest.mark.parametrize("wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1]}], indirect=True)
+@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
+@pytest.mark.anyio
+async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
+    env_1, env_2 = wallet_environments.environments
+    for env in (env_1, env_2):
+        env.wallet_aliases = {"xch": 1, "cat": 2, "eve": 3}
+
+    cat_wallet, cat_wallet_2 = await _fund_cat_recipient(wallet_environments, wallet_type, "cat", DEFAULT_TX_CONFIG)
+    if wallet_environments.tx_config.reuse_puzhash:
+        # Also exercise a reuse-enabled transfer. Keep the unspent eve separate from the return spend we reorg below.
+        _, eve_recipient = await _fund_cat_recipient(
+            wallet_environments, wallet_type, "eve", wallet_environments.tx_config
+        )
+        await _check_unspent_eve(wallet_environments, eve_recipient)
+
     async with cat_wallet.wallet_state_manager.new_action_scope(
         wallet_environments.tx_config, push=True
     ) as action_scope:
@@ -513,12 +506,13 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
         ]
     )
 
+    full_node_api = wallet_environments.full_node
     height = full_node_api.full_node.blockchain.get_peak_height()
     assert height is not None
     await full_node_api.reorg_from_index_to_new_index(
         ReorgProtocol(uint32(height - 1), uint32(height + 1), bytes32(32 * b"1"), None)
     )
-    await full_node_api.wait_for_wallet_synced(wallet_node=wallet_node, peak_height=uint32(height + 1))
+    await full_node_api.wait_for_wallet_synced(wallet_node=env_1.node, peak_height=uint32(height + 1))
     await env_1.change_balances(
         {
             "cat": {
@@ -535,188 +529,8 @@ async def test_cat_spend(wallet_environments: WalletTestFramework, wallet_type: 
     await env_1.check_balances()
 
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 1,
-            "blocks_needed": [1],
-            "reuse_puzhash": True,  # irrelevant
-            "trusted": True,  # irrelevant
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
-@pytest.mark.anyio
-async def test_get_wallet_for_asset_id(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    wsm = wallet_environments.environments[0].wallet_state_manager
+async def _check_unspent_eve(wallet_environments: WalletTestFramework, cat_wallet_2: CATWallet) -> None:
     wallet = wallet_environments.environments[0].xch_wallet
-
-    wallet_environments.environments[0].wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    cat_wallet = await mint_cat(
-        wallet_environments, wallet_environments.environments[0], "xch", "cat", uint64(100), wallet_type, "cat wallet"
-    )
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"init": True, "set_remainder": True},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"set_remainder": True},
-                },
-            ),
-        ]
-    )
-
-    asset_id = cat_wallet.get_asset_id()
-    assert await wsm.get_wallet_for_asset_id(asset_id) == cat_wallet
-
-    # Test that the a default CAT will initialize correctly
-    asset = DEFAULT_CATS[next(iter(DEFAULT_CATS))]
-    asset_id = bytes32.from_hexstr(asset["asset_id"])
-    if wallet_type is RCATWallet:
-        extra_args: Any = (bytes32.zeros,)
-    else:
-        extra_args = tuple()
-    cat_wallet_2 = await wallet_type.get_or_create_wallet_for_cat(wsm, wallet, asset_id, *extra_args)
-    assert cat_wallet_2.get_name() == asset["name"]
-    await cat_wallet_2.set_name("Test Name")
-    assert cat_wallet_2.get_name() == "Test Name"
-
-
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 2,
-            "blocks_needed": [1, 1],
-            "reuse_puzhash": True,
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
-@pytest.mark.anyio
-async def test_cat_doesnt_see_eve(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    # Setup
-    env_1: WalletEnvironment = wallet_environments.environments[0]
-    env_2: WalletEnvironment = wallet_environments.environments[1]
-    wallet_node_2 = env_2.node
-    wallet = env_1.xch_wallet
-    wallet2 = env_2.xch_wallet
-
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_2.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    cat_wallet = await mint_cat(wallet_environments, env_1, "xch", "cat", uint64(100), wallet_type, "cat wallet")
-
-    assert cat_wallet.tail_hash is not None
-    asset_id = cat_wallet.get_asset_id()
-
-    if wallet_type is RCATWallet:
-        extra_args: Any = (bytes32.zeros,)
-    else:
-        extra_args = tuple()
-    cat_wallet_2 = await wallet_type.get_or_create_wallet_for_cat(
-        wallet_node_2.wallet_state_manager, wallet2, asset_id, *extra_args
-    )
-
-    assert cat_wallet.tail_hash == cat_wallet_2.tail_hash
-
-    async with cat_wallet_2.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True
-    ) as action_scope:
-        cat_2_hash = await action_scope.get_puzzle_hash(cat_wallet_2.wallet_state_manager)
-    async with cat_wallet.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True
-    ) as action_scope:
-        await cat_wallet.generate_signed_transaction([uint64(60)], [cat_2_hash], action_scope, fee=uint64(1))
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -1,
-                        "<=#spendable_balance": -1,
-                        "<=#max_send_amount": -1,
-                        ">=#pending_change": 1,  # any amount increase
-                        "unspent_coin_count": 0,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "cat": {
-                        "unconfirmed_wallet_balance": -60,
-                        "spendable_balance": -100,
-                        "max_send_amount": -100,
-                        "pending_change": 40,
-                        "unspent_coin_count": 0,
-                        "pending_coin_removal_count": 1,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -1,
-                        ">=#spendable_balance": 1,  # any amount increase
-                        ">=#max_send_amount": 1,  # any amount increase
-                        "<=#pending_change": -1,  # any amount decrease
-                        "unspent_coin_count": 0,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "cat": {
-                        "confirmed_wallet_balance": -60,
-                        "spendable_balance": 40,
-                        "max_send_amount": 40,
-                        "pending_change": -40,
-                        "unspent_coin_count": 0,
-                        "pending_coin_removal_count": -1,
-                    },
-                },
-            ),
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "cat": {
-                        "init": True,
-                        "confirmed_wallet_balance": 0,
-                        "unconfirmed_wallet_balance": 0,
-                        "spendable_balance": 0,
-                        "pending_change": 0,
-                        "max_send_amount": 0,
-                        "unspent_coin_count": 0,
-                        "pending_coin_removal_count": 0,
-                    },
-                },
-                post_block_balance_updates={
-                    "cat": {
-                        "confirmed_wallet_balance": 60,
-                        "unconfirmed_wallet_balance": 60,
-                        "spendable_balance": 60,
-                        "max_send_amount": 60,
-                        "pending_change": 0,
-                        "unspent_coin_count": 1,
-                        "pending_coin_removal_count": 0,
-                    },
-                },
-            ),
-        ]
-    )
-
     cc2_ph = await cat_wallet_2.get_cat_puzzle_hash(new=False)
     async with wallet.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
         await wallet.wallet_state_manager.main_wallet.generate_signed_transaction([uint64(10)], [cc2_ph], action_scope)
@@ -774,33 +588,16 @@ async def test_cat_doesnt_see_eve(wallet_environments: WalletTestFramework, wall
     ],
     indirect=True,
 )
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_cat_spend_multiple(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    # Setup
-    env_0: WalletEnvironment = wallet_environments.environments[0]
-    env_1: WalletEnvironment = wallet_environments.environments[1]
-    env_2: WalletEnvironment = wallet_environments.environments[2]
-    wallet_node_1 = env_1.node
-    wallet_node_2 = env_2.node
+async def test_cat_spend_multiple(wallet_environments: WalletTestFramework) -> None:
+    async for cat in mint_cat_variants(wallet_environments, uint64(100)):
+        await _check_multi_recipient_spend(wallet_environments, cat)
+
+
+async def _check_multi_recipient_spend(wallet_environments: WalletTestFramework, cat_wallet_0: CATWallet) -> None:
+    _, env_1, env_2 = wallet_environments.environments
     wallet_1 = env_1.xch_wallet
-    wallet_2 = env_2.xch_wallet
-
-    env_0.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_2.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    cat_wallet_0 = await mint_cat(wallet_environments, env_0, "xch", "cat", uint64(100), wallet_type, "cat wallet")
-
+    wallet_type = type(cat_wallet_0)
     assert cat_wallet_0.tail_hash is not None
     asset_id = cat_wallet_0.get_asset_id()
 
@@ -810,11 +607,11 @@ async def test_cat_spend_multiple(wallet_environments: WalletTestFramework, wall
         extra_args = tuple()
 
     cat_wallet_1 = await wallet_type.get_or_create_wallet_for_cat(
-        wallet_node_1.wallet_state_manager, wallet_1, asset_id, *extra_args
+        env_1.wallet_state_manager, wallet_1, asset_id, *extra_args
     )
 
     cat_wallet_2 = await wallet_type.get_or_create_wallet_for_cat(
-        wallet_node_2.wallet_state_manager, wallet_2, asset_id, *extra_args
+        env_2.wallet_state_manager, env_2.xch_wallet, asset_id, *extra_args
     )
 
     assert cat_wallet_0.tail_hash == cat_wallet_1.tail_hash
@@ -1070,19 +867,13 @@ async def test_cat_spend_multiple(wallet_environments: WalletTestFramework, wall
     ],
     indirect=True,
 )
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_cat_max_amount_send(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    # Setup
-    env: WalletEnvironment = wallet_environments.environments[0]
+async def test_cat_max_amount_send(wallet_environments: WalletTestFramework) -> None:
+    async for cat_wallet in mint_cat_variants(wallet_environments, uint64(100000)):
+        await _check_max_amount_send(wallet_environments, cat_wallet)
 
-    env.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
 
-    cat_wallet = await mint_cat(wallet_environments, env, "xch", "cat", uint64(100000), wallet_type, "cat wallet")
-
+async def _check_max_amount_send(wallet_environments: WalletTestFramework, cat_wallet: CATWallet) -> None:
     assert cat_wallet.tail_hash is not None
 
     async with cat_wallet.wallet_state_manager.new_action_scope(
@@ -1132,7 +923,7 @@ async def test_cat_max_amount_send(wallet_environments: WalletTestFramework, wal
         spendable_name_set = set()
         for record in spendable:
             spendable_name_set.add(record.coin.name())
-        if wallet_type is RCATWallet:
+        if isinstance(cat_wallet, RCATWallet):
             inner_puzzle = RevocationLayer(
                 hidden_puzzle=UnknownPuzzle(known_tree_hash=bytes32.zeros),
                 inner_puzzle=UnknownPuzzle(known_tree_hash=cat_2_hash),
@@ -1190,30 +981,18 @@ async def test_cat_max_amount_send(wallet_environments: WalletTestFramework, wal
     ],
     indirect=True,
 )
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_cat_hint(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    # Setup
-    env_1: WalletEnvironment = wallet_environments.environments[0]
-    env_2: WalletEnvironment = wallet_environments.environments[1]
-    wallet_node_1 = env_1.node
+async def test_cat_hint(wallet_environments: WalletTestFramework) -> None:
+    async for cat_wallet in mint_cat_variants(wallet_environments, uint64(100)):
+        await _check_cat_hint(wallet_environments, cat_wallet)
+
+
+async def _check_cat_hint(wallet_environments: WalletTestFramework, cat_wallet: CATWallet) -> None:
+    env_1, env_2 = wallet_environments.environments
     wallet_node_2 = env_2.node
     wallet_1 = env_1.xch_wallet
     wallet_2 = env_2.xch_wallet
-
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_2.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    autodiscovery = wallet_node_1.config["automatically_add_unknown_cats"]
-
-    cat_wallet = await mint_cat(wallet_environments, env_1, "xch", "cat", uint64(100), wallet_type, "cat wallet")
-
+    autodiscovery = wallet_node_2.config["automatically_add_unknown_cats"]
     assert cat_wallet.tail_hash is not None
 
     async with wallet_2.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
@@ -1354,8 +1133,8 @@ async def test_cat_hint(wallet_environments: WalletTestFramework, wallet_type: t
         ],
     )
 
-    cat_wallet_2 = wallet_node_2.wallet_state_manager.wallets[uint32(2)]
-    assert isinstance(cat_wallet_2, CATWallet)
+    cat_wallet_2 = await wallet_node_2.wallet_state_manager.get_wallet_for_asset_id(cat_wallet.get_asset_id())
+    assert isinstance(cat_wallet_2, type(cat_wallet))
 
     async with cat_wallet.wallet_state_manager.new_action_scope(
         wallet_environments.tx_config, push=True

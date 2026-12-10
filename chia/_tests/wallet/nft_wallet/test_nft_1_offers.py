@@ -14,7 +14,7 @@ from chia.types.blockchain_format.program import Program
 from chia.wallet.cat_wallet.cat_wallet import CATWallet
 from chia.wallet.cat_wallet.r_cat_wallet import RCATWallet
 from chia.wallet.did_wallet.did_wallet import DIDWallet
-from chia.wallet.nft_wallet.nft_wallet import MAX_ROYALTY_BASIS_POINTS, NFTWallet
+from chia.wallet.nft_wallet.nft_wallet import NFTWallet
 from chia.wallet.outer_puzzles import create_asset_id, match_puzzle
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle
@@ -1655,11 +1655,8 @@ async def test_nft_offer_sell_cancel(wallet_environments: WalletTestFramework) -
     "royalty_pts",
     [
         (200, 500, 500),
-        (200, 500, 500),
         (0, 0, 0),  # test that we can have 0 royalty
-        (10000, 500, 500),  # 100% maker royalty rejected at offer time
-        (10001, 500, 500),  # >100% rejected at mint time
-        (100000, 10001, 10005),  # >uint16 rejected at mint time
+        (10000, 500, 500),  # mints successfully; rejected when taking the offer
     ],
 )
 @pytest.mark.parametrize(
@@ -1840,46 +1837,37 @@ async def test_complex_nft_offer(
             ("h", "0xD4584AD463139FA8C0D9F68F4B59F185"),
         ]
     )
-    if royalty_basis_pts_maker > 65535:
-        with pytest.raises(ValueError):
-            async with nft_wallet_maker.wallet_state_manager.new_action_scope(
-                wallet_environments.tx_config, push=False
-            ) as action_scope:
-                await nft_wallet_maker.generate_new_nft(
-                    metadata,
-                    action_scope,
-                    target_puzhash_maker,
-                    royalty_puzhash_maker,
-                    royalty_basis_pts_maker,  # type: ignore[arg-type]
-                    did_id_maker,
-                )
-        return
-    elif royalty_basis_pts_maker > MAX_ROYALTY_BASIS_POINTS:
-        with pytest.raises(ValueError, match="exceeds 100%"):
-            async with nft_wallet_maker.wallet_state_manager.new_action_scope(
-                wallet_environments.tx_config, push=False
-            ) as action_scope:
-                await nft_wallet_maker.generate_new_nft(
-                    metadata,
-                    action_scope,
-                    target_puzhash_maker,
-                    royalty_puzhash_maker,
-                    uint16(royalty_basis_pts_maker),
-                    did_id_maker,
-                )
-        return
-    else:
-        async with nft_wallet_maker.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            await nft_wallet_maker.generate_new_nft(
-                metadata,
-                action_scope,
-                target_puzhash_maker,
-                royalty_puzhash_maker,
-                uint16(royalty_basis_pts_maker),
-                did_id_maker,
-            )
+    # Neither invalid mint selects or spends coins. Check both on the funded maker
+    # before the boundary case that *can* mint a 100% royalty NFT.
+    if royalty_basis_pts_maker == 10000:
+        for invalid_percentage, error_message in (
+            (100000, "Percentage must be between"),  # not representable as uint16
+            (uint16(10001), "exceeds 100%"),
+        ):
+            with pytest.raises(ValueError, match=error_message):
+                async with nft_wallet_maker.wallet_state_manager.new_action_scope(
+                    wallet_environments.tx_config, push=False
+                ) as action_scope:
+                    await nft_wallet_maker.generate_new_nft(
+                        metadata,
+                        action_scope,
+                        target_puzhash_maker,
+                        royalty_puzhash_maker,
+                        invalid_percentage,  # type: ignore[arg-type]
+                        did_id_maker,
+                    )
+
+    async with nft_wallet_maker.wallet_state_manager.new_action_scope(
+        wallet_environments.tx_config, push=True
+    ) as action_scope:
+        await nft_wallet_maker.generate_new_nft(
+            metadata,
+            action_scope,
+            target_puzhash_maker,
+            royalty_puzhash_maker,
+            uint16(royalty_basis_pts_maker),
+            did_id_maker,
+        )
 
     async with nft_wallet_taker.wallet_state_manager.new_action_scope(
         wallet_environments.tx_config, push=True
@@ -2001,14 +1989,9 @@ async def test_complex_nft_offer(
     nft_to_offer_asset_id_maker: bytes32 = maker_nfts[0].nft_id
     nft_to_offer_asset_id_taker_1: bytes32 = taker_nfts[0].nft_id
     nft_to_offer_asset_id_taker_2: bytes32 = taker_nfts[1].nft_id
-    if royalty_basis_pts_maker > 60000:
-        XCH_REQUESTED = 20000
-        CAT_REQUESTED = 1000
-        FEE = uint64(20000)
-    else:
-        XCH_REQUESTED = 2000000000000
-        CAT_REQUESTED = 100000
-        FEE = uint64(2000000000000)
+    XCH_REQUESTED = 2000000000000
+    CAT_REQUESTED = 100000
+    FEE = uint64(2000000000000)
 
     complex_nft_offer: OfferSpecification = {
         nft_to_offer_asset_id_maker: -1,
