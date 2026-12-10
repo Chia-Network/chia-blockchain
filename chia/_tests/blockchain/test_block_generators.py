@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from sys import maxsize
+
 import pytest
-from chia_rs import INTERNED_SPEND_LIST, FullBlock, get_flags_for_height_and_constants, tree_hash_2026
+from chia_rs import INTERNED_SPEND_LIST, Coin, FullBlock, get_flags_for_height_and_constants, tree_hash_2026
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 from pytest_mock import MockerFixture
@@ -12,7 +14,7 @@ from chia._tests.util.blockchain import create_blockchain
 from chia.consensus.block_cache import BlockCache
 from chia.consensus.block_generator_info import get_transactions_generator_bytes
 from chia.consensus.blockchain_mmr import BlockchainMMRManager
-from chia.consensus.generator_validation import compute_generator_root, validate_generator_root
+from chia.consensus.generator_validation import compute_generator_root, max_canonical_blob_size, validate_generator_root
 from chia.consensus.get_block_challenge import pre_sp_tx_block_height
 from chia.consensus.multiprocess_validation import _run_block
 from chia.full_node.hard_fork_utils import get_flags
@@ -159,6 +161,48 @@ async def test_generated_transactions_across_forks(
                 _, error = await blockchain.validate_unfinished_block_header(bad_block)
                 assert error == Err.INVALID_TRANSACTIONS_GENERATOR_HASH
             await _validate_and_add_block_no_error(blockchain, block)
+
+
+@pytest.mark.parametrize(
+    "max_cost,cost_per_byte,expected",
+    [
+        (0, 1, 15),
+        (11_000_000_000, 12_000, 1_222_236),
+        (2**20 + 1, 1, 1_398_117),
+        (2**20 + 2, 1, 4_194_330),
+        (2**27 - 1, 1, min(536_870_926, 2 * maxsize + 1)),
+        (2**27, 1, min(671_088_661, 2 * maxsize + 1)),
+        (2**55 - 1, 1, min(8 * (2**55 - 1) + 30, 2 * maxsize + 1)),
+        (2**55, 1, 2 * maxsize + 1),
+        (0, 0, 2 * maxsize + 1),
+    ],
+)
+def test_max_canonical_blob_size(max_cost: int, cost_per_byte: int, expected: int) -> None:
+    assert max_canonical_blob_size(max_cost, cost_per_byte) == expected
+
+
+def test_generator_root_rejects_oversized_generator_before_hashing(mocker: MockerFixture) -> None:
+    from chia_rs import solution_generator_2026
+
+    from chia.consensus import generator_validation
+
+    coin = Coin(bytes32.zeros, bytes32.zeros, uint64(1))
+    generator = solution_generator_2026([(coin, bytes.fromhex("ff0180"), bytes.fromhex("80"))])
+    root = tree_hash_2026(generator)
+    active = test_constants.replace(HARD_FORK2_HEIGHT=uint32(0))
+    hash_generator = mocker.spy(generator_validation, "tree_hash_2026")
+
+    assert validate_generator_root(generator, root, active, uint32(0))
+    hash_generator.assert_called_once_with(generator)
+    hash_generator.reset_mock()
+
+    too_small = active.replace(MAX_BLOCK_COST_CLVM=uint64(0))
+    assert not validate_generator_root(generator, root, too_small, uint32(0))
+    hash_generator.assert_not_called()
+
+    legacy = too_small.replace(HARD_FORK2_HEIGHT=uint32(10))
+    assert validate_generator_root(generator, std_hash(generator), legacy, uint32(0))
+    hash_generator.assert_not_called()
 
 
 def test_generator_root_activation() -> None:
