@@ -12,7 +12,6 @@ chia.simulator.wallet_tools
 chia.ssl.create_ssl
 chia.types.blockchain_format.program
 chia._tests.clvm.test_puzzles
-chia._tests.clvm.test_singletons
 chia._tests.clvm.test_spend_sim
 chia._tests.conftest
 chia._tests.core.cmds.test_keys
