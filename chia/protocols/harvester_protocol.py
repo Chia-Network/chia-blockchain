@@ -18,6 +18,7 @@ Note: When changing this file, also change protocol_message_types.py, and the pr
 
 LEGACY_PLOT_SERIALIZATION_VERSION = Version("0.0.37")
 PLOT_GROUP_SERIALIZATION_VERSION = Version("0.0.39")
+V2_PLOT_SIZE_VERSION = Version("0.0.40")
 
 
 def supports_plot_groups(version: Version) -> bool:
@@ -26,6 +27,11 @@ def supports_plot_groups(version: Version) -> bool:
 
 def supports_legacy_plot_serialization(version: Version) -> bool:
     return version <= LEGACY_PLOT_SERIALIZATION_VERSION
+
+
+def supports_v2_plot_size(version: Version) -> bool:
+    # Farmers before this version reject a V2 Plot2 that has size set
+    return version >= V2_PLOT_SIZE_VERSION
 
 
 @streamable
@@ -207,8 +213,10 @@ class Plot2(Streamable):
     file_size: uint64
     time_modified: uint64
 
-    # V1 plot fields
+    # k-size. Always set for V1 plots. Set for V2 plot groups only when sent to farmers on protocol 0.0.40 or later.
     size: uint8 | None
+
+    # V1 plot fields
     plot_id: bytes32 | None
     compression_level: uint8 | None
 
@@ -235,7 +243,7 @@ class Plot2(Streamable):
             if any(field is None for field in v1_fields) or any(field is not None for field in v2_fields):
                 raise ValueError("V1 Plot2 entries require size, plot_id, and compression_level only")
         elif (
-            any(field is not None for field in v1_fields)
+            any(field is not None for field in (self.plot_id, self.compression_level))
             or any(field is None for field in v2_fields)
             or self.group_size == 0
         ):
