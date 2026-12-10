@@ -169,7 +169,7 @@ class FeeStat:  # TxConfirmStats
         block_index = block_height % len(self.unconfirmed_txs)
         self.unconfirmed_txs[block_index][bucket_index] += 1
 
-    def remove_tx(self, entry_height: uint32, latest_seen_height: uint32, bucket_index: int) -> None:
+    def remove_tx(self, entry_height: uint32, latest_seen_height: uint32, bucket_index: int, in_block: bool) -> None:
         block_ago = latest_seen_height - entry_height
         if latest_seen_height == 0:
             block_ago = 0
@@ -185,7 +185,8 @@ class FeeStat:  # TxConfirmStats
             if self.unconfirmed_txs[block_index][bucket_index] > 0:
                 self.unconfirmed_txs[block_index][bucket_index] -= 1
 
-        if block_ago >= self.scale:
+        # An item that left unconfirmed after a whole period counts as failed
+        if not in_block and block_ago >= self.scale:
             periods_ago = block_ago / self.scale
             for i in range(len(self.failed_average)):
                 if i >= periods_ago:
@@ -511,7 +512,7 @@ class FeeTracker:
 
         # We stop tracking a confirmed item so if a reorg brings it back to the
         # mempool we count it again.
-        self.tracked_items.pop(item.name, None)
+        self.remove_tx(item=item, in_block=True)
         blocks_to_confirm = current_height - item.height_added_to_mempool
         if blocks_to_confirm <= 0:
             return
@@ -536,7 +537,7 @@ class FeeTracker:
         self.med_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
         self.long_horizon.new_mempool_tx(self.latest_seen_height, bucket_index)
 
-    def remove_tx(self, item: MempoolItemInfo) -> None:
+    def remove_tx(self, item: MempoolItemInfo, in_block: bool = False) -> None:
         entry_height = self.tracked_items.pop(item.name, None)
         if entry_height is None:
             # We can only uncount items from the block we counted them in
@@ -544,7 +545,10 @@ class FeeTracker:
         bucket_index = get_bucket_index(self.buckets, item.fee_per_cost * STORED_FEE_RATE_SCALE)
         for fee_stat in (self.short_horizon, self.med_horizon, self.long_horizon):
             fee_stat.remove_tx(
-                entry_height=entry_height, latest_seen_height=self.latest_seen_height, bucket_index=bucket_index
+                entry_height=entry_height,
+                latest_seen_height=self.latest_seen_height,
+                bucket_index=bucket_index,
+                in_block=in_block,
             )
 
     def estimate_fee_for_block(self, target_block: uint32) -> EstimateResult:
