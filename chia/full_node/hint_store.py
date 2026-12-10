@@ -159,15 +159,6 @@ class HintStore:
             include_spent_coins, puzzle_hashes, start_height, end_height
         )
 
-    async def get_coin_records_by_names(
-        self,
-        include_spent_coins: bool,
-        names: list[bytes32],
-        start_height: uint32 = uint32(0),
-        end_height: uint32 = uint32((2**32) - 1),
-    ) -> list[CoinRecord]:
-        return await self.coin_store.get_coin_records_by_names(include_spent_coins, names, start_height, end_height)
-
     async def get_coin_states_by_puzzle_hashes(
         self,
         include_spent_coins: bool,

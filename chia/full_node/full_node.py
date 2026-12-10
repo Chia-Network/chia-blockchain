@@ -466,6 +466,23 @@ class FullNode:
         records = await self.coin_store.get_coin_records([coin_id])
         return records[0] if records else None
 
+    async def get_coin_records_by_names(
+        self,
+        include_spent_coins: bool,
+        names: list[bytes32],
+        start_height: uint32 = uint32(0),
+        end_height: uint32 = uint32((2**32) - 1),
+    ) -> list[CoinRecord]:
+        records = await self.coin_store.get_coin_records(names)
+        return list(
+            {
+                record
+                for record in records
+                if start_height <= record.confirmed_block_index < end_height
+                and (include_spent_coins or not record.spent)
+            }
+        )
+
     @property
     def add_transaction_semaphore(self) -> asyncio.Semaphore:
         assert self._add_transaction_semaphore is not None
