@@ -1,0 +1,40 @@
+baseline = "ty-baseline.json"
+
+[src]
+# Match mypy.ini.template `files`; keep the GUI submodule out of discovery.
+include = ["benchmarks", "build_scripts", "chia", "tools", "*.py"]
+exclude = ["chia-blockchain-gui/"]
+
+[environment]
+# Use the same target on Windows, Linux, and macOS so they share a baseline.
+python-platform = "all"
+
+[analysis]
+# Mirror mypy `ignore_missing_imports` for packages without usable stubs.
+allowed-unresolved-imports = [
+  "chia_puzzles_py.**",
+  "chiabip158.**",
+  "chiapos.**",
+  "chiavdf.**",
+  "chialisp.**",
+  "dnslib.**",
+  "hsms.**",
+  "keyrings.cryptfile.**",
+  "miniupnpc.**",
+  "testconfig.**",
+]
+
+[rules]
+# mypy disallow_any_generics / type-arg
+missing-type-argument = "error"
+# mypy disallow_untyped_decorators / untyped-decorator
+dynamic-function-decorator-return = "error"
+# mypy warn_return_any / no-any-return
+unsound-return = "error"
+# mypy warn_redundant_casts / redundant-cast
+redundant-cast = "error"
+# mypy warn_unused_ignores / unused-ignore
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"
+# mypy enable_error_code = redundant-expr (+ strict_equality / comparison-overlap)
+redundant-condition-strict = "error"
