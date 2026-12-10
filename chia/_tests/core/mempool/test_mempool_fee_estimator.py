@@ -309,3 +309,17 @@ def test_item_from_pending_cache_is_no_longer_unconfirmed_once_removed() -> None
     fee_tracker.add_tx(item=mempool_item)
     fee_tracker.remove_tx(item=mempool_item)
     assert unconfirmed_txs(fee_tracker) == [0, 0, 0]
+
+
+def test_confirmed_item_is_no_longer_unconfirmed() -> None:
+    """
+    Covers the scenario where an item gets into a block to make sure it no
+    longer counts as unconfirmed.
+    """
+    fee_tracker = FeeTracker(fee_store=FeeStore())
+    mempool_item = MempoolItemInfo(cost=1337, fee=42, height_added_to_mempool=uint32(0), name=bytes32.random())
+    fee_tracker.add_tx(item=mempool_item)
+    # Once in each horizon
+    assert unconfirmed_txs(fee_tracker) == [1, 1, 1]
+    fee_tracker.process_block(block_height=uint32(1), items=[mempool_item])
+    assert unconfirmed_txs(fee_tracker) == [0, 0, 0]
