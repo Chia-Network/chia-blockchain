@@ -836,6 +836,27 @@ class FarmerAPI:
         )
 
     @metadata.request(peer_required=True)
+    async def farming_info2(self, request: farmer_protocol.FarmingInfo2, peer: WSChiaConnection) -> None:
+        self.farmer.state_changed(
+            "new_farming_info",
+            {
+                "farming_info": {
+                    "challenge_hash": request.challenge_hash,
+                    "signage_point": request.sp_hash,
+                    "passed_filter": request.passed,
+                    "passed_filter_v1": request.passed_v1,
+                    "passed_filter_v2": request.passed_v2,
+                    "proofs": request.proofs,
+                    "qualities_v2": request.qualities_v2,
+                    "total_plots": request.total_plots,
+                    "timestamp": request.timestamp,
+                    "node_id": peer.peer_node_id,
+                    "lookup_time": request.lookup_time,
+                }
+            },
+        )
+
+    @metadata.request(peer_required=True)
     async def respond_plots(self, _: harvester_protocol.RespondPlots, peer: WSChiaConnection) -> None:
         self.farmer.log.warning(f"Respond plots came too late from: {peer.get_peer_logging()}")
 

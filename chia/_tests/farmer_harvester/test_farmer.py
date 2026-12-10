@@ -1416,6 +1416,50 @@ async def test_farmer_info_update(
 
 
 @pytest.mark.anyio
+async def test_farming_info2_reports_v1_and_v2_counts(
+    mocker: MockerFixture,
+    farmer_one_harvester: FarmerOneHarvester,
+) -> None:
+    _, farmer_service, _ = farmer_one_harvester
+    state_changed = mocker.patch.object(farmer_service._node, "state_changed")
+    peer = mocker.MagicMock(spec=WSChiaConnection)
+    peer.peer_node_id = bytes32(b"\x01" * 32)
+    farming_info = farmer_protocol.FarmingInfo2(
+        challenge_hash=bytes32(b"\x02" * 32),
+        sp_hash=bytes32(b"\x03" * 32),
+        timestamp=uint64(1_700_000_000),
+        passed=uint32(8),
+        proofs=uint32(1),
+        total_plots=uint32(20),
+        lookup_time=uint64(1500),
+        passed_v1=uint32(3),
+        passed_v2=uint32(5),
+        qualities_v2=uint32(4),
+    )
+
+    await farmer_service._api.farming_info2(farming_info, peer)
+
+    state_changed.assert_called_once_with(
+        "new_farming_info",
+        {
+            "farming_info": {
+                "challenge_hash": farming_info.challenge_hash,
+                "signage_point": farming_info.sp_hash,
+                "passed_filter": 8,
+                "passed_filter_v1": 3,
+                "passed_filter_v2": 5,
+                "proofs": 1,
+                "qualities_v2": 4,
+                "total_plots": 20,
+                "timestamp": farming_info.timestamp,
+                "node_id": peer.peer_node_id,
+                "lookup_time": farming_info.lookup_time,
+            }
+        },
+    )
+
+
+@pytest.mark.anyio
 async def test_new_signage_point_skips_pool_with_invalid_difficulty(
     mocker: MockerFixture,
     farmer_one_harvester: FarmerOneHarvester,
