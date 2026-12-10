@@ -50,9 +50,13 @@ def validate_vdf(
     input_el: ClassgroupElement,
     info: VDFInfo,
     target_vdf_info: VDFInfo | None = None,
+    *,
+    discriminant: int | None = None,
 ) -> bool:
     """
     If target_vdf_info is passed in, it is compared with info.
+    A supplied discriminant must have been derived locally from info.challenge
+    and constants.DISCRIMINANT_SIZE_BITS.
     """
     if target_vdf_info is not None and info != target_vdf_info:
         tb = traceback.format_stack()
@@ -72,10 +76,11 @@ def validate_vdf(
         log.error(f"Invalid ClassgroupElement size: {len(input_el.data)} (expected 100)")
         return False
     try:
-        disc: int = get_discriminant(info.challenge, constants.DISCRIMINANT_SIZE_BITS)
+        if discriminant is None:
+            discriminant = get_discriminant(info.challenge, constants.DISCRIMINANT_SIZE_BITS)
         # TODO: parallelize somehow, this might included multiple mini proofs (n weso)
         return verify_vdf(
-            disc,
+            discriminant,
             input_el.data,
             info.output.data + bytes(proof.witness),
             info.number_of_iterations,
