@@ -236,7 +236,7 @@ class Sender:
             return False
         if response.identifier.sync_id != self._response.identifier.sync_id:
             log.warning(
-                "set_response unexpected sync-id: {response.identifier.sync_id}/{self._response.identifier.sync_id}"
+                f"set_response unexpected sync-id: {response.identifier.sync_id}/{self._response.identifier.sync_id}"
             )
             return False
         if response.identifier.message_id != self._response.identifier.message_id:
@@ -247,7 +247,7 @@ class Sender:
             return False
         if response.message_type != int16(self._response.message_type.value):
             log.warning(
-                "set_response unexpected message-type: {response.message_type}/{self._response.message_type.value}"
+                f"set_response unexpected message-type: {response.message_type}/{self._response.message_type.value}"
             )
             return False
         log.debug(f"set_response valid {response}")
