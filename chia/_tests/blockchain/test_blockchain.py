@@ -42,8 +42,7 @@ from chia._tests.blockchain.blockchain_test_utils import (
     check_block_store_invariant,
 )
 from chia._tests.conftest import ConsensusMode
-from chia._tests.core.full_node.test_full_node import find_reward_coin
-from chia._tests.util.blockchain import create_blockchain
+from chia._tests.util.blockchain import create_blockchain, find_farmer_reward_coin
 from chia._tests.util.get_name_puzzle_conditions import get_name_puzzle_conditions
 from chia.consensus.augmented_chain import AugmentedBlockchain
 from chia.consensus.block_body_validation import ForkAdd, ForkInfo
@@ -2027,19 +2026,15 @@ class TestBodyValidation:
     ) -> None:
         b = empty_blockchain
         blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-            genesis_timestamp=uint64(10_000),
-            time_per_block=10,
+            3, guarantee_transaction_block=True, genesis_timestamp=uint64(10_000), time_per_block=10
         )
         await _validate_and_add_block(empty_blockchain, blocks[0])
         await _validate_and_add_block(empty_blockchain, blocks[1])
         await _validate_and_add_block(empty_blockchain, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx1 = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         coin1: Coin = tx1.additions()[0]
 
@@ -2174,20 +2169,16 @@ class TestBodyValidation:
     ) -> None:
         async with make_empty_blockchain(bt.constants) as b:
             blocks = bt.get_consecutive_blocks(
-                3,
-                guarantee_transaction_block=True,
-                farmer_reward_puzzle_hash=bt.pool_ph,
-                genesis_timestamp=uint64(10_000),
-                time_per_block=10,
+                3, guarantee_transaction_block=True, genesis_timestamp=uint64(10_000), time_per_block=10
             )
             for bl in blocks:
                 await _validate_and_add_block(b, bl)
 
-            wt: WalletTool = bt.get_pool_wallet_tool()
+            wt = bt.get_farmer_wallet_tool()
 
             conditions = {opcode: [ConditionWithArgs(opcode, [int_to_bytes(lock_value)])]}
 
-            coin = find_reward_coin(blocks[-1], bt.pool_ph)
+            coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
             tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin, condition_dic=conditions)
 
             blocks = bt.get_consecutive_blocks(
@@ -2244,19 +2235,15 @@ class TestBodyValidation:
     ) -> None:
         b = empty_blockchain
         blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-            genesis_timestamp=uint64(10_000),
-            time_per_block=10,
+            3, guarantee_transaction_block=True, genesis_timestamp=uint64(10_000), time_per_block=10
         )
         await _validate_and_add_block(empty_blockchain, blocks[0])
         await _validate_and_add_block(empty_blockchain, blocks[1])
         await _validate_and_add_block(empty_blockchain, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx1 = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         coin1: Coin = tx1.additions()[0]
         secret_key = wt.get_private_key_for_puzzle_hash(coin1.puzzle_hash)
@@ -2372,23 +2359,19 @@ class TestBodyValidation:
     ) -> None:
         async with make_empty_blockchain(bt.constants) as b:
             blocks = bt.get_consecutive_blocks(
-                3,
-                guarantee_transaction_block=True,
-                farmer_reward_puzzle_hash=bt.pool_ph,
-                genesis_timestamp=uint64(10_000),
-                time_per_block=10,
+                3, guarantee_transaction_block=True, genesis_timestamp=uint64(10_000), time_per_block=10
             )
             await _validate_and_add_block(b, blocks[0])
             await _validate_and_add_block(b, blocks[1])
             await _validate_and_add_block(b, blocks[2])
 
-            wt: WalletTool = bt.get_pool_wallet_tool()
+            wt = bt.get_farmer_wallet_tool()
 
             conditions = {
                 opcode: [ConditionWithArgs(opcode, [int_to_bytes(lock_value)] + ([b"garbage"] if with_garbage else []))]
             }
 
-            coin = find_reward_coin(blocks[-1], bt.pool_ph)
+            coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
             tx1 = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
             coin1: Coin = tx1.additions()[0]
             tx2 = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin1, condition_dic=conditions)
@@ -2650,17 +2633,12 @@ class TestBodyValidation:
         )
 
         await _validate_and_add_block(b, blocks[1])
-        blocks = bt.get_consecutive_blocks(
-            2,
-            block_list_input=blocks,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(2, block_list_input=blocks, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[2])
         await _validate_and_add_block(b, blocks[3])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        wt = bt.get_farmer_wallet_tool()
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
@@ -2702,17 +2680,12 @@ class TestBodyValidation:
         blocks = bt.get_consecutive_blocks(2, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
-        blocks = bt.get_consecutive_blocks(
-            2,
-            block_list_input=blocks,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(2, block_list_input=blocks, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[2])
         await _validate_and_add_block(b, blocks[3])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        wt = bt.get_farmer_wallet_tool()
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
@@ -2807,11 +2780,7 @@ class TestBodyValidation:
     ) -> None:
         # No generator should have [1]s for the root
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
 
@@ -2845,8 +2814,8 @@ class TestBodyValidation:
 
         # Hash should be correct when there is a ref list
         await _validate_and_add_block(b, blocks[-1])
-        wt: WalletTool = bt.get_pool_wallet_tool()
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        wt = bt.get_farmer_wallet_tool()
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(5, block_list_input=blocks, guarantee_transaction_block=False)
         for block in blocks[-5:]:
@@ -2880,16 +2849,12 @@ class TestBodyValidation:
     ) -> None:
         # 7
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
         condition_dict: dict[ConditionOpcode, list[ConditionWithArgs]] = {ConditionOpcode.CREATE_COIN: []}
         num_coins = 7_000
@@ -2901,7 +2866,7 @@ class TestBodyValidation:
             output = ConditionWithArgs(ConditionOpcode.CREATE_COIN, [bt.pool_ph, int_to_bytes(i)])
             condition_dict[ConditionOpcode.CREATE_COIN].append(output)
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin, condition_dic=condition_dict)
 
         blocks = bt.get_consecutive_blocks(
@@ -2957,18 +2922,14 @@ class TestBodyValidation:
     ) -> None:
         # 9
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
 
         blocks = bt.get_consecutive_blocks(
@@ -3089,18 +3050,14 @@ class TestBodyValidation:
     @pytest.mark.anyio
     async def test_invalid_merkle_roots(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 11
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(empty_blockchain, blocks[0])
         await _validate_and_add_block(empty_blockchain, blocks[1])
         await _validate_and_add_block(empty_blockchain, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
 
         blocks = bt.get_consecutive_blocks(
@@ -3138,18 +3095,14 @@ class TestBodyValidation:
     async def test_invalid_filter(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 12
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
 
         blocks = bt.get_consecutive_blocks(
@@ -3171,23 +3124,19 @@ class TestBodyValidation:
     async def test_duplicate_outputs(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 13
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
         condition_dict: dict[ConditionOpcode, list[ConditionWithArgs]] = {ConditionOpcode.CREATE_COIN: []}
         for _ in range(2):
             output = ConditionWithArgs(ConditionOpcode.CREATE_COIN, [bt.pool_ph, int_to_bytes(1)])
             condition_dict[ConditionOpcode.CREATE_COIN].append(output)
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin, condition_dic=condition_dict)
 
         blocks = bt.get_consecutive_blocks(
@@ -3199,18 +3148,14 @@ class TestBodyValidation:
     async def test_duplicate_removals(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 14
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         tx_2 = wt.generate_signed_transaction(uint64(11), wt.get_new_puzzlehash(), coin)
         agg = SpendBundle.aggregate([tx, tx_2])
@@ -3224,18 +3169,14 @@ class TestBodyValidation:
     async def test_double_spent_in_coin_store(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 15
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
 
         blocks = bt.get_consecutive_blocks(
@@ -3244,7 +3185,7 @@ class TestBodyValidation:
         await _validate_and_add_block(b, blocks[-1])
 
         tx_2 = wt.generate_signed_transaction(
-            uint64(10), wt.get_new_puzzlehash(), blocks[-2].get_included_reward_coins()[0]
+            uint64(10), wt.get_new_puzzlehash(), find_farmer_reward_coin(blocks[-2], bt.farmer_ph)
         )
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx_2
@@ -3256,18 +3197,14 @@ class TestBodyValidation:
     async def test_double_spent_in_reorg(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 15
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
@@ -3362,18 +3299,14 @@ class TestBodyValidation:
     async def test_minting_coin(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 16 Minting coin check
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        spend = find_reward_coin(blocks[-1], bt.pool_ph)
+        spend = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         print("spend=", spend)
         # this create coin will spend all of the coin, so the 10 mojos below
         # will be "minted".
@@ -3397,18 +3330,14 @@ class TestBodyValidation:
     async def test_invalid_fees_in_block(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 19
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
 
         blocks = bt.get_consecutive_blocks(
@@ -3437,18 +3366,14 @@ class TestBodyValidation:
     async def test_invalid_agg_sig(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         # 22
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
+        wt = bt.get_farmer_wallet_tool()
 
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
@@ -3490,17 +3415,13 @@ class TestBodyValidation:
         # Skipping aggregate signature validation accepts a bad signature and leaves
         # validated_signature=False; add_block allows that below assumevalid_height.
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
 
-        wt: WalletTool = bt.get_pool_wallet_tool()
-        coin = find_reward_coin(blocks[-1], bt.pool_ph)
+        wt = bt.get_farmer_wallet_tool()
+        coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
@@ -4026,16 +3947,12 @@ class TestReorgs:
     @pytest.mark.anyio
     async def test_get_header_blocks_in_range_tx_filter(self, empty_blockchain: Blockchain, bt: BlockTools) -> None:
         b = empty_blockchain
-        blocks = bt.get_consecutive_blocks(
-            3,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=bt.pool_ph,
-        )
+        blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
         await _validate_and_add_block(b, blocks[0])
         await _validate_and_add_block(b, blocks[1])
         await _validate_and_add_block(b, blocks[2])
-        wt: WalletTool = bt.get_pool_wallet_tool()
-        coin = find_reward_coin(blocks[2], bt.pool_ph)
+        wt = bt.get_farmer_wallet_tool()
+        coin = find_farmer_reward_coin(blocks[2], bt.farmer_ph)
         tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
         blocks = bt.get_consecutive_blocks(
             1,
@@ -4152,10 +4069,7 @@ async def test_reorg_new_ref(empty_blockchain: Blockchain, bt: BlockTools, conse
     receiver_puzzlehash = WALLET_A_PUZZLE_HASHES[1]
 
     blocks = bt.get_consecutive_blocks(
-        5,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        5, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
 
     all_coins = []
@@ -4168,7 +4082,6 @@ async def test_reorg_new_ref(empty_blockchain: Blockchain, bt: BlockTools, conse
         5,
         block_list_input=blocks,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle_0,
         guarantee_transaction_block=True,
     )
@@ -4179,15 +4092,10 @@ async def test_reorg_new_ref(empty_blockchain: Blockchain, bt: BlockTools, conse
         block_list_input=blocks,
         skip_slots=10,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         guarantee_transaction_block=True,
     )
     blocks = bt.get_consecutive_blocks(
-        9,
-        block_list_input=blocks,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        9, block_list_input=blocks, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
 
     for block in blocks:
@@ -4201,11 +4109,7 @@ async def test_reorg_new_ref(empty_blockchain: Blockchain, bt: BlockTools, conse
     # Make sure a ref back into the reorg chain itself works as expected
 
     blocks_reorg_chain = bt.get_consecutive_blocks(
-        1,
-        blocks[:10],
-        seed=b"2",
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
+        1, blocks[:10], seed=b"2", farmer_reward_puzzle_hash=coinbase_puzzlehash
     )
     spend_bundle = wallet_a.generate_signed_transaction(uint64(1_000), receiver_puzzlehash, all_coins.pop())
 
@@ -4214,7 +4118,6 @@ async def test_reorg_new_ref(empty_blockchain: Blockchain, bt: BlockTools, conse
         blocks_reorg_chain,
         seed=b"2",
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4262,10 +4165,7 @@ async def test_reorg_stale_fork_height(empty_blockchain: Blockchain, bt: BlockTo
     receiver_puzzlehash = WALLET_A_PUZZLE_HASHES[1]
 
     blocks = bt.get_consecutive_blocks(
-        5,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        5, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
 
     all_coins = []
@@ -4282,7 +4182,6 @@ async def test_reorg_stale_fork_height(empty_blockchain: Blockchain, bt: BlockTo
         5,
         blocks,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4313,10 +4212,7 @@ async def test_chain_failed_rollback(empty_blockchain: Blockchain, bt: BlockTool
     receiver_puzzlehash = WALLET_A_PUZZLE_HASHES[1]
 
     blocks = bt.get_consecutive_blocks(
-        20,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        20, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
 
     for block in blocks:
@@ -4342,7 +4238,6 @@ async def test_chain_failed_rollback(empty_blockchain: Blockchain, bt: BlockTool
         blocks[:10],
         seed=b"2",
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4381,10 +4276,7 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
     receiver_puzzlehash = WALLET_A_PUZZLE_HASHES[1]
 
     chain_a = bt.get_consecutive_blocks(
-        10,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        10, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
 
     all_coins = []
@@ -4399,7 +4291,6 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
         5,
         chain_a,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4418,7 +4309,6 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
         20,
         chain_a,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4427,13 +4317,7 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
     # chain B share the first 20 blocks with chain A
 
     # add 5 blocks on top of the first 20, to form chain B
-    chain_b = bt.get_consecutive_blocks(
-        5,
-        chain_a[:20],
-        seed=b"2",
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-    )
+    chain_b = bt.get_consecutive_blocks(5, chain_a[:20], seed=b"2", farmer_reward_puzzle_hash=coinbase_puzzlehash)
     spend_bundle = wallet_a.generate_signed_transaction(uint64(1_000), receiver_puzzlehash, all_coins.pop())
 
     # this is a transaction block at height 15 (in Chain B)
@@ -4442,7 +4326,6 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
         chain_b,
         seed=b"2",
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
     )
@@ -4501,13 +4384,7 @@ async def test_reorg_flip_flop(empty_blockchain: Blockchain, bt: BlockTools, mon
     assert peak is not None
     assert peak.height == 39
 
-    chain_b = bt.get_consecutive_blocks(
-        10,
-        chain_b,
-        seed=b"2",
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-    )
+    chain_b = bt.get_consecutive_blocks(10, chain_b, seed=b"2", farmer_reward_puzzle_hash=coinbase_puzzlehash)
 
     for block in chain_b[40:]:
         await _validate_and_add_block(b, block)

@@ -63,7 +63,7 @@ def large_block_generator(size: int) -> bytes:
 
 @pytest.mark.anyio
 async def test_basics(softfork_height: int, bt: BlockTools) -> None:
-    wallet_tool = bt.get_pool_wallet_tool()
+    wallet_tool = bt.get_farmer_wallet_tool()
     ph = wallet_tool.get_new_puzzlehash()
     num_blocks = 3
     blocks = bt.get_consecutive_blocks(num_blocks, [], guarantee_transaction_block=True, farmer_reward_puzzle_hash=ph)
@@ -132,7 +132,7 @@ async def test_basics(softfork_height: int, bt: BlockTools) -> None:
 
 @pytest.mark.anyio
 async def test_mempool_mode(softfork_height: int, bt: BlockTools) -> None:
-    wallet_tool = bt.get_pool_wallet_tool()
+    wallet_tool = bt.get_farmer_wallet_tool()
     ph = wallet_tool.get_new_puzzlehash()
 
     num_blocks = 3

@@ -16,7 +16,7 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64
 
 from chia._tests.blockchain.blockchain_test_utils import _validate_and_add_block
-from chia._tests.core.full_node.test_full_node import find_reward_coin
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.db_connection import DBConnection, PathDBConnection
 from chia.consensus.block_body_validation import ForkInfo
 from chia.consensus.block_generator_info import block_has_transactions_generator, get_transactions_generator_bytes
@@ -28,7 +28,6 @@ from chia.full_node.block_store import BlockStore
 from chia.full_node.coin_store import CoinStore
 from chia.full_node.full_block_utils import GeneratorBlockInfo
 from chia.simulator.block_tools import BlockTools
-from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.serialized_program import SerializedProgram
 from chia.types.blockchain_format.vdf import VDFProof
 from chia.util.casts import int_to_bytes
@@ -49,14 +48,9 @@ def use_cache(request: SubRequest) -> bool:
 async def test_block_store(tmp_dir: Path, db_version: int, bt: BlockTools, use_cache: bool) -> None:
     assert sqlite3.threadsafety >= 1
 
-    blocks = bt.get_consecutive_blocks(
-        3,
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-        time_per_block=10,
-    )
-    wt: WalletTool = bt.get_pool_wallet_tool()
-    coin = find_reward_coin(blocks[-1], bt.pool_ph)
+    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True, time_per_block=10)
+    wt = bt.get_farmer_wallet_tool()
+    coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
     tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
     blocks = bt.get_consecutive_blocks(
         10,
