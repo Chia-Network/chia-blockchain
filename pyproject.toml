@@ -54,6 +54,7 @@ chiabip158 = ">=1.5.2"  # bip158-style wallet filters
 chiapos = ">=2.0.10"  # proof of space
 chia-puzzles-py = ">=0.20.1"
 chia_rs = ">=0.56.1,<0.57.0"
+chia-wallet-sdk = ">=0.39.0, <0.40"  # offer parsing
 chiavdf = ">=1.2.3"  # timelord and vdf verification
 click = ">=8.4.0"  # For the CLI
 clvm = ">=0.9.14"

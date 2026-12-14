@@ -1392,6 +1392,27 @@ files = [
 typing-extensions = "*"
 
 [[package]]
+name = "chia-wallet-sdk"
+version = "0.39.0"
+description = ""
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+files = [
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:297d76906bab2d2833ddb1c3381b7445a521099d00b8894a14e4ff58a851475f"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:c26c219cb3eae1503c71811c7065c0f0a6c0ab648939319325fe1dffde8de81a"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:41a868cbe0572b3a292c6eb4b3796d87eb24a89fb2eb2493b33dc42192c0729c"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:15cfe36a6109d9fe3bca3517fef5540641baf00b1fa2c8ed28d501371ebde79d"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:2152b74a745049600113ac6e2231a9a9a455e9cbcba70e512697ba218acf391b"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:0dc12762d368f47d4c26ad065ebabc0a3571f51bc14b02448745ed6362dae246"},
+    {file = "chia_wallet_sdk-0.39.0-cp38-abi3-win_amd64.whl", hash = "sha256:d7e276d34b579cbd2529b2f07f526b2b51c74f36b925492514b9c864babf085c"},
+    {file = "chia_wallet_sdk-0.39.0.tar.gz", hash = "sha256:4890e77e521083d44753077d3fdae8ec92fd0fe99e623b9a87e4fd60eb5f3265"},
+]
+
+[package.extras]
+dev = ["pytest"]
+
+[[package]]
 name = "chiabip158"
 version = "1.5.4"
 description = "Chia BIP158 (wraps C++)"
@@ -5339,4 +5360,4 @@ upnp = ["miniupnpc"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11, <4"
-content-hash = "5d34e58f3c11f764bd4efd739cf832264ae554be16e0f4e6b4727d88d233d41f"
+content-hash = "694a93ce897f260e9ca751f16370c19f6de6ea7d6c99d3920e93e224dbacb4ef"

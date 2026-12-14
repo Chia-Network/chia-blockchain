@@ -22,7 +22,8 @@ from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.outer_puzzles import AssetType
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.puzzle_drivers import ACSPuzzle, ACSSolution, NilSolution, UnknownPuzzle
-from chia.wallet.trading.offer import OFFER_MOD, Offer
+from chia.wallet.trading.offer import OFFER_MOD, NotarizedPayment, Offer, arbitrage_from_amounts
+from chia.wallet.vc_wallet.cr_cat_drivers import ProofsChecker
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 
 acs = Program.to(1)
@@ -307,3 +308,103 @@ async def test_complex_offer(cost_logger: CostLogger) -> None:
         result = await sim_client.push_tx(cost_logger.add_cost("Complex Offer", offer_bundle))
         assert result == (MempoolInclusionStatus.SUCCESS, None)
         await sim.farm_block()
+
+
+@pytest.mark.anyio()
+async def test_concatenated_offers_that_net_out(cost_logger: CostLogger) -> None:
+    """
+    Offers combined outside the reference wallet (Sage's `combine_offers`, routing services that
+    hand out a set of offers to take together) are concatenated spend bundles. Each maker's offer
+    brings its own requested-payment placeholder spends, so two makers asking for the same asset
+    leave two placeholders for it. Here the three offers net out: taken together they ask the
+    taker for nothing, and leave XCH and RED over.
+    """
+    async with sim_and_client() as (sim, sim_client):
+        all_coins = await generate_coins(sim, sim_client, {None: [1000], "red": [60, 70]})
+        red = str_to_tail_hash("red")
+        driver_dict = {red: PuzzleInfo({"type": AssetType.CAT.value, "tail": "0x" + red.hex()})}
+
+        def make_offer(
+            coins: list[Coin],
+            requested: dict[bytes32 | None, list[CreateCoin]],
+            offered_amount: int,
+            tail_str: str | None = None,
+        ) -> Offer:
+            notarized_payments = Offer.notarize_payments(requested, coins)
+            announcements = Offer.calculate_announcements(notarized_payments, driver_dict)
+            bundle = generate_secure_bundle(coins, announcements, uint64(offered_amount), tail_str=tail_str)
+            return Offer(notarized_payments, bundle, driver_dict)
+
+        # Alice sells 1000 mojos for 100 RED
+        alice = make_offer(all_coins[None], {red: [CreateCoin(acs_ph, uint64(100), [b"alice"])]}, 1000)
+        # Bob sells 60 RED for 400 mojos, and Carol 70 RED for 500
+        bob = make_offer(
+            [c for c in all_coins["red"] if c.amount == 60],
+            {None: [CreateCoin(acs_ph, uint64(400), [b"bob"])]},
+            60,
+            tail_str="red",
+        )
+        carol = make_offer(
+            [c for c in all_coins["red"] if c.amount == 70],
+            {None: [CreateCoin(acs_ph, uint64(500), [b"carol"])]},
+            70,
+            tail_str="red",
+        )
+
+        # Combine them by concatenation, as Sage and offer routers do
+        combined_bundle = WalletSpendBundle.aggregate(
+            [alice.to_spend_bundle(), bob.to_spend_bundle(), carol.to_spend_bundle()]
+        )
+        combined = Offer.from_bech32(Offer.from_bytes(bytes(combined_bundle)).to_bech32())
+
+        assert combined.get_offered_amounts() == {None: 1000, red: 130}
+        assert combined.get_requested_amounts() == {None: 900, red: 100}
+        assert combined.arbitrage() == {None: 100, red: 30}
+        # The wallet SDK computed that, and agrees with the wallet's own reading of the coins
+        assert combined.sdk_offer() is not None
+        assert combined.arbitrage() == arbitrage_from_amounts(
+            combined.get_offered_amounts(), combined.get_requested_amounts()
+        )
+        assert [p.memos for p in combined.get_requested_payments()[None]] == [[b"bob"], [b"carol"]]
+        assert combined.is_valid()
+
+        # Taking it pays every maker, and keeps the rest
+        arbitrage_ph = Program.to([3, [], [], 1]).get_tree_hash()
+        result = await sim_client.push_tx(
+            cost_logger.add_cost("Concatenated offers", combined.to_valid_spend(arbitrage_ph))
+        )
+        assert result == (MempoolInclusionStatus.SUCCESS, None)
+        await sim.farm_block()
+        kept = await sim_client.get_coin_records_by_puzzle_hash(arbitrage_ph, include_spent_coins=False)
+        assert sorted(cr.coin.amount for cr in kept) == [100]
+
+
+def test_offer_requesting_an_asset_the_wallet_sdk_cannot_parse() -> None:
+    """
+    The wallet SDK has no driver for credential-restricted CATs, so their requested payments are parsed by the wallet,
+    and the offer still round trips.
+    """
+    tail = str_to_tail_hash("restricted")
+    driver = PuzzleInfo(
+        {
+            "type": AssetType.CAT.value,
+            "tail": "0x" + tail.hex(),
+            "also": {
+                "type": AssetType.CR.value,
+                "authorized_providers": ["0x" + bytes32.zeros.hex()],
+                "proofs_checker": ProofsChecker(["kyc"]).program,
+            },
+        }
+    )
+    nonce = bytes32(b"\x01" * 32)
+    requested_payments: dict[bytes32 | None, list[NotarizedPayment]] = {
+        tail: [NotarizedPayment(acs_ph, uint64(5), nonce=nonce)],
+        None: [NotarizedPayment(acs_ph, uint64(7), nonce=nonce)],
+    }
+    offer = Offer(requested_payments, WalletSpendBundle([], G2Element()), {tail: driver})
+
+    parsed = Offer.from_bytes(bytes(offer))
+    assert parsed.get_requested_amounts() == {tail: 5, None: 7}
+    assert bytes(parsed) == bytes(offer)
+    assert parsed.sdk_offer() is None
+    assert parsed.arbitrage() == {tail: -5, None: -7}

@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import BinaryIO
 
+import chia_wallet_sdk as sdk
 from chia_puzzles_py.programs import SETTLEMENT_PAYMENT, SETTLEMENT_PAYMENT_HASH
 from chia_rs import CoinSpend, G2Element
 from chia_rs.sized_bytes import bytes32
@@ -28,6 +29,7 @@ from chia.wallet.conditions import (
     parse_timelock_info,
 )
 from chia.wallet.outer_puzzles import (
+    AssetType,
     construct_puzzle,
     create_asset_id,
     get_inner_puzzle,
@@ -79,6 +81,56 @@ class NotarizedPayment(CreateCoin):
         return self.to_program().get_tree_hash()
 
 
+# The requested assets the wallet SDK parses, by their layers: XCH, CATs (revocable or not), and NFTs
+SDK_REQUESTED_ASSET_LAYERS: set[tuple[str, ...]] = {
+    (),
+    (AssetType.CAT.value,),
+    (AssetType.CAT.value, AssetType.REVOCATION_LAYER.value),
+    (AssetType.SINGLETON.value, AssetType.METADATA.value, AssetType.OWNERSHIP.value),
+}
+
+
+def driver_layers(driver: PuzzleInfo | None) -> tuple[str, ...]:
+    layers: list[str] = []
+    while driver is not None:
+        layers.append(driver.type())
+        driver = driver.also()
+    return tuple(layers)
+
+
+def parse_settlement_solution(placeholder: CoinSpend) -> list[NotarizedPayment]:
+    notarized_payments: list[NotarizedPayment] = []
+    for payment_group in Program.from_serialized(placeholder.solution).as_iter():
+        nonce = bytes32(payment_group.first().as_atom())
+        notarized_payments.extend(
+            NotarizedPayment.from_condition_and_nonce(condition, nonce) for condition in payment_group.rest().as_iter()
+        )
+    return notarized_payments
+
+
+def from_sdk_notarized_payments(sdk_notarized_payments: list[sdk.NotarizedPayment]) -> list[NotarizedPayment]:
+    return [
+        NotarizedPayment.from_condition_and_nonce(
+            Program.to(
+                [payment.puzzle_hash, payment.amount]
+                + ([] if payment.memos is None else [Program.from_bytes(payment.memos.serialize())])
+            ),
+            bytes32(notarized_payment.nonce),
+        )
+        for notarized_payment in sdk_notarized_payments
+        for payment in notarized_payment.payments
+    ]
+
+
+def arbitrage_from_amounts(
+    offered_amounts: dict[bytes32 | None, int], requested_amounts: dict[bytes32 | None, int]
+) -> dict[bytes32 | None, int]:
+    return {
+        asset_id: offered_amounts.get(asset_id, 0) - requested_amounts.get(asset_id, 0)
+        for asset_id in [*requested_amounts.keys(), *offered_amounts.keys()]
+    }
+
+
 @streamable
 @dataclass(frozen=True)
 class OfferSummary(Streamable):
@@ -106,6 +158,7 @@ class Offer:
     _offered_coins: dict[bytes32 | None, list[Coin]] = field(init=False, repr=False)
     _final_spend_bundle: WalletSpendBundle | None = field(init=False, repr=False)
     _conditions: dict[Coin, list[Condition]] | None = field(init=False)
+    _sdk_offer: sdk.Offer | None = field(init=False, repr=False)
 
     @staticmethod
     def ph() -> bytes32:
@@ -332,20 +385,60 @@ class Offer:
             requested_amounts[asset_id] = uint64(sum(c.amount for c in coins))
         return requested_amounts
 
+    def sdk_offer(self) -> sdk.Offer | None:
+        """
+        The wallet SDK's parse of this offer, or `None` if it involves an asset the SDK has no driver for (see
+        `SDK_REQUESTED_ASSET_LAYERS`), whose amounts it wouldn't count.
+        """
+        try:
+            return self._sdk_offer
+        except AttributeError:
+            pass
+        sdk_offer: sdk.Offer | None = None
+        if all(driver_layers(driver) in SDK_REQUESTED_ASSET_LAYERS for driver in self.driver_dict.values()):
+            try:
+                sdk_offer = sdk.Offer.from_spend_bundle(
+                    sdk.Clvm(), sdk.SpendBundle.from_bytes(bytes(self.to_spend_bundle()))
+                )
+            except Exception as e:
+                raise ValueError(f"Invalid offer: {e}") from e
+        object.__setattr__(self, "_sdk_offer", sdk_offer)
+        return sdk_offer
+
     def arbitrage(self) -> dict[bytes32 | None, int]:
         """
         Returns a dictionary of the type of each asset and amount that is involved in the trade
         With the amount being how much their offered amount within the offer
         exceeds/falls short of their requested amount.
+
+        The amounts come from the wallet SDK, unless the offer involves an asset it has no driver for.
         """
-        offered_amounts: dict[bytes32 | None, int] = self.get_offered_amounts()
-        requested_amounts: dict[bytes32 | None, int] = self.get_requested_amounts()
+        sdk_offer = self.sdk_offer()
+        if sdk_offer is None:
+            return arbitrage_from_amounts(self.get_offered_amounts(), self.get_requested_amounts())
 
-        arbitrage_dict: dict[bytes32 | None, int] = {}
-        for asset_id in [*requested_amounts.keys(), *offered_amounts.keys()]:
-            arbitrage_dict[asset_id] = offered_amounts.get(asset_id, 0) - requested_amounts.get(asset_id, 0)
+        offered_amounts: dict[bytes32 | None, int] = {}
+        if len(sdk_offer.offered_xch()) > 0:
+            offered_amounts[None] = sdk_offer.offered_amounts().xch()
+        for asset_id in sdk_offer.offered_amounts().asset_ids():
+            offered_amounts[bytes32(asset_id)] = sdk_offer.offered_amounts().cat(asset_id)
+        for launcher_id in sdk_offer.offered_nft_launcher_ids():
+            offered_amounts[bytes32(launcher_id)] = 1  # NFT coins are always 1 mojo
 
-        return arbitrage_dict
+        sdk_requested = sdk_offer.requested_payments()
+        requested_payments: dict[bytes32 | None, list[sdk.NotarizedPayment]] = {}
+        if len(sdk_requested.xch()) > 0:
+            requested_payments[None] = sdk_requested.xch()
+        for asset_id in sdk_requested.cat_asset_ids():
+            requested_payments[bytes32(asset_id)] = sdk_requested.cats(asset_id)
+        for launcher_id in sdk_requested.nft_launcher_ids():
+            requested_payments[bytes32(launcher_id)] = sdk_requested.nfts(launcher_id)
+        requested_amounts: dict[bytes32 | None, int] = {
+            asset_id: sum(payment.amount for notarized_payment in payments for payment in notarized_payment.payments)
+            for asset_id, payments in requested_payments.items()
+        }
+
+        return arbitrage_from_amounts(offered_amounts, requested_amounts)
 
     # This is a method mostly for the UI that creates a JSON summary of the offer
     def summary(self) -> tuple[dict[str, str], dict[str, str], dict[str, PuzzleInfo], ConditionValidTimes]:
@@ -639,34 +732,61 @@ class Offer:
 
     @classmethod
     def from_spend_bundle(cls, bundle: WalletSpendBundle) -> Offer:
-        # Because of the `to_spend_bundle` method, we need to parse the dummy CoinSpends as `requested_payments`
+        """
+        The spends of coins with a zero parent are placeholders holding the requested payments, and the rest are the
+        maker's spends. The wallet SDK parses the offer, apart from requested assets it has no driver for (see
+        `SDK_REQUESTED_ASSET_LAYERS`), whose placeholders are parsed here.
+
+        An offer combined by concatenating others (as Sage's `combine_offers` and offer routers do) has a placeholder
+        per maker, so one asset can have several. Their payments are all requested.
+        """
         requested_payments: dict[bytes32 | None, list[NotarizedPayment]] = {}
         driver_dict: dict[bytes32, PuzzleInfo] = {}
-        leftover_coin_spends: list[CoinSpend] = []
+        maker_spends: list[CoinSpend] = []
+        sdk_spends: list[CoinSpend] = []
+        sdk_assets: list[bytes32 | None] = []
         for coin_spend in bundle.coin_spends:
+            # The rest of the wallet builds puzzles from these drivers, so they're still matched here
             driver = match_puzzle(UnknownPuzzle(known_program=Program.from_serialized(coin_spend.puzzle_reveal)))
+            asset_id: bytes32 | None = None
             if driver is not None:
                 asset_id = create_asset_id(driver)
                 assert asset_id is not None
                 driver_dict[asset_id] = driver
-            else:
-                asset_id = None
-            if coin_spend.coin.parent_coin_info == bytes32.zeros:
-                notarized_payments: list[NotarizedPayment] = []
-                for payment_group in Program.from_serialized(coin_spend.solution).as_iter():
-                    nonce = bytes32(payment_group.first().as_atom())
-                    payment_args_list = payment_group.rest().as_iter()
-                    notarized_payments.extend(
-                        [NotarizedPayment.from_condition_and_nonce(condition, nonce) for condition in payment_args_list]
-                    )
 
-                requested_payments[asset_id] = notarized_payments
+            if coin_spend.coin.parent_coin_info != bytes32.zeros:
+                maker_spends.append(coin_spend)
+                sdk_spends.append(coin_spend)
+            elif driver_layers(driver) in SDK_REQUESTED_ASSET_LAYERS:
+                # Requested assets keep the order of their first placeholder, so an offer encodes the same again
+                requested_payments.setdefault(asset_id, [])
+                if asset_id not in sdk_assets:
+                    sdk_assets.append(asset_id)
+                sdk_spends.append(coin_spend)
             else:
-                leftover_coin_spends.append(coin_spend)
+                requested_payments.setdefault(asset_id, []).extend(parse_settlement_solution(coin_spend))
 
-        return cls(
-            requested_payments, WalletSpendBundle(leftover_coin_spends, bundle.aggregated_signature), driver_dict
-        )
+        try:
+            sdk_offer = sdk.Offer.from_spend_bundle(
+                sdk.Clvm(),
+                sdk.SpendBundle.from_bytes(bytes(WalletSpendBundle(sdk_spends, bundle.aggregated_signature))),
+            )
+        except Exception as e:
+            raise ValueError(f"Invalid offer: {e}") from e
+
+        sdk_requested = sdk_offer.requested_payments()
+        for asset_id in sdk_assets:
+            if asset_id is None:
+                sdk_payments = sdk_requested.xch()
+            elif asset_id in sdk_requested.cat_asset_ids():
+                sdk_payments = sdk_requested.cats(asset_id)
+            elif asset_id in sdk_requested.nft_launcher_ids():
+                sdk_payments = sdk_requested.nfts(asset_id)
+            else:
+                raise ValueError(f"Could not parse the requested payments of {asset_id.hex()}")
+            requested_payments[asset_id].extend(from_sdk_notarized_payments(sdk_payments))
+
+        return cls(requested_payments, WalletSpendBundle(maker_spends, bundle.aggregated_signature), driver_dict)
 
     def name(self) -> bytes32:
         return self.to_spend_bundle().name()

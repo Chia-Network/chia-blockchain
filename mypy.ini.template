@@ -39,6 +39,11 @@ disable_error_code = arg-type,call-overload,override,no-any-return
 [mypy-chia_puzzles_py.*]
 ignore_missing_imports = True
 
+# chia-wallet-sdk 0.39.0's stub declares a method named `from`, which is not valid Python
+[mypy-chia_wallet_sdk.*]
+follow_imports = skip
+follow_imports_for_stubs = True
+
 [mypy-chiabip158.*]
 ignore_missing_imports = True
 
