@@ -23,13 +23,13 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 from clvm_tools.binutils import disassemble
 
-from chia.pools.plotnft_drivers import SingletonStruct
 from chia.types.blockchain_format.program import Program
 from chia.types.blockchain_format.serialized_program import SerializedProgram
 from chia.util.bech32m import encode_puzzle_hash
 from chia.wallet.conditions import Condition
 from chia.wallet.nft_wallet.nft_info import NFTCoinInfo, NFTInfo
 from chia.wallet.puzzles.puzzle_drivers import Puzzle, PuzzleBase, Solution, UnknownPuzzle, UnknownSolution
+from chia.wallet.puzzles.singleton_drivers import SingletonStruct
 from chia.wallet.singleton import (
     SINGLETON_LAUNCHER_PUZZLE_HASH,
     SINGLETON_TOP_LAYER_MOD,
@@ -366,7 +366,7 @@ class DefaultTransferProgram(PuzzleBase):
     def tree_hash_optimized(self) -> bytes32:
         return curry_and_treehash(
             HASH_OF_TRANSFER_PROGRAM_QUOTED_MOD_HASH,
-            self.singleton_struct.struct_hash(),
+            self.singleton_struct.struct_hash,
             Program.to(self.royalty_address).get_tree_hash(),
             Program.to(self.royalty_basis_points).get_tree_hash(),
         )
