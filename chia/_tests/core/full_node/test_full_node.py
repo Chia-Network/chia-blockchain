@@ -1231,7 +1231,8 @@ async def test_new_transaction_and_mempool(
         condition_dic=conditions_dict,
     )
     assert spend_bundle is not None
-    new_transaction = fnp.NewTransaction(spend_bundle.get_hash(), uint64(100), uint64(100))
+    conds = await full_node_1.full_node.mempool_manager.pre_validate_spendbundle(spend_bundle, spend_bundle.name())
+    new_transaction = fnp.NewTransaction(spend_bundle.get_hash(), uint64(conds.cost), uint64(0))
 
     await full_node_1.new_transaction(new_transaction, fake_peer)
     await time_out_assert(10, new_transaction_requested, True, incoming_queue, new_transaction)
