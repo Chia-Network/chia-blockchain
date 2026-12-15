@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import random
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import pytest
 from chia_rs import (
@@ -23,6 +26,7 @@ from chia_rs import (
     SpendConditions,
     check_time_locks,
     get_conditions_from_spendbundle,
+    get_flags_for_height_and_constants,
     run_block_generator2,
     supports_fast_forward,
 )
@@ -34,6 +38,7 @@ from chia._tests.conftest import ConsensusMode
 from chia._tests.connection_utils import add_dummy_connection, connect_and_get_peer
 from chia._tests.util.misc import Marks, datacases, invariant_check_mempool
 from chia._tests.util.setup_nodes import OldSimulatorsAndWallets, setup_simulators_and_wallets
+from chia.consensus.blockchain import BlockchainMutexPriority
 from chia.consensus.condition_costs import ConditionCost
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.full_node.eligible_coin_spends import (
@@ -41,6 +46,8 @@ from chia.full_node.eligible_coin_spends import (
     IdenticalSpendDedup,
     SkipDedup,
 )
+from chia.full_node.full_node import FullNode
+from chia.full_node.full_node_api import FullNodeAPI
 from chia.full_node.mempool import (
     DEFAULT_MINIMUM_BLOCK_FEE_PER_COST,
     MAX_SKIPPED_ITEMS,
@@ -49,6 +56,7 @@ from chia.full_node.mempool import (
 )
 from chia.full_node.mempool_manager import (
     DEFAULT_MAX_SPENDS_PER_ITEM,
+    HF2_COST_GRACE_SECONDS,
     MEMPOOL_MIN_FEE_INCREASE,
     LogMempoolMode,
     MempoolManager,
@@ -61,8 +69,9 @@ from chia.full_node.mempool_manager import (
     optional_min,
 )
 from chia.protocols import wallet_protocol
-from chia.protocols.full_node_protocol import RequestBlock, RespondBlock
+from chia.protocols.full_node_protocol import NewTransaction, RequestBlock, RespondBlock
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
+from chia.server.server import ChiaServer
 from chia.server.ws_connection import WSChiaConnection
 from chia.simulator.full_node_simulator import FullNodeSimulator
 from chia.simulator.simulator_protocol import FarmNewBlockProtocol
@@ -80,6 +89,9 @@ from chia.util.casts import int_to_bytes
 from chia.util.default_root import DEFAULT_ROOT_PATH
 from chia.util.errors import Err, ValidationError
 from chia.util.inline_executor import InlineExecutor
+from chia.util.priority_mutex import PriorityMutex
+from chia.util.priority_thread_pool_executor import Executor
+from chia.util.task_referencer import create_referenced_task
 from chia.wallet.conditions import AssertCoinAnnouncement
 from chia.wallet.lineage_proof import LineageProof, LineageProofField
 from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
@@ -270,6 +282,7 @@ async def instantiate_mempool_manager(
     get_coin_records: Callable[[Collection[bytes32]], Awaitable[list[CoinRecord]]],
     *,
     block_height: uint32 = TEST_HEIGHT,
+    pool: Executor | None = None,
     block_timestamp: uint64 = TEST_TIMESTAMP,
     constants: ConsensusConstants = DEFAULT_CONSTANTS,
     max_tx_clvm_cost: uint64 | None = None,
@@ -283,7 +296,7 @@ async def instantiate_mempool_manager(
         get_coin_records,
         zero_calls_get_unspent_lineage_info_for_puzzle_hash,
         constants,
-        InlineExecutor(),
+        InlineExecutor() if pool is None else pool,
         max_tx_clvm_cost=max_tx_clvm_cost,
         max_spends_per_item=max_spends_per_item,
         validation_timeout=validation_timeout,
@@ -3792,6 +3805,215 @@ async def test_different_ff_versions() -> None:
         latest_singleton_lineage2 = new_mi2.bundle_coin_spends[version2_id].latest_singleton_lineage
         assert latest_singleton_lineage2 is not None
         assert latest_singleton_lineage2.coin_id == new_latest_lineage_id
+
+
+@pytest.fixture
+def hf2_cost_bundle() -> SpendBundle:
+    # A fee-paying bundle whose CLVM cost increases at hard fork 2.
+    filename = "009e816b8df0c04ae167668237823d15b4eabd222158c066ea372f916a073c2f.bundle"
+    return SpendBundle.from_bytes((DEFAULT_ROOT_PATH.parent / "test-bundles" / filename).read_bytes())
+
+
+class PausableInlineExecutor(InlineExecutor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.submitted = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.resume.set()
+
+    def pause(self) -> None:
+        self.submitted.clear()
+        self.resume.clear()
+
+    def run_in_loop(
+        self, fn: Callable[..., Any], /, *args: Any, nice: Any = (0,), dedicated: bool = False, **kwargs: Any
+    ) -> asyncio.Future[Any]:
+        async def run_when_resumed() -> Any:
+            self.submitted.set()
+            await self.resume.wait()
+            return fn(*args, **kwargs)
+
+        return create_referenced_task(run_when_resumed())
+
+
+@pytest.fixture
+def validation_pool() -> PausableInlineExecutor:
+    return PausableInlineExecutor()
+
+
+@pytest.fixture
+async def hf2_node(
+    hf2_cost_bundle: SpendBundle, tmp_path: Path, validation_pool: PausableInlineExecutor
+) -> AsyncIterator[FullNode]:
+    constants = DEFAULT_CONSTANTS.replace(HARD_FORK2_HEIGHT=uint32(20))
+    coins = TestCoins(hf2_cost_bundle.removals(), {})
+    async with instantiate_mempool_manager(
+        coins.get_coin_records, constants=constants, pool=validation_pool, minimum_block_fee_per_cost=uint64(0)
+    ) as manager:
+        node = await FullNode.create({"selected_network": "simulator"}, tmp_path, constants, open_stores=Mock())
+        node._mempool_manager = manager
+        node._blockchain = Mock(priority_mutex=PriorityMutex.create(BlockchainMutexPriority))
+        node._server = Mock(spec=ChiaServer, all_connections={})
+        yield node
+
+
+@pytest.mark.anyio
+async def test_hf2_advertised_cost(
+    hf2_node: FullNode, hf2_cost_bundle: SpendBundle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = hf2_node
+    api = FullNodeAPI(node)
+    manager = node.mempool_manager
+    name = hf2_cost_bundle.name()
+    before = await manager.pre_validate_spendbundle(hf2_cost_bundle, name)
+    fee = uint64(before.removal_amount - before.addition_amount)
+    old_ad = NewTransaction(name, uint64(before.cost), fee)
+    fork_height = manager.constants.HARD_FORK2_HEIGHT
+    after = get_conditions_from_spendbundle(hf2_cost_bundle, INFINITE_COST, manager.constants, fork_height)
+    post_fork_ad = NewTransaction(name, uint64(after.cost), fee)
+    assert post_fork_ad.cost != old_ad.cost
+    peer = Mock(spec=WSChiaConnection, version="test", peer_node_id=bytes32.zeros, peer_info=Mock(host="peer"))
+    peer.has_capability.return_value = False
+    node.server.all_connections[peer.peer_node_id] = peer
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr("chia.full_node.mempool_manager.time", clock)
+
+    # A fetch is outstanding when this peer advertises its cost under the old rules.
+    node.full_node_store.pending_tx_request[name] = peer.peer_node_id
+    await api.new_transaction(old_ad, peer)
+    peers = node.full_node_store.peers_with_tx[name]
+    assert peer.peer_node_id in peers
+    await manager.new_peak(create_test_block_record(height=uint32(fork_height - 1)), [])
+    await api.new_transaction(post_fork_ad, peer)
+    peer.close.assert_not_awaited()
+
+    await manager.new_peak(create_test_block_record(height=uint32(40)), [])
+    clock.monotonic.return_value += HF2_COST_GRACE_SECONDS
+
+    # Both the repeat announcement and the queued fetch span activation, even
+    # though validation starts after the propagation window has closed.
+    await api.new_transaction(post_fork_ad, peer)
+    result = await node.add_transaction(hf2_cost_bundle, name, peers_with_tx=peers)
+    assert result == (MempoolInclusionStatus.SUCCESS, None)
+    peer.close.assert_not_awaited()
+    item = manager.get_mempool_item(name)
+    assert item is not None and item.cost == after.cost
+
+    # A fresh stale-cost announcement now warrants a ban. After rollback,
+    # late post-fork announcements are possible until the window expires.
+    await api.new_transaction(old_ad, peer)
+    peer.close.assert_awaited_once()
+    peer.close.reset_mock()
+    await manager.new_peak(create_test_block_record(height=TEST_HEIGHT), [])
+    await api.new_transaction(post_fork_ad, peer)
+    peer.close.assert_not_awaited()
+    assert_sb_in_pool(manager, hf2_cost_bundle)
+    for bad_ad in (
+        dataclasses.replace(post_fork_ad, cost=uint64(0)),
+        dataclasses.replace(post_fork_ad, fees=uint64(fee + 1)),
+    ):
+        await api.new_transaction(bad_ad, peer)
+        peer.close.assert_awaited_once()
+        peer.close.reset_mock()
+    clock.monotonic.return_value += HF2_COST_GRACE_SECONDS
+    await api.new_transaction(post_fork_ad, peer)
+    peer.close.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit_cost", [False, True], ids=["stale-success", "stale-failure"])
+async def test_hf2_in_flight_resubmission(
+    hf2_node: FullNode, hf2_cost_bundle: SpendBundle, limit_cost: bool, validation_pool: PausableInlineExecutor
+) -> None:
+    manager = hf2_node.mempool_manager
+    name = hf2_cost_bundle.name()
+    if limit_cost:
+        # The bundle fits this budget before HF2 and exceeds it after activation.
+        manager.max_tx_clvm_cost = uint64((await manager.pre_validate_spendbundle(hf2_cost_bundle)).cost)
+    await manager.new_peak(create_test_block_record(height=manager.constants.HARD_FORK2_HEIGHT), [])
+
+    # Roll back after validation has captured the HF2 rules but before it returns.
+    validation_pool.pause()
+    async with asyncio.TaskGroup() as tasks:
+        submission = tasks.create_task(hf2_node.add_transaction(hf2_cost_bundle, name))
+        await asyncio.wait_for(validation_pool.submitted.wait(), timeout=5)
+        await manager.new_peak(create_test_block_record(height=TEST_HEIGHT), [])
+        validation_pool.resume.set()
+
+    assert submission.result() == (MempoolInclusionStatus.FAILED, Err.INVALID_COST_RESULT)
+    assert_sb_not_in_pool(manager, hf2_cost_bundle)
+    assert await hf2_node.add_transaction(hf2_cost_bundle, name) == (MempoolInclusionStatus.SUCCESS, None)
+    assert_sb_in_pool(manager, hf2_cost_bundle)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit_cost", [False, True])
+async def test_new_peak_hard_fork2_cost(hf2_cost_bundle: SpendBundle, limit_cost: bool) -> None:
+    bundle = hf2_cost_bundle
+    name = bundle.name()
+    coins = TestCoins(bundle.removals(), {})
+    fork_height = uint32(TEST_HEIGHT + 1)
+    constants = DEFAULT_CONSTANTS.replace(HARD_FORK_HEIGHT=uint32(0), HARD_FORK2_HEIGHT=fork_height)
+    old_cost = get_conditions_from_spendbundle(bundle, INFINITE_COST, constants, TEST_HEIGHT).cost
+    async with instantiate_mempool_manager(
+        coins.get_coin_records,
+        constants=constants,
+        max_tx_clvm_cost=uint64(old_cost) if limit_cost else None,
+        minimum_block_fee_per_cost=uint64(0),
+    ) as manager:
+        await send_spendbundle(manager, bundle)
+        before = manager.get_mempool_item(name)
+        assert before is not None
+
+        # A non-transaction peak at the fork height cannot change admission rules.
+        at_fork_height = create_test_block_record(height=fork_height)
+        await manager.new_peak(dataclasses.replace(at_fork_height, timestamp=None), [])
+        assert manager.mempool.total_mempool_cost() == before.cost
+        assert (await manager.pre_validate_spendbundle(bundle, name)).cost == before.cost
+        quote_cost = QUOTE_BYTES * constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
+        pre_fork_costs = {before.cost, before.cost + quote_cost}
+        assert manager.expected_advertised_costs(before.cost) == pre_fork_costs
+
+        await manager.new_peak(at_fork_height, [])
+        after = manager.get_mempool_item(name)
+        if limit_cost:
+            assert after is None
+            assert manager.mempool.total_mempool_cost() == 0
+            assert not manager.seen(name)
+            return
+
+        assert after is not None
+        expected = await manager.pre_validate_spendbundle(bundle, name)
+        assert after.cost == expected.cost != before.cost
+        assert after.fee_per_cost == before.fee / expected.cost != before.fee_per_cost
+        assert manager.mempool.total_mempool_cost() == after.cost
+        assert manager.expected_advertised_costs(after.cost) == {after.cost}
+
+        # Block validation reruns the first generator built on this peak with
+        # the fork flags and its declared cost as the budget.
+        generator = manager.create_block_generator2(at_fork_height.header_hash, 10.0)
+        assert generator is not None
+        generator_error, message, conditions = run_block_generator2(
+            bytes(generator.program),
+            generator.generator_refs,
+            generator.cost,
+            get_flags_for_height_and_constants(fork_height, constants),
+            generator.signature,
+            None,
+            constants,
+        )
+        assert generator_error is None, message
+        assert conditions is not None
+        assert conditions.cost == generator.cost
+
+        await manager.new_peak(create_test_block_record(height=TEST_HEIGHT), [])
+        restored = manager.get_mempool_item(name)
+        assert restored is not None
+        assert restored.cost == before.cost
+        assert restored.fee_per_cost == before.fee_per_cost
+        assert manager.mempool.total_mempool_cost() == before.cost
+        assert manager.expected_advertised_costs(restored.cost) == pre_fork_costs
 
 
 @pytest.mark.anyio
