@@ -134,7 +134,8 @@ async def make_pool_protocol_request(
                 method,
                 self._url_for_endpoint(pool_config, endpoint_name),
                 ssl=ssl_context_for_root(get_mozilla_ca_crt(), log=self.log),
-                **(
+                # ty can't map the strings to the kwargs so dict[str, Any] is invalid for some of the options
+                **(  # ty: ignore[invalid-argument-type]
                     # the POST and PUT requests always are not None
                     {"json": request.to_json_dict()}  # type: ignore[union-attr]
                     if method in {"POST", "PUT"}

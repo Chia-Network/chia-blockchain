@@ -250,15 +250,15 @@ class CoinStore:
                     return CoinRecord(coin, row[0], spent_index, row[2] != 0, row[6])
         return None
 
-    async def get_coin_records(self, names: Collection[bytes32]) -> list[CoinRecord]:
-        if len(names) == 0:
+    async def get_coin_records(self, coin_ids: Collection[bytes32]) -> list[CoinRecord]:
+        if len(coin_ids) == 0:
             return []
 
         coins: list[CoinRecord] = []
 
         async with self.db_wrapper.reader_no_transaction() as conn:
             cursors: list[Cursor] = []
-            for batch in to_batches(names, SQLITE_MAX_VARIABLE_NUMBER):
+            for batch in to_batches(coin_ids, SQLITE_MAX_VARIABLE_NUMBER):
                 names_db: tuple[Any, ...] = tuple(batch.entries)
                 cursors.append(
                     await conn.execute(

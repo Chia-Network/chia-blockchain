@@ -4,12 +4,6 @@
     "benchmarks/block_ref.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 45,
-        "endColumn": 55,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 101,
         "endColumn": 105,
         "lineCount": 1
@@ -190,128 +184,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 57,
         "endColumn": 92,
-        "lineCount": 1
-      }
-    ],
-    "chia/_tests/clvm/test_singletons.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 31,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 30,
-        "endColumn": 111,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 24,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 57,
-        "endColumn": 73,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 57,
-        "endColumn": 73,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 34,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 28,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 29,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 35,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 34,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "no-matching-overload",
-        "startColumn": 28,
-        "endColumn": 82,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 30,
-        "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 25,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 25,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 22,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 24,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 25,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 13,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 13,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 25,
-        "endColumn": 36,
         "lineCount": 1
       }
     ],
@@ -854,12 +726,6 @@
     "chia/_tests/core/full_node/ram_db.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 45,
-        "endColumn": 55,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 103,
         "endColumn": 119,
         "lineCount": 1
@@ -868,8 +734,26 @@
     "chia/_tests/core/full_node/stores/test_block_store.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 49,
+        "startColumn": 86,
+        "endColumn": 102,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 88,
+        "endColumn": 104,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 88,
+        "endColumn": 104,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 88,
+        "endColumn": 104,
         "lineCount": 1
       },
       {
@@ -880,8 +764,8 @@
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
+        "startColumn": 88,
+        "endColumn": 104,
         "lineCount": 1
       },
       {
@@ -892,8 +776,8 @@
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
+        "startColumn": 88,
+        "endColumn": 104,
         "lineCount": 1
       },
       {
@@ -904,20 +788,8 @@
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 88,
         "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 49,
         "lineCount": 1
       },
       {
@@ -928,92 +800,8 @@
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 88,
-        "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 88,
-        "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 88,
-        "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 88,
-        "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 88,
-        "endColumn": 104,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 49,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 86,
         "endColumn": 102,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 49,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 86,
-        "endColumn": 102,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 49,
         "lineCount": 1
       },
       {
@@ -1026,86 +814,14 @@
     "chia/_tests/core/full_node/stores/test_coin_store.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 48,
-        "endColumn": 58,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 93,
         "endColumn": 109,
         "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",
-        "startColumn": 48,
-        "endColumn": 58,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 93,
         "endColumn": 109,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 22,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
         "lineCount": 1
       }
     ],
@@ -1132,14 +848,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 8,
         "endColumn": 16,
-        "lineCount": 1
-      }
-    ],
-    "chia/_tests/core/full_node/stores/test_hint_store.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
         "lineCount": 1
       }
     ],
@@ -1948,24 +1656,12 @@
     "chia/_tests/core/test_db_conversion.py": [
       {
         "rule": "invalid-argument-type",
-        "startColumn": 41,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
         "startColumn": 96,
         "endColumn": 112,
         "lineCount": 1
       }
     ],
     "chia/_tests/core/test_db_validation.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 47,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 85,
@@ -3432,12 +3128,6 @@
       }
     ],
     "chia/_tests/util/blockchain.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 38,
-        "endColumn": 48,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 80,
@@ -5647,38 +5337,6 @@
         "lineCount": 1
       }
     ],
-    "chia/_tests/wallet/test_new_wallet_protocol.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 33,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 33,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 33,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 37,
-        "endColumn": 67,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 33,
-        "endColumn": 63,
-        "lineCount": 1
-      }
-    ],
     "chia/_tests/wallet/test_notifications.py": [
       {
         "rule": "invalid-argument-type",
@@ -7115,114 +6773,6 @@
     ],
     "chia/farmer/farmer.py": [
       {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
         "rule": "missing-union-attribute",
         "startColumn": 29,
         "endColumn": 49,
@@ -7295,14 +6845,6 @@
         "lineCount": 1
       }
     ],
-    "chia/full_node/coin_store.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 55,
-        "endColumn": 78,
-        "lineCount": 1
-      }
-    ],
     "chia/full_node/full_block_utils.py": [
       {
         "rule": "invalid-argument-type",
@@ -7340,12 +6882,6 @@
         "rule": "invalid-assignment",
         "startColumn": 56,
         "endColumn": 78,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 16,
-        "endColumn": 42,
         "lineCount": 1
       },
       {
@@ -8380,12 +7916,6 @@
       }
     ],
     "chia/simulator/full_node_simulator.py": [
-      {
-        "rule": "missing-type-argument",
-        "startColumn": 77,
-        "endColumn": 81,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 20,
@@ -9468,20 +8998,6 @@
         "rule": "unsound-return",
         "startColumn": 11,
         "endColumn": 28,
-        "lineCount": 1
-      }
-    ],
-    "chia/wallet/util/new_peak_queue.py": [
-      {
-        "rule": "missing-type-argument",
-        "startColumn": 36,
-        "endColumn": 57,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-type-argument",
-        "startColumn": 27,
-        "endColumn": 48,
         "lineCount": 1
       }
     ],
