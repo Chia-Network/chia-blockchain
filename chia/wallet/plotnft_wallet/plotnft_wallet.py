@@ -189,7 +189,7 @@ class PlotNFT2Wallet:
                     puzzle=P2Conditions(
                         conditions=[
                             AssertCoinAnnouncement(asserted_id=rewards_to_claim[0].coin.name(), asserted_msg=b"")
-                        ]
+                        ],
                     ),
                     solution=NilSolution(),
                 )

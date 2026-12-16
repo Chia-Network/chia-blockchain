@@ -1,15 +1,5 @@
 from __future__ import annotations
 
-__all__ = [
-    "PlotNFT",
-    "PlotNFTInnerPuzzle",
-    "PlotNFTLaunchResult",
-    "PoolConfig",
-    "PoolReward",
-    "RewardPuzzle",
-    "SingletonStruct",
-]
-
 import dataclasses
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -71,13 +61,6 @@ from chia.wallet.puzzles.singleton_drivers import (
     SingletonSolution,
     SingletonStruct,
 )
-
-
-# Back-compat alias used by wallet_rpc_api / older call sites
-class RewardPuzzle(P2SingletonPuzzle):
-    def puzzle_hash(self) -> bytes32:
-        return self.tree_hash
-
 
 CLAIM_POOL_REWARDS_DELEGATED_PUZZLE = load_clvm_maybe_recompile(
     "claim_pool_rewards_dpuz.clsp", package_or_requirement="chia.pools"

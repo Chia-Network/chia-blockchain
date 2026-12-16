@@ -1114,6 +1114,50 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
         )
 
 
+# This class is sort of unparadigmatic as an outer puzzle.
+# It lives somewhere between outer puzzle and inner puzzle, but the most convenient
+# way to present it in this wallet is as an outer puzzle.
+# This may lead to some peculiarities if use cases are to be expanded beyond simply using this
+# inside of a CAT.
+@dataclass(frozen=True)
+class RevocationOuterPuzzle:
+    def match(self, puzzle: UnknownPuzzle) -> PuzzleInfo | None:
+        revocation_layer_match = RevocationLayer.match(unknown_puzzle=puzzle)
+        if revocation_layer_match is None:
+            return None
+        constructor_dict: dict[str, Any] = {
+            "type": "revocation layer",
+            "hidden_puzzle_hash": "0x" + revocation_layer_match.hidden_puzzle.tree_hash.hex(),
+        }
+        return PuzzleInfo(constructor_dict)
+
+    def get_inner_puzzle(
+        self, constructor: PuzzleInfo, puzzle_reveal: UnknownPuzzle, solution: Program | None = None
+    ) -> Program | None:
+        if solution is None:
+            raise ValueError("Cannot get_inner_puzzle of revocation layer without solution")
+
+        return solution.at("rf")
+
+    def get_inner_solution(self, constructor: PuzzleInfo, solution: Program) -> Program | None:
+        return solution.at("rrf")
+
+    def asset_id(self, constructor: PuzzleInfo) -> bytes32 | None:
+        return bytes32(constructor["hidden_puzzle_hash"])
+
+    def construct(self, constructor: PuzzleInfo, inner_puzzle: Program) -> Program:
+        return RevocationLayer(
+            hidden_puzzle=UnknownPuzzle(known_tree_hash=constructor["hidden_puzzle_hash"]),
+            inner_puzzle=UnknownPuzzle(known_program=inner_puzzle),
+        ).program
+
+    def solve(self, constructor: PuzzleInfo, solver: Solver, inner_puzzle: Program, inner_solution: Program) -> Program:
+        return RevocationLayerSolution(  # deliberately no support for hidden puzzle spends
+            puzzle_reveal=UnknownPuzzle(known_program=inner_puzzle),
+            inner_solution=UnknownSolution(program=inner_solution),
+        ).program
+
+
 _T_Solution = TypeVar("_T_Solution", bound=Solution)
 
 
@@ -1158,47 +1202,3 @@ class MagicTPCondition(Condition, Generic[_T_Solution]):
             launcher_id=bytes32(launcher_id.as_atom()),
             tp_solution=None if tp_solution == Program.NIL else UnknownSolution(program=tp_solution),
         )
-
-
-# This class is sort of unparadigmatic as an outer puzzle.
-# It lives somewhere between outer puzzle and inner puzzle, but the most convenient
-# way to present it in this wallet is as an outer puzzle.
-# This may lead to some peculiarities if use cases are to be expanded beyond simply using this
-# inside of a CAT.
-@dataclass(frozen=True)
-class RevocationOuterPuzzle:
-    def match(self, puzzle: UnknownPuzzle) -> PuzzleInfo | None:
-        revocation_layer_match = RevocationLayer.match(unknown_puzzle=puzzle)
-        if revocation_layer_match is None:
-            return None
-        constructor_dict: dict[str, Any] = {
-            "type": "revocation layer",
-            "hidden_puzzle_hash": "0x" + revocation_layer_match.hidden_puzzle.tree_hash.hex(),
-        }
-        return PuzzleInfo(constructor_dict)
-
-    def get_inner_puzzle(
-        self, constructor: PuzzleInfo, puzzle_reveal: UnknownPuzzle, solution: Program | None = None
-    ) -> Program | None:
-        if solution is None:
-            raise ValueError("Cannot get_inner_puzzle of revocation layer without solution")
-
-        return solution.at("rf")
-
-    def get_inner_solution(self, constructor: PuzzleInfo, solution: Program) -> Program | None:
-        return solution.at("rrf")
-
-    def asset_id(self, constructor: PuzzleInfo) -> bytes32 | None:
-        return bytes32(constructor["hidden_puzzle_hash"])
-
-    def construct(self, constructor: PuzzleInfo, inner_puzzle: Program) -> Program:
-        return RevocationLayer(
-            hidden_puzzle=UnknownPuzzle(known_tree_hash=constructor["hidden_puzzle_hash"]),
-            inner_puzzle=UnknownPuzzle(known_program=inner_puzzle),
-        ).program
-
-    def solve(self, constructor: PuzzleInfo, solver: Solver, inner_puzzle: Program, inner_solution: Program) -> Program:
-        return RevocationLayerSolution(  # deliberately no support for hidden puzzle spends
-            puzzle_reveal=UnknownPuzzle(known_program=inner_puzzle),
-            inner_solution=UnknownSolution(program=inner_solution),
-        ).program
