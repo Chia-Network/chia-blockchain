@@ -1,25 +1,36 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from chia_rs import ConsensusConstants, FullBlock
+from chia_rs import BlockRecord, ConsensusConstants, FullBlock
 from chia_rs.sized_bytes import bytes32
-from chia_rs.sized_ints import uint32, uint64
+from chia_rs.sized_ints import uint8, uint32, uint64, uint128
 
 from chia._tests.conftest import ConsensusMode
+from chia._tests.util.blockchain_mock import BlockchainMock
+from chia._tests.weight_proof.test_weight_proof import (
+    _block_required_iters,
+    _height_dependent_compensation_constants,
+    _pre_sp_tx_height,
+    load_blocks_dont_validate,
+)
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
-from chia.timelord import iters_from_block as iters_from_block_module
+from chia.consensus.pot_iterations import calculate_ip_iters, is_overflow_block
+from chia.protocols import timelord_protocol
 from chia.timelord import timelord as timelord_module
-from chia.timelord.iters_from_block import iters_from_block
 from chia.timelord.timelord import Timelord
+from chia.timelord.timelord_api import TimelordAPI
 from chia.timelord.timelord_service import TimelordService
-from chia.timelord.types import Chain
+from chia.timelord.timelord_state import LastState
+from chia.timelord.types import Chain, IterationType
 from chia.types.blockchain_format.classgroup import ClassgroupElement
+from chia.types.blockchain_format.vdf import VDFInfo, VDFProof
 
 
 @pytest.mark.anyio
@@ -28,36 +39,205 @@ async def test_timelord_has_no_server(timelord_service: TimelordService) -> None
     assert timelord_server.webserver is None
 
 
+def _difficulty(block_records: dict[bytes32, BlockRecord], block: FullBlock) -> uint64:
+    return uint64(block_records[block.header_hash].weight - block_records[block.prev_header_hash].weight)
+
+
+def _new_peak_timelord(
+    block: FullBlock, block_records: dict[bytes32, BlockRecord]
+) -> timelord_protocol.NewPeakTimelord:
+    block_record = block_records[block.header_hash]
+    return timelord_protocol.NewPeakTimelord(
+        block.reward_chain_block,
+        _difficulty(block_records, block),
+        block_record.deficit,
+        block_record.sub_slot_iters,
+        None,
+        [],
+        uint128(0),
+        False,
+    )
+
+
+def _is_capped_v2_strength(block: FullBlock, constants: ConsensusConstants) -> bool:
+    proof_of_space = block.reward_chain_block.proof_of_space
+    return proof_of_space.version == 1 and proof_of_space.param().strength_v2 == constants.MIN_PLOT_STRENGTH
+
+
+@pytest.mark.anyio
 @pytest.mark.limit_consensus_modes(
     allowed=[ConsensusMode.HARD_FORK_3_0, ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
     reason="needs a fixture containing V2 proofs",
 )
-def test_iters_from_block_validates_v2_pospace_height_agnostically(
+async def test_peak_last_ip_ignores_filter_reduction_at_peak_height(
     default_400_blocks: list[FullBlock],
     blockchain_constants: ConsensusConstants,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    target_block = next(
-        block for block in default_400_blocks if block.reward_chain_block.proof_of_space.version == 1
-    ).reward_chain_block
-    captured_kwargs: dict[str, object] = {}
-
-    def capture_validate_pospace(*args: object, **kwargs: object) -> uint64:
-        captured_kwargs.update(kwargs)
-        return uint64(1)
-
-    monkeypatch.setattr(iters_from_block_module, "validate_pospace_and_get_required_iters", capture_validate_pospace)
-
-    iters_from_block(
-        blockchain_constants,
-        target_block,
-        blockchain_constants.SUB_SLOT_ITERS_STARTING,
-        blockchain_constants.DIFFICULTY_STARTING,
-        target_block.height,
-        uint32(0),
+    blocks = default_400_blocks
+    header_cache, height_to_hash, block_records, summaries = await load_blocks_dont_validate(
+        blocks, blockchain_constants
     )
+    blockchain = BlockchainMock(block_records, header_cache, height_to_hash, summaries)
+    peak = next(
+        block
+        for block in reversed(blocks)
+        if block.is_transaction_block() and _is_capped_v2_strength(block, blockchain_constants)
+    )
+    peak_record = block_records[peak.header_hash]
+    # The peak's pre-SP transaction block is before the reduction, so its compensation is unchanged.
+    constants = _height_dependent_compensation_constants(blockchain_constants, peak.height)
+    rcb = peak.reward_chain_block
+    exact_required_iters = _block_required_iters(
+        constants,
+        blockchain,
+        peak,
+        _difficulty(block_records, peak),
+        _pre_sp_tx_height(constants, blockchain, peak),
+    )
+    exact_ip_iters = calculate_ip_iters(
+        constants, peak_record.sub_slot_iters, rcb.signage_point_index, exact_required_iters
+    )
+    assert rcb.challenge_chain_ip_vdf.number_of_iterations == exact_ip_iters
+    required_iters_after_reduction = _block_required_iters(
+        constants, blockchain, peak, _difficulty(block_records, peak), peak.height
+    )
+    ip_iters_after_reduction = calculate_ip_iters(
+        constants, peak_record.sub_slot_iters, rcb.signage_point_index, required_iters_after_reduction
+    )
+    assert ip_iters_after_reduction != rcb.challenge_chain_ip_vdf.number_of_iterations
 
-    assert captured_kwargs["height_agnostic"] is True
+    last_state = LastState(constants)
+    last_state.set_state(_new_peak_timelord(peak, block_records))
+
+    assert last_state.get_last_ip() == exact_ip_iters
+
+
+@pytest.mark.anyio
+@pytest.mark.limit_consensus_modes(
+    allowed=[ConsensusMode.HARD_FORK_3_0_AFTER_PHASE_OUT],
+    reason="needs many V2 proofs; the mixed-mode fixture has too few blocks where the filter era changes ip_iters",
+)
+async def test_unfinished_block_infuses_at_validated_total_iters(
+    default_400_blocks: list[FullBlock],
+    blockchain_constants: ConsensusConstants,
+    tmp_path: Path,
+) -> None:
+    blocks = default_400_blocks
+    header_cache, height_to_hash, block_records, summaries = await load_blocks_dont_validate(
+        blocks, blockchain_constants
+    )
+    blockchain = BlockchainMock(block_records, header_cache, height_to_hash, summaries)
+    # Blocks where the old last-tx-height estimate gives other infusion iterations than consensus,
+    # keyed by the filter era of that estimate.
+    distinguishing: dict[str, list[uint32]] = {"earlier era": [], "later era": []}
+    for block in blocks:
+        if block.height <= 10 or len(block.finished_sub_slots) > 0:
+            continue
+        if not _is_capped_v2_strength(block, blockchain_constants):
+            continue
+        prev = blocks[block.height - 1]
+        pre_sp_tx_height = _pre_sp_tx_height(blockchain_constants, blockchain, block)
+        sub_slot_iters = block_records[block.header_hash].sub_slot_iters
+        difficulty = _difficulty(block_records, block)
+        if pre_sp_tx_height == 0 or sub_slot_iters != block_records[prev.header_hash].sub_slot_iters:
+            continue
+        # Put the filter reduction at the pre-SP transaction block, at the previous block (between the
+        # SP and the IP), and at the infusion height.
+        for reduction_height in sorted({pre_sp_tx_height, prev.height, block.height}):
+            constants = _height_dependent_compensation_constants(blockchain_constants, reduction_height)
+
+            def ip_iters_at(height: uint32, constants: ConsensusConstants = constants) -> uint64 | None:
+                required_iters = _block_required_iters(constants, blockchain, block, difficulty, height)
+                try:
+                    return calculate_ip_iters(
+                        constants, sub_slot_iters, block.reward_chain_block.signage_point_index, required_iters
+                    )
+                except ValueError:
+                    return None
+
+            exact_ip_iters = ip_iters_at(pre_sp_tx_height)
+            assert exact_ip_iters is not None
+
+            timelord = Timelord(tmp_path, _minimal_timelord_config(), constants)
+            timelord.iters_to_submit = {chain: [] for chain in Chain}
+            timelord.lock = asyncio.Lock()
+            timelord.last_state = LastState(constants)
+            timelord.last_state.set_state(_new_peak_timelord(prev, block_records))
+            last_ip = timelord.last_state.get_last_ip()
+            if exact_ip_iters <= last_ip:
+                continue
+            # The timelord used to estimate the pre-SP transaction height with its last transaction peak.
+            # With only the previous block as its peak, that was prev.height or 0.
+            old_tx_height_estimate = prev.height if prev.is_transaction_block() else uint32(0)
+            if ip_iters_at(old_tx_height_estimate) != exact_ip_iters:
+                era = "earlier era" if reduction_height <= pre_sp_tx_height else "later era"
+                distinguishing[era].append(block.height)
+
+            rc_challenge = timelord.last_state.get_challenge(Chain.REWARD_CHAIN)
+            assert rc_challenge is not None
+            timelord.last_state.reward_challenge_cache = [(rc_challenge, timelord.last_state.get_total_iters())]
+            sub_slot_start_total_iters = timelord.last_state.get_total_iters() - last_ip
+            # The full node validates total_iters with the pre-SP transaction height.
+            unfinished = timelord_protocol.NewUnfinishedBlockTimelord(
+                block.reward_chain_block.get_unfinished().replace(
+                    total_iters=uint128(sub_slot_start_total_iters + exact_ip_iters)
+                ),
+                difficulty,
+                sub_slot_iters,
+                block.foliage,
+                None,
+                rc_challenge,
+                None,
+            )
+            iteration = uint64(exact_ip_iters - last_ip)
+            context = f"block height {block.height}, reduction height {reduction_height}"
+            assert timelord._can_infuse_unfinished_block(unfinished) == iteration, context
+
+            timelord_api = TimelordAPI(timelord)
+            await timelord_api.new_unfinished_block_timelord(unfinished)
+
+            if is_overflow_block(constants, block.reward_chain_block.signage_point_index):
+                # Before the end of the sub-slot, overflow blocks are cached and scheduled later.
+                assert timelord.overflow_blocks == [unfinished], context
+                assert timelord.unfinished_blocks == [], context
+                timelord_api._schedule_unfinished_block(unfinished, iteration)
+            assert timelord.unfinished_blocks == [unfinished], context
+            assert timelord.iteration_to_proof_type == {iteration: IterationType.INFUSION_POINT}, context
+            assert timelord.iters_to_submit[Chain.CHALLENGE_CHAIN] == [iteration], context
+
+            chains = [Chain.CHALLENGE_CHAIN, Chain.REWARD_CHAIN]
+            if timelord.last_state.get_challenge(Chain.INFUSED_CHALLENGE_CHAIN) is not None:
+                chains.append(Chain.INFUSED_CHALLENGE_CHAIN)
+            timelord.proofs_finished = [
+                (
+                    chain,
+                    VDFInfo(rc_challenge, iteration, ClassgroupElement.get_default_element()),
+                    VDFProof(uint8(0), b"", False),
+                    timelord.num_resets,
+                )
+                for chain in chains
+            ]
+            server = MagicMock()
+            server.send_to_all = AsyncMock()
+            timelord._server = server
+
+            await timelord._check_for_new_ip(iteration)
+
+            server.send_to_all.assert_awaited_once()
+            infusion = timelord_protocol.NewInfusionPointVDF.from_bytes(server.send_to_all.await_args.args[0][0].data)
+            assert infusion.challenge_chain_ip_vdf.number_of_iterations == exact_ip_iters, context
+
+            # An infusion point at or after the end of the current sub-slot is not scheduled in it.
+            unfinished_next_sub_slot = dataclasses.replace(
+                unfinished,
+                reward_chain_block=unfinished.reward_chain_block.replace(
+                    total_iters=uint128(sub_slot_start_total_iters + sub_slot_iters)
+                ),
+            )
+            assert timelord.unfinished_block_ip_iters(unfinished_next_sub_slot) is None
+            assert timelord._can_infuse_unfinished_block(unfinished_next_sub_slot) is None
+
+    assert all(distinguishing.values()), f"no V2 block in the fixture distinguishes the filter eras: {distinguishing}"
 
 
 class _NullTransport(asyncio.Transport):

@@ -165,7 +165,7 @@ class SpendSim:
 
         async with DBWrapper2.managed(database=uri, uri=True, reader_count=1, db_version=2) as self.db_wrapper:
             self.coin_store = await CoinStore.create(self.db_wrapper)
-            self.hint_store = await HintStore.create(self.db_wrapper)
+            self.hint_store = await HintStore.create(self.coin_store)
             self.defaults = defaults
 
             async with MempoolManager.managed(
@@ -174,6 +174,7 @@ class SpendSim:
                 defaults,
                 InlineExecutor(),
                 validation_timeout=10,
+                minimum_block_fee_per_cost=uint64(0),
             ) as self.mempool_manager:
                 # Load the next data if there is any
                 async with self.db_wrapper.writer_maybe_transaction() as conn:

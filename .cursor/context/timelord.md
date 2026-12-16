@@ -13,7 +13,7 @@ Read this for timelord VDF scheduling, peak/unfinished-block selection, VDF-clie
 - `Timelord` owns local VDF scheduling state, VDF client connections, proof collection, compact-proof work queues, and metrics events. Its state is operational state, not canonical chain state.
 - `TimelordAPI` is the full-node protocol entry point. `new_peak_timelord`, `new_unfinished_block_timelord`, and `request_compact_proof_of_time` mutate `Timelord` state under `timelord.lock`; they trust the full node enough to schedule work, but the returned products are still checked by full-node consensus paths.
 - `LastState` is the timelord's executable chain view. It can represent the first sub-slot, a peak, or an end-of-sub-slot; all challenge selection, initial classgroup form selection, deficit behavior, SES inclusion, and reward-challenge history derive from this object.
-- `iters_from_block()` is the narrow bridge from unfinished/finished reward-chain block data to local SP/IP iteration targets. It calls consensus iteration helpers and PoS validation; exceptions or failed required-iters assertions mean the candidate is not schedulable.
+- Unfinished-block iteration targets come from validated block data, not from a local proof-of-space check. SP iterations come from `calculate_sp_iters()` and the SP index, overflow classification comes from `is_overflow_block()`, and IP iterations come from the unfinished block's validated `total_iters` (`Timelord.unfinished_block_ip_iters()`). The timelord does not know the pre-SP transaction height that V2 strength compensation needs, so it must not recompute required iterations. The API drops blocks with an out-of-range SP index before they reach the caches.
 - VDF clients are local subprocesses or external clients connected to the timelord TCP server. They are only accepted from configured IPs and capped while idle, but their returned proofs are still locally validated with `validate_vdf()` before broadcasting.
 - Full node remains the acceptance authority. `FullNodeAPI` ignores timelord messages while syncing, serializes IP/EOS handling through `timelord_lock`, reconstructs finished blocks from infusion VDFs, and calls normal block validation before accepting them.
 
@@ -34,7 +34,7 @@ The key reset operation is `_reset_chains()`. It stops existing chain clients af
 - `num_resets` labels proofs by generation. Proofs whose label does not match the current reset are intentionally ignored; removing or weakening this filter can mix old-challenge proofs into current-chain messages.
 - `iters_to_submit`, `iters_submitted`, `iteration_to_proof_type`, `iters_finished`, and `proofs_finished` must stay aligned. A submitted iteration is meaningful only with its chain set and proof type.
 - SP completion requires both challenge-chain and reward-chain proofs for the same iteration and current reset. The reward-chain VDF challenge must match `LastState.get_challenge(REWARD_CHAIN)` before broadcasting `NewSignagePointVDF`.
-- IP completion requires CC/RC proofs and sometimes ICC proof. The matching unfinished block is found by recomputing IP iterations against current state; then the timelord broadcasts `NewInfusionPointVDF` and, after early-height safeguards, may locally synthesize a new `NewPeakTimelord` to continue working without waiting for the full node.
+- IP completion requires CC/RC proofs and sometimes ICC proof. The matching unfinished block is found from its full-node-validated `total_iters` (`Timelord.unfinished_block_ip_iters()`), because V2 strength compensation depends on the pre-SP transaction height, which the timelord does not know; then the timelord broadcasts `NewInfusionPointVDF` and, after early-height safeguards, may locally synthesize a new `NewPeakTimelord` to continue working without waiting for the full node.
 - EOS completion requires the expected chain count for the end-of-slot iteration. It builds `EndOfSubSlotBundle`, handles optional ICC and sub-epoch-summary inclusion, broadcasts `NewEndOfSubSlotVDF`, updates `LastState`, moves viable overflow blocks into the active unfinished set, and resets chains.
 - `reward_challenge_cache` is bounded by the sub-slot block window and is used to decide whether an unfinished block's `rc_prev` is in the local chain window. It is not a general fork database.
 
@@ -49,7 +49,7 @@ Unfinished blocks are split into immediate `unfinished_blocks` and future `overf
 - Stale overflow blocks whose total iterations are already behind current total iterations are dropped so they cannot indefinitely block future peaks.
 - New epochs disallow overflow infusion, matching consensus expectations.
 
-The helper `overflow_sp_total_iters()` captures the core overflow invariant: an overflow block's signage point may live in the previous slot even though its infusion point is in the next slot.
+Core overflow invariant: an overflow block's signage point is in the sub-slot before the sub-slot of its infusion point. At an EOS, the API schedules a late overflow block only when its validated `total_iters` is in the sub-slot that this EOS starts; otherwise it stays in `overflow_blocks`.
 
 ## Full-Node Coupling
 
@@ -108,5 +108,5 @@ Both paths intentionally choose a random target VDF field first, then fall back 
 
 - Timelord service state and scheduling: `chia/timelord/timelord.py`, `chia/timelord/timelord_state.py`.
 - Full-node-facing API and RPC metrics: `chia/timelord/timelord_api.py`, `chia/timelord/timelord_rpc_api.py`.
-- Iteration derivation and VDF client launcher: `chia/timelord/iters_from_block.py`, `chia/timelord/timelord_launcher.py`.
+- VDF client launcher: `chia/timelord/timelord_launcher.py`.
 - Service startup and local types: `chia/timelord/start_timelord.py`, `chia/timelord/types.py`.

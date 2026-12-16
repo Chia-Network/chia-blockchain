@@ -18,7 +18,7 @@ from clvm_tools.binutils import assemble
 from chia.consensus.block_rewards import calculate_base_farmer_reward
 from chia.data_layer.data_layer_util import DLProof, VerifyProofResponse, dl_verify_proof
 from chia.data_layer.data_layer_wallet import Mirror
-from chia.pools.plotnft_drivers import PoolConfig, RewardPuzzle
+from chia.pools.plotnft_drivers import PoolConfig
 from chia.pools.pool_wallet import PoolWallet
 from chia.pools.pool_wallet_info import (
     FARMING_TO_POOL,
@@ -65,6 +65,7 @@ from chia.wallet.plotnft_wallet.plotnft_wallet import PlotNFT2Wallet
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.puzzles.clawback.metadata import AutoClaimSettings, ClawbackMetadata
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle
+from chia.wallet.puzzles.singleton_drivers import P2SingletonPuzzle
 from chia.wallet.remote_wallet.remote_wallet import RemoteWallet
 from chia.wallet.signer_protocol import SigningResponse
 from chia.wallet.trade_record import TradeRecord
@@ -90,6 +91,7 @@ from chia.wallet.wallet_coin_record import WalletCoinRecord, WalletCoinRecordMet
 from chia.wallet.wallet_coin_store import CoinRecordOrder, unspent_range
 from chia.wallet.wallet_info import WalletInfo
 from chia.wallet.wallet_node import WalletNode, get_wallet_db_path
+from chia.wallet.wallet_puzzle_store import PuzzleHashWindowTarget
 from chia.wallet.wallet_request_types import (
     Addition,
     AddKey,
@@ -1217,7 +1219,7 @@ class WalletRpcApi:
                         transaction=REPLACEABLE_TRANSACTION_RECORD,
                         total_fee=uint64(request.fee),
                         launcher_id=plotnft.launcher_id,
-                        p2_singleton_puzzle_hash=RewardPuzzle(singleton_id=plotnft.launcher_id).puzzle_hash(),
+                        p2_singleton_puzzle_hash=P2SingletonPuzzle(singleton_id=plotnft.launcher_id).tree_hash,
                         # irrelevant, will be replace in serialization
                         type=WalletType.PLOTNFT_2.name,
                         wallet_id=uint32(0),
@@ -1710,7 +1712,7 @@ class WalletRpcApi:
         # to preserve the current last used index, so we call create_more_puzzle_hashes with
         # mark_existing_as_used=False
         result = await self.service.wallet_state_manager.create_more_puzzle_hashes(
-            from_zero=False, mark_existing_as_used=False, up_to_index=request.index, num_additional_phs=0
+            target=PuzzleHashWindowTarget(total_generated=request.index, unused_after_maximum_used=0),
         )
         await result.commit(self.service.wallet_state_manager)
 

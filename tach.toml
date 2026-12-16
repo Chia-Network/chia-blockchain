@@ -302,6 +302,7 @@ depends_on = [
     { path = "chia.consensus", deprecated = false },
     { path = "chia.rpc", deprecated = false },
     { path = "chia.server", deprecated = false },
+    { path = "chia.ssl", deprecated = false },
 ]
 
 [[modules]]

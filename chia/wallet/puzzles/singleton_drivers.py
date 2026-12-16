@@ -21,7 +21,10 @@ from chia.wallet.conditions import (
     parse_conditions_non_consensus,
 )
 from chia.wallet.lineage_proof import LineageProof, LineageProofField
-from chia.wallet.puzzles.custody.custody_architecture import PuzzleWithRestrictions, PuzzleWithRestrictionsSolution
+from chia.wallet.puzzles.custody.custody_architecture import (
+    PuzzleWithRestrictions,
+    PuzzleWithRestrictionsSolution,
+)
 from chia.wallet.puzzles.custody.member_puzzles import SingletonMember, SingletonMemberSolution
 from chia.wallet.puzzles.puzzle_drivers import (
     DelegatedPuzzleAndSolution,
@@ -355,19 +358,7 @@ class P2SingletonPuzzle(PuzzleBase):
 
     @classmethod
     def match(cls, *, unknown_puzzle: UnknownPuzzle) -> Puzzle | None:
-        mips_match = PuzzleWithRestrictions.match(unknown_puzzle=unknown_puzzle)
-        if mips_match is None:
-            return None
-        assert isinstance(mips_match, PuzzleWithRestrictions)
-        if isinstance(mips_match.member, SingletonMember):
-            singleton_member_match: SingletonMember | None = mips_match.member
-        elif isinstance(mips_match.member, UnknownPuzzle):
-            singleton_member_match = SingletonMember.match(unknown_puzzle=mips_match.member)
-        else:
-            return None
-        if singleton_member_match is None:
-            return None
-        return cls(singleton_id=singleton_member_match.singleton_id)
+        raise NotImplementedError("P2SingletonPuzzle.match is not implemented at this time.")
 
 
 @dataclass(kw_only=True, frozen=True)

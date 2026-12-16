@@ -1010,6 +1010,7 @@ def _validate_sub_epoch_segments(
                 idx == 0,
                 sampled_seg_index == idx,
                 height,
+                _sub_epoch_last_block_height(constants, summaries, sub_epoch_n, height),
             )
             vdfs_to_validate.extend(vdf_list)
             if not valid_segment:
@@ -1032,6 +1033,7 @@ def _validate_segment(
     first_segment_in_se: bool,
     sampled: bool,
     height: uint32,
+    pre_sp_tx_height_bound: uint32,
 ) -> tuple[bool, int, int, int, list[tuple[VDFProof, ClassgroupElement, VDFInfo]]]:
     ip_iters, slot_iters, slots = 0, 0, 0
     after_challenge = False
@@ -1040,7 +1042,7 @@ def _validate_segment(
         if sampled and sub_slot_data.is_challenge():
             after_challenge = True
             required_iters = __validate_pospace(
-                constants, segment, idx, curr_difficulty, ses, first_segment_in_se, height
+                constants, segment, idx, curr_difficulty, ses, first_segment_in_se, height, pre_sp_tx_height_bound
             )
             if required_iters is None:
                 return False, uint64(0), uint64(0), uint64(0), []
@@ -1057,6 +1059,27 @@ def _validate_segment(
         slot_iters += curr_ssi
         slots += uint64(1)
     return True, ip_iters, slot_iters, slots, to_validate
+
+
+def _sub_epoch_last_block_height(
+    constants: ConsensusConstants,
+    summaries: list[SubEpochSummary],
+    sub_epoch_n: int,
+    peak_height: uint32,
+) -> uint32:
+    """
+    Returns an upper bound on the height of every block in sub-epoch sub_epoch_n, capped at the peak.
+    Sub-epoch k (k >= 1) starts at height k * SUB_EPOCH_BLOCKS + summaries[k].num_blocks_overflow. That
+    block includes summaries[k - 1]. Sub-epoch n therefore ends one block before sub-epoch n + 1 starts.
+    num_blocks_overflow comes from the peer. A larger value only raises this bound, and the peak caps it.
+    """
+    next_sub_epoch_n = sub_epoch_n + 1
+    if next_sub_epoch_n >= len(summaries):
+        return peak_height
+    next_sub_epoch_start = (
+        next_sub_epoch_n * constants.SUB_EPOCH_BLOCKS + summaries[next_sub_epoch_n].num_blocks_overflow
+    )
+    return uint32(min(peak_height, next_sub_epoch_start - 1))
 
 
 def _get_challenge_block_vdfs(
@@ -1392,17 +1415,16 @@ def _validate_pospace_recent_chain(
 
     challenge = challenge if not overflow else prev_challenge
     proof_of_space = block.reward_chain_block.proof_of_space
+    # V2 proofs skip the filter check here, but the pre-SP transaction height still selects
+    # the V2 strength compensation. Block validation uses the same height.
     height_agnostic = proof_of_space.param().strength_v2 is not None
-    if height_agnostic:
-        prev_tx_block_height = block.height
-    else:
-        prev_tx_block_height = pre_sp_tx_block_height(
-            constants=constants,
-            blocks=blocks,
-            prev_b_hash=block.prev_header_hash,
-            sp_index=block.reward_chain_block.signage_point_index,
-            finished_sub_slots=len(block.finished_sub_slots),
-        )
+    prev_tx_block_height = pre_sp_tx_block_height(
+        constants=constants,
+        blocks=blocks,
+        prev_b_hash=block.prev_header_hash,
+        sp_index=block.reward_chain_block.signage_point_index,
+        finished_sub_slots=len(block.finished_sub_slots),
+    )
     required_iters = validate_pospace_and_get_required_iters(
         constants,
         proof_of_space,
@@ -1428,6 +1450,7 @@ def __validate_pospace(
     ses: SubEpochSummary | None,
     first_in_sub_epoch: bool,
     height: uint32,
+    pre_sp_tx_height_bound: uint32,
 ) -> uint64 | None:
     if first_in_sub_epoch and segment.sub_epoch_n == 0 and idx == 0:
         cc_sub_slot_hash = constants.GENESIS_CHALLENGE
@@ -1454,9 +1477,11 @@ def __validate_pospace(
     # validate proof of space
     assert sub_slot_data.proof_of_space is not None
 
-    # when sampling blocks as part of weight proof validation, the previous
-    # transaction height is a conservative estimate, since we don't have direct
-    # access to it.
+    # Sampled blocks carry no pre-SP transaction height. With height_agnostic=True, that
+    # height only selects the V2 strength compensation era. The compensation never
+    # decreases as height increases, so an upper bound cannot make a valid proof
+    # require too many iterations. Samples from a sub-epoch that spans a filter
+    # reduction can get the larger compensation of the later era.
     required_iters = validate_pospace_and_get_required_iters(
         constants,
         sub_slot_data.proof_of_space,
@@ -1464,7 +1489,7 @@ def __validate_pospace(
         cc_sp_hash,
         height,
         curr_diff,
-        uint32(0),  # not used, since height_agnostic=True
+        pre_sp_tx_height_bound,
         height_agnostic=True,
     )
     if required_iters is None:

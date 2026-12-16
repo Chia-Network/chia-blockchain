@@ -24,24 +24,22 @@ from chia.harvester.harvester import Harvester
 from chia.harvester.harvester_api import HarvesterAPI
 from chia.plot_sync.delta import Delta
 from chia.plot_sync.receiver import Receiver, Sync, get_list_or_len
-from chia.plot_sync.sender import Sender, _convert_plot_info_list, _convert_plot_info_list2, _convert_plot_info_list3
+from chia.plot_sync.sender import Sender, _convert_plot_info_list, _convert_plot_info_list2
 from chia.plot_sync.util import ErrorCodes, State
 from chia.plotting.prover import V1Prover, V2Prover
 from chia.plotting.util import HarvestingMode, PlotInfo
 from chia.protocols.harvester_protocol import (
     Plot,
     Plot2,
-    Plot3,
     PlotSyncDone,
     PlotSyncIdentifier,
     PlotSyncPathList,
-    PlotSyncPlotList,
+    PlotSyncPlotList2,
     PlotSyncResponse,
     PlotSyncStart,
     RequestPlots,
     RespondPlots,
     RespondPlots2,
-    RespondPlots3,
 )
 from chia.protocols.outbound_message import NodeType
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
@@ -61,6 +59,8 @@ def assert_default_values(receiver: Receiver) -> None:
     assert receiver.duplicates() == []
     assert receiver.total_plot_size() == 0
     assert receiver.total_effective_plot_size() == 0
+    assert receiver.total_effective_plot_size_v1() == 0
+    assert receiver.total_effective_plot_size_v2() == 0
     assert receiver.harvesting_mode() is None
 
 
@@ -70,14 +70,14 @@ async def dummy_callback(_: bytes32, __: Delta) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("group_size", [1, 8])
-@pytest.mark.parametrize("version", ["0.0.37", "0.0.38", "0.0.39"])
+@pytest.mark.parametrize("version", ["0.0.37", "0.0.39"])
 async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: int, version: str) -> None:
     plot_infos: list[PlotInfo] = []
     for v2 in [False, True]:
         prover = Mock(spec=V2Prover if v2 else V1Prover)
         prover.get_filename.return_value = str(tmp_path / ("group.gplot" if v2 else "v1.plot"))
         prover.get_id.return_value = bytes32.zeros
-        prover.get_compression_level.return_value = uint8(0)
+        prover.get_compression_level.return_value = None if not v2 and version == "0.0.37" else uint8(0)
         if v2:
             prover.get_strength.return_value = uint8(3)
             prover.get_meta_group.return_value = uint8(5)
@@ -94,18 +94,13 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
     harvester.plot_manager.no_key_filenames = set()
     harvester.get_plots.side_effect = lambda: Harvester.get_plots(harvester)
     plots, _, _ = harvester.get_plots()
-    assert [plot["group_size"] for plot in plots] == [1, group_size]
+    assert [plot["group_size"] for plot in plots] == [None, group_size]
 
     peer = Mock(protocol_version=Version(version), connection_type=NodeType.FARMER)
     response = await HarvesterAPI(harvester).request_plots(RequestPlots(), peer)
-    inventory: RespondPlots | RespondPlots2 | RespondPlots3
-    synced_plots: Sequence[Plot | Plot2 | Plot3]
+    inventory: RespondPlots | RespondPlots2
+    synced_plots: Sequence[Plot | Plot2]
     if version == "0.0.39":
-        inventory = RespondPlots3.from_bytes(response.data)
-        synced_plots = _convert_plot_info_list3(plot_infos)
-        expected_response_type = ProtocolMessageTypes.respond_plots3
-        expected_sync_type = ProtocolMessageTypes.plot_sync_loaded3
-    elif version == "0.0.38":
         inventory = RespondPlots2.from_bytes(response.data)
         synced_plots = _convert_plot_info_list2(plot_infos)
         expected_response_type = ProtocolMessageTypes.respond_plots2
@@ -150,18 +145,32 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
         await process(PlotSyncPathList(plot_sync_identifier(sender._sync_id, uint64(message_id)), [], True))
     await receiver.sync_done(PlotSyncDone(plot_sync_identifier(sender._sync_id, uint64(6)), uint64(0)))
 
-    assert len(receiver.plots()) == 2
-    assert receiver.to_dict(True)["plots"] == 2
-    assert receiver.to_dict(True)["plot_count"] == 1 + (group_size if version == "0.0.39" else 1)
-    assert receiver.total_plot_size() == 200
+    expected_file_count = 2 if version == "0.0.39" else 1
+    assert len(receiver.plots()) == expected_file_count
+    assert receiver.to_dict(True)["plots"] == expected_file_count
+    expected_plot_count = 1 + group_size if version == "0.0.39" else 1
+    assert receiver.to_dict(True)["plot_count"] == expected_plot_count
+    assert receiver.total_plot_size() == 100 * expected_file_count
+    expected_effective_plot_size_v1: float = 0
+    expected_effective_plot_size_v2: float = 0
+    for plot in synced_plots:
+        plot_size = float(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
+        if isinstance(plot, Plot2) and plot.is_v2():
+            assert plot.group_size is not None
+            expected_effective_plot_size_v2 += plot_size * plot.group_size
+        else:
+            expected_effective_plot_size_v1 += plot_size * UI_ACTUAL_SPACE_CONSTANT_FACTOR
     assert receiver.total_effective_plot_size() == int(
-        UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(synced_plots[0].param(), DEFAULT_CONSTANTS)
-        + UI_ACTUAL_SPACE_CONSTANT_FACTOR
-        * _expected_plot_size(synced_plots[1].param(), DEFAULT_CONSTANTS)
-        * (group_size if version == "0.0.39" else 1)
+        expected_effective_plot_size_v1 + expected_effective_plot_size_v2
     )
+    assert receiver.total_effective_plot_size_v1() == int(expected_effective_plot_size_v1)
+    assert receiver.total_effective_plot_size_v2() == int(expected_effective_plot_size_v2)
+    if version == "0.0.37":
+        assert receiver.total_effective_plot_size_v2() == 0
     if version == "0.0.39":
-        assert [plot.group_size for plot in receiver.to_dict()["plots"]] == [1, group_size]
+        assert [plot.group_size for plot in receiver.to_dict()["plots"]] == [None, group_size]
+    else:
+        assert next(iter(receiver.plots().values())).compression_level == 0
 
 
 class SyncStepData:
@@ -203,10 +212,10 @@ def assert_error_response(plot_sync: Receiver, error_code: ErrorCodes) -> None:
     assert response.error.code == error_code.value
 
 
-def pre_function_validate(receiver: Receiver, data: list[Plot] | list[str], expected_state: State) -> None:
+def pre_function_validate(receiver: Receiver, data: list[Plot2] | list[str], expected_state: State) -> None:
     if expected_state == State.loaded:
         for plot_info in data:
-            assert type(plot_info) is Plot
+            assert type(plot_info) is Plot2
             assert plot_info.filename not in receiver.plots()
     elif expected_state == State.removed:
         for path in data:
@@ -222,10 +231,10 @@ def pre_function_validate(receiver: Receiver, data: list[Plot] | list[str], expe
             assert path not in receiver.duplicates()
 
 
-def post_function_validate(receiver: Receiver, data: list[Plot] | list[str], expected_state: State) -> None:
+def post_function_validate(receiver: Receiver, data: list[Plot2] | list[str], expected_state: State) -> None:
     if expected_state == State.loaded:
         for plot_info in data:
-            assert type(plot_info) is Plot
+            assert type(plot_info) is Plot2
             assert plot_info.filename in receiver._current_sync.delta.valid.additions
     elif expected_state == State.removed:
         for path in data:
@@ -246,7 +255,7 @@ async def run_sync_step(receiver: Receiver, sync_step: SyncStepData) -> None:
     assert receiver.current_sync().state == sync_step.state
     last_sync_time_before = receiver._last_sync.time_done
     # For the list types invoke the trigger function in batches
-    if sync_step.payload_type in {PlotSyncPlotList, PlotSyncPathList}:
+    if sync_step.payload_type in {PlotSyncPlotList2, PlotSyncPathList}:
         step_data, _ = sync_step.args
         assert len(step_data) == 10
         # Invoke batches of: 1, 2, 3, 4 items and validate the data against plot store before and after
@@ -282,16 +291,20 @@ def plot_sync_setup(seeded_random: random.Random) -> tuple[Receiver, list[SyncSt
     # Create example plot data
     path_list = [str(x) for x in range(40)]
     plot_info_list = [
-        Plot(
+        Plot2(
             filename=str(x),
-            size=uint8(0),
-            plot_id=bytes32.random(seeded_random),
+            size=uint8(32) if int(x) % 2 == 0 else None,
+            plot_id=bytes32.random(seeded_random) if int(x) % 2 == 0 else None,
             pool_contract_puzzle_hash=None,
             pool_public_key=None,
             plot_public_key=G1Element(),
             file_size=uint64(random.randint(0, 100)),
             time_modified=uint64(0),
-            compression_level=uint8(0),
+            compression_level=uint8(0) if int(x) % 2 == 0 else None,
+            group_plot_id=bytes32.random(seeded_random) if int(x) % 2 else None,
+            strength=uint8(3) if int(x) % 2 else None,
+            meta_group=uint8(0) if int(x) % 2 else None,
+            group_size=uint16(8) if int(x) % 2 else None,
         )
         for x in path_list
     ]
@@ -299,11 +312,26 @@ def plot_sync_setup(seeded_random: random.Random) -> tuple[Receiver, list[SyncSt
     # Manually add the plots we want to remove in tests
     receiver._plots = {plot_info.filename: plot_info for plot_info in plot_info_list[0:10]}
     receiver._total_plot_size = sum(plot.file_size for plot in receiver.plots().values())
-    # TODO: todo_v2_plots support v2 plots
     receiver._total_effective_plot_size = int(
+        sum(
+            (1 if plot.is_v2() else UI_ACTUAL_SPACE_CONSTANT_FACTOR)
+            * int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
+            * plot.plot_count()
+            for plot in receiver.plots().values()
+        )
+    )
+    receiver._total_effective_plot_size_v1 = int(
         sum(
             UI_ACTUAL_SPACE_CONSTANT_FACTOR * int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
             for plot in receiver.plots().values()
+            if not plot.is_v2()
+        )
+    )
+    receiver._total_effective_plot_size_v2 = int(
+        sum(
+            int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS)) * plot.plot_count()
+            for plot in receiver.plots().values()
+            if plot.is_v2()
         )
     )
     sync_steps: list[SyncStepData] = [
@@ -316,7 +344,7 @@ def plot_sync_setup(seeded_random: random.Random) -> tuple[Receiver, list[SyncSt
             uint32(len(plot_info_list)),
             uint8(HarvestingMode.CPU),
         ),
-        SyncStepData(State.loaded, receiver.process_loaded, PlotSyncPlotList, plot_info_list[10:20], True),
+        SyncStepData(State.loaded, receiver.process_loaded2, PlotSyncPlotList2, plot_info_list[10:20], True),
         SyncStepData(State.removed, receiver.process_removed, PlotSyncPathList, path_list[0:10], True),
         SyncStepData(State.invalid, receiver.process_invalid, PlotSyncPathList, path_list[20:30], True),
         SyncStepData(State.keys_missing, receiver.process_keys_missing, PlotSyncPathList, path_list[30:40], True),
@@ -385,10 +413,14 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
     assert get_list_or_len(plot_sync_dict_1["duplicates"], not counts_only) == 0
     assert plot_sync_dict_1["total_plot_size"] == sum(plot.file_size for plot in receiver.plots().values())
     assert plot_sync_dict_1["total_effective_plot_size"] == int(
-        sum(
-            UI_ACTUAL_SPACE_CONSTANT_FACTOR * int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
-            for plot in receiver.plots().values()
-        )
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+        + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_1["total_effective_plot_size_v1"] == int(
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_1["total_effective_plot_size_v2"] == int(
+        5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
     )
     assert plot_sync_dict_1["syncing"] is None
     assert plot_sync_dict_1["last_sync_time"] is None
@@ -426,7 +458,8 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
         assert sync_data == expected_sync_data
 
     plot_sync_dict_3 = receiver.to_dict(counts_only)
-    assert get_list_or_len(sync_steps[State.loaded].args[0], counts_only) == plot_sync_dict_3["plots"]
+    loaded_plots = sync_steps[State.loaded].args[0]
+    assert get_list_or_len(loaded_plots, counts_only) == plot_sync_dict_3["plots"]
     assert (
         get_list_or_len(sync_steps[State.invalid].args[0], counts_only) == plot_sync_dict_3["failed_to_open_filenames"]
     )
@@ -435,10 +468,14 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
 
     assert plot_sync_dict_3["total_plot_size"] == sum(plot.file_size for plot in receiver.plots().values())
     assert plot_sync_dict_3["total_effective_plot_size"] == int(
-        sum(
-            UI_ACTUAL_SPACE_CONSTANT_FACTOR * int(_expected_plot_size(plot.param(), DEFAULT_CONSTANTS))
-            for plot in receiver.plots().values()
-        )
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+        + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_3["total_effective_plot_size_v1"] == int(
+        5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
+    )
+    assert plot_sync_dict_3["total_effective_plot_size_v2"] == int(
+        5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
     )
     assert plot_sync_dict_3["last_sync_time"] > 0
     assert plot_sync_dict_3["syncing"] is None

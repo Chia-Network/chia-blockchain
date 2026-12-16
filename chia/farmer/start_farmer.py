@@ -23,6 +23,7 @@ from chia.util.chia_logging import initialize_service_logging
 from chia.util.config import apply_config_cli_overrides, load_config
 from chia.util.default_root import resolve_root_path
 from chia.util.keychain import Keychain
+from chia.util.service_groups import SOLVER_STARTS_WITH_FARMER
 from chia.util.task_timing import maybe_manage_task_instrumentation
 
 # See: https://bugs.python.org/issue29288
@@ -57,6 +58,8 @@ def create_farmer_service(
         rpc_info = (FarmerRpcApi, service_config["rpc_port"])
 
     connect_peers = get_unresolved_peer_infos(service_config, NodeType.FULL_NODE)
+    if SOLVER_STARTS_WITH_FARMER:
+        connect_peers |= get_unresolved_peer_infos(service_config, NodeType.SOLVER)
     if solver_peer is not None:
         connect_peers.add(solver_peer)
 

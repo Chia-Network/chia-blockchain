@@ -214,6 +214,16 @@ def create_all_ssl(
     )
 
 
+def create_node_ssl_if_missing(root_path: Path, node_name: str) -> None:
+    # Without the full private CA `create_all_ssl` would replace it and break
+    # the other services' certs, so only do this with the existing CA.
+    ca_dir = root_path / "config" / "ssl" / "ca"
+    if (ca_dir / "private_ca.crt").exists() and (ca_dir / "private_ca.key").exists():
+        create_all_ssl(
+            root_path=root_path, private_node_names=[node_name], public_node_names=[node_name], overwrite=False
+        )
+
+
 def generate_ssl_for_nodes(
     ssl_dir: Path,
     ca_crt: bytes,

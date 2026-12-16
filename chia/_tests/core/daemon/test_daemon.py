@@ -165,6 +165,10 @@ class Daemon:
     # Instance variables used by WebSocketServer.get_wallet_addresses()
     net_config: dict[str, Any] = field(default_factory=dict)
 
+    # Instance variables used by WebSocketServer.start_service() and
+    # WebSocketServer.stop_service().
+    root_path: Path = Path("unused_root")
+
     def get_command_mapping(self) -> dict[str, Any]:
         return {
             "get_routes": None,
@@ -196,6 +200,12 @@ class Daemon:
         return await WebSocketServer.get_keys_for_plotting(
             cast(WebSocketServer, self), websocket=WebSocketResponse(), request=request
         )
+
+    async def start_service(self, websocket: WebSocketResponse, request: dict[str, Any]) -> dict[str, Any]:
+        return await WebSocketServer.start_service(cast(WebSocketServer, self), websocket=websocket, request=request)
+
+    async def stop_service(self, websocket: WebSocketResponse, request: dict[str, Any]) -> dict[str, Any]:
+        return await WebSocketServer.stop_service(cast(WebSocketServer, self), websocket=websocket, request=request)
 
 
 test_key_data = KeyData.from_mnemonic(
@@ -2279,3 +2289,96 @@ async def test_non_text_message_logging(
         non_text_logs = [record for record in caplog.records if "Received non-text message" in record.message]
 
         assert len(non_text_logs) == 1, "Expected one 'Received non-text message' log entry"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "solver_starts_with_farmer, expected_services", [(True, {"chia_farmer", "chia_solver"}), (False, {"chia_farmer"})]
+)
+async def test_start_farmer_starts_solver(
+    monkeypatch: pytest.MonkeyPatch, solver_starts_with_farmer: bool, expected_services: set[str]
+) -> None:
+    """
+    Covers starting only the farmer to make sure the solver starts along with
+    it from 3.0 on and not before that.
+    """
+
+    def launch_service(root_path: Path, service_command: str) -> tuple[Service, Path]:
+        return Service(running=True), root_path / f"{service_command}.pid"
+
+    monkeypatch.setattr("chia.daemon.server.launch_service", launch_service)
+    monkeypatch.setattr("chia.daemon.server.SOLVER_STARTS_WITH_FARMER", solver_starts_with_farmer)
+    daemon = Daemon(services={}, connections={})
+    response = await daemon.start_service(websocket=WebSocketResponse(), request={"service": "chia_farmer"})
+    assert response == {"success": True, "service": "chia_farmer", "error": None}
+    assert set(daemon.services) == expected_services
+
+
+@pytest.mark.anyio
+async def test_start_farmer_reports_solver_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Covers the solver failing to start to make sure the farmer isn't started
+    without it and that its start is reported as failed.
+    """
+
+    launched: list[str] = []
+
+    def launch_service(root_path: Path, service_command: str) -> tuple[Service, Path]:
+        launched.append(service_command)
+        if service_command == "chia_solver":
+            raise OSError("solver executable missing")
+        return Service(running=True), root_path / f"{service_command}.pid"
+
+    monkeypatch.setattr("chia.daemon.server.launch_service", launch_service)
+    monkeypatch.setattr("chia.daemon.server.SOLVER_STARTS_WITH_FARMER", True)
+    daemon = Daemon(services={}, connections={})
+    response = await daemon.start_service(websocket=WebSocketResponse(), request={"service": "chia_farmer"})
+    assert response == {"success": False, "service": "chia_farmer", "error": "chia_solver failed to start"}
+    # The solver is started first and its failure keeps the farmer from starting
+    assert launched == ["chia_solver"]
+    assert daemon.services == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("solver_starts_with_farmer, expected_services", [(True, set()), (False, {"chia_solver"})])
+async def test_stop_farmer_stops_solver(
+    monkeypatch: pytest.MonkeyPatch, solver_starts_with_farmer: bool, expected_services: set[str]
+) -> None:
+    """
+    Covers stopping only the farmer to make sure the solver that came along
+    with it stops from 3.0 on and not before that.
+    """
+
+    async def kill_service(
+        root_path: Path, services: dict[str, list[Service]], service_name: str, delay_before_kill: int = 15
+    ) -> bool:
+        return services.pop(service_name, None) is not None
+
+    monkeypatch.setattr("chia.daemon.server.kill_service", kill_service)
+    monkeypatch.setattr("chia.daemon.server.SOLVER_STARTS_WITH_FARMER", solver_starts_with_farmer)
+    daemon = Daemon(
+        services={"chia_farmer": [Service(running=True)], "chia_solver": [Service(running=True)]}, connections={}
+    )
+    response = await daemon.stop_service(websocket=WebSocketResponse(), request={"service": "chia_farmer"})
+    assert response == {"success": True, "service_name": "chia_farmer"}
+    assert set(daemon.services) == expected_services
+
+
+@pytest.mark.anyio
+async def test_stop_farmer_not_launched_by_daemon_keeps_solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Covers stopping a farmer that was started outside the daemon to make sure
+    the solver it still relies on keeps running.
+    """
+
+    async def kill_service(
+        root_path: Path, services: dict[str, list[Service]], service_name: str, delay_before_kill: int = 15
+    ) -> bool:
+        return services.pop(service_name, None) is not None
+
+    monkeypatch.setattr("chia.daemon.server.kill_service", kill_service)
+    monkeypatch.setattr("chia.daemon.server.SOLVER_STARTS_WITH_FARMER", True)
+    daemon = Daemon(services={"chia_solver": [Service(running=True)]}, connections={"chia_farmer": [object()]})
+    response = await daemon.stop_service(websocket=WebSocketResponse(), request={"service": "chia_farmer"})
+    assert response == {"success": False, "service_name": "chia_farmer"}
+    assert set(daemon.services) == {"chia_solver"}

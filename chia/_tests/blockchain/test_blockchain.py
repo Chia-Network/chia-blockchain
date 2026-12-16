@@ -4838,6 +4838,8 @@ async def test_include_spends_same_as_parent(
         0,
         0,
         0,
+        0,
+        0,
     )
     # Now let's run the test
     coin_commitments_root = bytes32([1] * 32)

@@ -20,7 +20,7 @@ from chia.plotting.prover import PlotVersion, V1Prover, V2Prover, V2Quality
 from chia.plotting.util import PlotInfo, parse_plot_info
 from chia.protocols import harvester_protocol
 from chia.protocols.farmer_protocol import FarmingInfo
-from chia.protocols.harvester_protocol import PartialProofsData, Plot, Plot3, PlotSyncResponse
+from chia.protocols.harvester_protocol import PartialProofsData, Plot, Plot2, PlotSyncResponse
 from chia.protocols.outbound_message import Message, make_msg
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
 from chia.server.api_protocol import ApiMetadata
@@ -427,15 +427,22 @@ class HarvesterAPI:
         v2_awaitables = []
         passed = 0
         total = 0
+        total_v1_plots = 0
+        total_v2_plots = 0
         with self.harvester.plot_manager:
             self.harvester.log.debug("new_signage_point_harvester lock acquired")
             for try_plot_filename, try_plot_info in self.harvester.plot_manager.plots.items():
                 # Passes the plot filter (does not check sp filter yet though, since we have not reached sp)
                 # This is being executed at the beginning of the slot
                 total += 1
+                is_v2 = try_plot_info.prover.get_version() == PlotVersion.V2
+                if is_v2:
+                    total_v2_plots += 1
+                else:
+                    total_v1_plots += 1
                 if not self._plot_passes_filter(try_plot_info, new_challenge):
                     continue
-                if try_plot_info.prover.get_version() == PlotVersion.V2:
+                if is_v2:
                     # before hard fork activation, we can't farm v2 plots
                     constants = self.harvester.constants
                     if new_challenge.last_tx_height < constants.HARD_FORK2_HEIGHT:
@@ -496,10 +503,10 @@ class HarvesterAPI:
         await peer.send_message(pass_msg)
 
         self.harvester.log.info(
-            f"challenge_hash: {new_challenge.challenge_hash.hex()[:10]} ..."
-            f"{len(awaitables) + len(v2_awaitables)} plots were eligible for farming challenge"
-            f"Found {total_proofs_found} V1 proofs and {total_v2_partial_proofs_found} V2 qualities."
-            f" Time: {time_taken:.5f} s. Total {self.harvester.plot_manager.plot_count()} plots"
+            f"{len(awaitables) + len(v2_awaitables)} plots were eligible for farming"
+            f" challenge_hash: {new_challenge.challenge_hash.hex()[:10]}..."
+            f" Found {total_proofs_found} V1 proofs and {total_v2_partial_proofs_found} V2 qualities."
+            f" Time: {time_taken:.5f} s. Total {total_v1_plots} V1 and {total_v2_plots} V2 plots"
         )
         self.harvester.state_changed(
             "farming_info",
@@ -572,37 +579,37 @@ class HarvesterAPI:
     @metadata.request(peer_required=True)
     async def request_plots(self, _: harvester_protocol.RequestPlots, peer: WSChiaConnection) -> Message:
         plots, failed_to_open_filenames, no_key_filenames = self.harvester.get_plots()
-        if harvester_protocol.supports_new_plot_serialization(peer.protocol_version):
-            plots_response3: list[Plot3] = []
+        if harvester_protocol.supports_plot_groups(peer.protocol_version):
+            plots_response2: list[Plot2] = []
             for plot in plots:
-                plots_response3.append(
-                    Plot3(
-                        plot["filename"],
-                        plot["size"],
-                        plot["plot_id"],
-                        plot["pool_public_key"],
-                        plot["pool_contract_puzzle_hash"],
-                        plot["plot_public_key"],
-                        plot["file_size"],
-                        plot["time_modified"],
-                        plot["compression_level"],
-                        plot["plot_index"],
-                        plot["meta_group"],
-                        plot["group_size"],
+                plots_response2.append(
+                    Plot2(
+                        filename=plot["filename"],
+                        size=plot["size"],
+                        plot_id=plot["plot_id"],
+                        pool_public_key=plot["pool_public_key"],
+                        pool_contract_puzzle_hash=plot["pool_contract_puzzle_hash"],
+                        plot_public_key=plot["plot_public_key"],
+                        file_size=plot["file_size"],
+                        time_modified=plot["time_modified"],
+                        compression_level=plot["compression_level"],
+                        meta_group=plot["meta_group"],
+                        group_plot_id=plot["group_plot_id"],
+                        strength=plot["strength"],
+                        group_size=plot["group_size"],
                     )
                 )
-            if harvester_protocol.supports_plot_groups(peer.protocol_version):
-                response3 = harvester_protocol.RespondPlots3(
-                    plots_response3, failed_to_open_filenames, no_key_filenames
-                )
-                return make_msg(ProtocolMessageTypes.respond_plots3, response3)
-            response2 = harvester_protocol.RespondPlots2(
-                [plot.to_plot2() for plot in plots_response3], failed_to_open_filenames, no_key_filenames
-            )
+            response2 = harvester_protocol.RespondPlots2(plots_response2, failed_to_open_filenames, no_key_filenames)
             return make_msg(ProtocolMessageTypes.respond_plots2, response2)
+
+        if not harvester_protocol.supports_legacy_plot_serialization(peer.protocol_version):
+            raise ValueError(f"Unsupported farmer protocol version: {peer.protocol_version}")
 
         plots_response: list[Plot] = []
         for plot in plots:
+            # The 0.0.37 Plot schema cannot describe V2 plot groups.
+            if plot["strength"] is not None:
+                continue
             plots_response.append(
                 Plot(
                     plot["filename"],

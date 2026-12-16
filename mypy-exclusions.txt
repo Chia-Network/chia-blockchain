@@ -7,12 +7,10 @@ chia.plotters.plotters_util
 chia.plotting.manager
 chia.plotting.util
 chia.rpc.rpc_client
-chia.simulator.full_node_simulator
 chia.simulator.keyring
 chia.simulator.wallet_tools
 chia.ssl.create_ssl
 chia.types.blockchain_format.program
-chia.wallet.util.new_peak_queue
 chia._tests.clvm.test_puzzles
 chia._tests.clvm.test_spend_sim
 chia._tests.conftest

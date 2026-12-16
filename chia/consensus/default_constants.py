@@ -122,6 +122,27 @@ def update_testnet_overrides(network_id: str, overrides: dict[str, Any]) -> None
             overrides["SOFT_FORK8_HEIGHT"] = 3755000
         if "SOFT_FORK9_HEIGHT" not in overrides:
             overrides["SOFT_FORK9_HEIGHT"] = 3924000
+    if network_id == "testnet11":
+        overrides.setdefault("FILTER_WINDOW_SIZE", 16)
+        overrides.setdefault("HARD_FORK2_HEIGHT", 5_086_000)
+        overrides.setdefault("MAX_EFFECTIVE_PLOT_FILTER_BITS", 13)
+        overrides.setdefault("MAX_PLOT_STRENGTH", 17)
+        overrides.setdefault("NUMBER_ZERO_BITS_PLOT_FILTER_V2", 8)
+        overrides.setdefault(
+            "PLOT_FILTER_V2_RELATIVE_HEIGHT",
+            [
+                5_000_000,
+                4_000_000,
+                3_000_000,
+                2_000_000,
+                1_000_000,
+                18432,
+                13824,
+                9216,
+                4608,
+            ],
+        )
+        overrides.setdefault("PLOT_V1_PHASE_OUT_EPOCH_BITS", 5)
     if network_id == "testneta":
         if "HARD_FORK_HEIGHT" not in overrides:
             overrides["HARD_FORK_HEIGHT"] = 3693395

@@ -2,11 +2,29 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable, KeysView
 
+from packaging.version import Version
+
+from chia import __version__
+
+
+# The solver starts with the farmer from 3.0 on and 2.x releases cut from main
+# don't have the solver autostart.
+def solver_starts_with_farmer(version: str) -> bool:
+    try:
+        return Version(version).major >= 3
+    except Exception:
+        return False
+
+
+SOLVER_STARTS_WITH_FARMER = solver_starts_with_farmer(__version__)
+SOLVER_SERVICE = ["chia_solver"] if SOLVER_STARTS_WITH_FARMER else []
+
 SERVICES_FOR_GROUP: dict[str, list[str]] = {
     "all": [
         "chia_harvester",
         "chia_timelord_launcher",
         "chia_timelord",
+        *SOLVER_SERVICE,
         "chia_farmer",
         "chia_full_node",
         "chia_wallet",
@@ -19,8 +37,8 @@ SERVICES_FOR_GROUP: dict[str, list[str]] = {
     "data_layer_http": ["chia_data_layer_http"],
     "node": ["chia_full_node"],
     "harvester": ["chia_harvester"],
-    "farmer": ["chia_harvester", "chia_farmer", "chia_full_node", "chia_wallet"],
-    "farmer-no-wallet": ["chia_harvester", "chia_farmer", "chia_full_node"],
+    "farmer": ["chia_harvester", *SOLVER_SERVICE, "chia_farmer", "chia_full_node", "chia_wallet"],
+    "farmer-no-wallet": ["chia_harvester", *SOLVER_SERVICE, "chia_farmer", "chia_full_node"],
     "farmer-only": ["chia_farmer"],
     "timelord": ["chia_timelord_launcher", "chia_timelord", "chia_full_node"],
     "timelord-only": ["chia_timelord"],
@@ -31,6 +49,7 @@ SERVICES_FOR_GROUP: dict[str, list[str]] = {
     "crawler": ["chia_crawler"],
     "seeder": ["chia_crawler", "chia_seeder"],
     "seeder-only": ["chia_seeder"],
+    "solver": ["chia_solver"],
 }
 
 
