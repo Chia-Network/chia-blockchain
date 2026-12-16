@@ -1354,6 +1354,13 @@ class WalletNode:
             # dont disconnect from peer, this might be a reorg
             return
 
+        # Seed the per-peer cache with the peak header we just fetched and checked against new_peak.
+        # The anchored timestamp lookup below then starts from this block instead of re-requesting the
+        # same height through RequestBlockHeaders. That range request only serves blocks the peer has
+        # already committed to its DB as in_main_chain, which can briefly lag the peak it just announced,
+        # and an anchored miss treats the peer as not synced (disconnect + ban).
+        self.get_cache_for_peer(peer).add_to_blocks(new_peak_hb)
+
         trusted: bool = self.is_trusted(peer)
         latest_timestamp = await self.get_timestamp_for_height_from_peer(
             new_peak_hb.height, peer, new_peak_hb.header_hash

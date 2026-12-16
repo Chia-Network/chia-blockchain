@@ -876,6 +876,8 @@ async def test_new_peak_wallet_anchors_timestamp_lookup_to_peak_hash(
                         header_hash=peak_hash,
                         weight=uint128(100),
                         height=uint32(100),
+                        is_transaction_block=False,
+                        foliage_transaction_block=None,
                     )
                 ),
             )
@@ -902,6 +904,71 @@ async def test_new_peak_wallet_anchors_timestamp_lookup_to_peak_hash(
     assert timestamp_mock.await_args.args[2] == peak_hash  # pragma: no cover
     assert peer.closed  # pragma: no cover
     assert peer.close_time == 120  # pragma: no cover
+
+
+@pytest.mark.anyio
+async def test_new_peak_wallet_uses_fetched_peak_header_for_timestamp(
+    root_path_populated_with_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A peer can serve its just-announced peak via RequestBlockHeader (in-memory height map) before
+    # RequestBlockHeaders (DB rows with in_main_chain=1) can. The timestamp lookup must reuse the header
+    # new_peak_wallet already fetched, rather than re-requesting it and dropping a synced peer on a miss.
+    config = load_config(root_path_populated_with_config, "config.yaml", "wallet")
+    wallet_node = WalletNode(config, root_path_populated_with_config, test_constants)
+    peak_hash = bytes32(b"\x01" * 32)
+    peak_timestamp = uint64(int(time.time()))
+
+    class Blockchain:
+        async def get_peak_block(self) -> None:
+            return None
+
+    class Peer:
+        closed = False
+        peer_node_id = bytes32(b"\x02" * 32)
+
+        async def call_api(self, api: object, request: object) -> wallet_protocol.RespondBlockHeader:
+            return cast(
+                wallet_protocol.RespondBlockHeader,
+                types.SimpleNamespace(
+                    header_block=types.SimpleNamespace(
+                        header_hash=peak_hash,
+                        weight=uint128(100),
+                        height=uint32(100),
+                        is_transaction_block=True,
+                        foliage_transaction_block=types.SimpleNamespace(timestamp=peak_timestamp),
+                    )
+                ),
+            )
+
+        async def close(self, ban_time: int) -> None:
+            self.closed = True
+
+        def get_peer_info(self) -> str:
+            return "peer"
+
+    requested_ranges: list[tuple[int, int]] = []
+
+    async def lagging_range_request(
+        peer: WSChiaConnection, start_height: uint32, end_height: uint32
+    ) -> list[object] | None:
+        requested_ranges.append((int(start_height), int(end_height)))
+        return None
+
+    wallet_node._wallet_state_manager = cast(Any, types.SimpleNamespace(blockchain=Blockchain()))
+    monkeypatch.setattr("chia.wallet.wallet_node.request_header_blocks", lagging_range_request)
+    monkeypatch.setattr(wallet_node, "is_trusted", lambda peer: False)
+    untrusted_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr(wallet_node, "new_peak_from_untrusted", untrusted_mock)
+
+    peer = Peer()
+    await wallet_node.new_peak_wallet(
+        wallet_protocol.NewPeakWallet(peak_hash, uint32(100), uint128(100), uint32(99)),
+        cast(WSChiaConnection, peer),
+    )
+
+    assert requested_ranges == []
+    assert not peer.closed
+    untrusted_mock.assert_awaited_once()
 
 
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
