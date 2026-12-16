@@ -224,6 +224,7 @@ async def test_unfinished_block_infuses_at_validated_total_iters(
             await timelord._check_for_new_ip(iteration)
 
             server.send_to_all.assert_awaited_once()
+            assert server.send_to_all.await_args is not None
             infusion = timelord_protocol.NewInfusionPointVDF.from_bytes(server.send_to_all.await_args.args[0][0].data)
             assert infusion.challenge_chain_ip_vdf.number_of_iterations == exact_ip_iters, context
 

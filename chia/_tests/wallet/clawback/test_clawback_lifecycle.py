@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from chia_rs import AugSchemeMPL, CoinSpend, G1Element, G2Element, PrivateKey
 from chia_rs.sized_bytes import bytes32
-from chia_rs.sized_ints import uint64
+from chia_rs.sized_ints import uint16, uint64
 
 from chia._tests.clvm.benchmark_costs import cost_of_spend_bundle
 from chia._tests.clvm.test_puzzles import public_key_for_index, secret_exponent_for_index
@@ -309,7 +309,7 @@ def test_match_clawback_puzzle_only_matches_described_coin() -> None:
             [
                 ConditionOpcode.REMARK,
                 RemarkDataType.CLAWBACK,
-                bytes(VersionedBlob(ClawbackVersion.V1.value, bytes(metadata))),
+                bytes(VersionedBlob(uint16(ClawbackVersion.V1.value), bytes(metadata))),
             ],
         ]
     )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from chia_rs.sized_ints import uint32, uint64
+from chia_rs.sized_ints import uint16, uint32, uint64
 
 from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
 from chia.types.blockchain_format.program import Program
@@ -33,7 +33,7 @@ async def test_clawback_metadata_only_applies_to_matching_output(wallet_environm
     other_ph = create_merkle_puzzle(uint64(10), sender_ph, recipient_ph).get_tree_hash()
     metadata = ClawbackMetadata(uint64(3600), sender_ph, recipient_ph)
     remark = Remark(
-        Program.to([RemarkDataType.CLAWBACK, bytes(VersionedBlob(ClawbackVersion.V1.value, bytes(metadata)))])
+        Program.to([RemarkDataType.CLAWBACK, bytes(VersionedBlob(uint16(ClawbackVersion.V1.value), bytes(metadata)))])
     )
 
     async with sender.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as scope:
