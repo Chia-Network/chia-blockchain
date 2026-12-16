@@ -2249,7 +2249,7 @@ class FullNode:
 
     def _check_received_generator_size(self, block: FullBlock | UnfinishedBlock) -> None:
         generator = block.transactions_generator_buffer
-        if block.version != 1 or generator is None or not generator_exceeds_size_limit(len(generator), self.constants):
+        if generator is None or not generator_exceeds_size_limit(len(generator), self.constants):
             return
 
         blockchain = self.blockchain

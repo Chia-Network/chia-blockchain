@@ -301,8 +301,7 @@ async def pre_validate_block(
     )
     generator = block.transactions_generator_buffer
     if (
-        block.version == 1
-        and generator is not None
+        generator is not None
         and generator_exceeds_size_limit(len(generator), constants)
         and get_flags_for_height_and_constants(prev_tx_height, constants) & INTERNED_SPEND_LIST
     ):
