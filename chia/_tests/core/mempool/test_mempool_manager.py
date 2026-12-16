@@ -3901,3 +3901,77 @@ async def test_multiple_ff_same_sb(melt: bool) -> None:
         assert status == MempoolInclusionStatus.FAILED
         assert error == Err.INVALID_SPEND_BUNDLE
         assert_sb_not_in_pool(mempool_manager, sb)
+
+
+@pytest.mark.anyio
+async def test_max_block_clvm_cost_follows_hard_fork2() -> None:
+    hf2_height = uint32(10)
+    constants = DEFAULT_CONSTANTS.replace(HARD_FORK2_HEIGHT=hf2_height)
+    legacy_cost = uint64(constants.MAX_BLOCK_COST_CLVM - TEST_BLOCK_OVERHEAD)
+    full_cost = constants.MAX_BLOCK_COST_CLVM
+
+    def assert_max_block_cost(mempool_manager: MempoolManager, expected: uint64) -> None:
+        assert mempool_manager.max_block_clvm_cost == expected
+        assert mempool_manager.mempool.mempool_info.max_block_clvm_cost == expected
+        assert mempool_manager.max_tx_clvm_cost == constants.MAX_BLOCK_COST_CLVM // 2
+        # the fee estimator sees the mempool info as of the last item change
+        fee_info = mempool_manager.mempool.fee_estimator.get_mempool_info()
+        assert fee_info.mempool_info.max_block_clvm_cost == expected
+
+    async with instantiate_mempool_manager(
+        get_coin_records_for_test_coins,
+        block_height=uint32(hf2_height - 5),
+        constants=constants,
+        minimum_block_fee_per_cost=uint64(0),
+    ) as mempool_manager:
+        sb = await make_and_send_spendbundle(mempool_manager, TEST_COIN)
+        assert_max_block_cost(mempool_manager, legacy_cost)
+
+        # a block on top of a peak below the activation height is still a
+        # pre-hard-fork block
+        await mempool_manager.new_peak(create_test_block_record(height=uint32(hf2_height - 1)), None)
+        assert_max_block_cost(mempool_manager, legacy_cost)
+        assert_sb_in_pool(mempool_manager, sb)
+
+        # activation, on the fast path
+        await mempool_manager.new_peak(create_test_block_record(height=hf2_height), [])
+        assert mempool_manager.max_block_clvm_cost == full_cost
+        assert mempool_manager.mempool.mempool_info.max_block_clvm_cost == full_cost
+        assert_sb_in_pool(mempool_manager, sb)
+        sb2 = await make_and_send_spendbundle(mempool_manager, TEST_COIN2)
+        assert_max_block_cost(mempool_manager, full_cost)
+
+        # a reorg back below the activation height restores the legacy limit
+        # and keeps the items, on the slow path
+        await mempool_manager.new_peak(create_test_block_record(height=uint32(hf2_height - 2)), None)
+        assert_max_block_cost(mempool_manager, legacy_cost)
+        assert_sb_in_pool(mempool_manager, sb)
+        assert_sb_in_pool(mempool_manager, sb2)
+
+        # and activating again on the slow path
+        await mempool_manager.new_peak(create_test_block_record(height=uint32(hf2_height + 1)), None)
+        assert_max_block_cost(mempool_manager, full_cost)
+        assert_sb_in_pool(mempool_manager, sb)
+        assert_sb_in_pool(mempool_manager, sb2)
+
+
+@pytest.mark.parametrize("hf2_height", [0, 10])
+def test_max_block_clvm_cost_for_height(hf2_height: int) -> None:
+    constants = DEFAULT_CONSTANTS.replace(HARD_FORK2_HEIGHT=uint32(hf2_height))
+    mempool_manager = MempoolManager(
+        zero_calls_get_coin_records,
+        zero_calls_get_unspent_lineage_info_for_puzzle_hash,
+        constants,
+        InlineExecutor(),
+        validation_timeout=10,
+        minimum_block_fee_per_cost=uint64(0),
+    )
+    with mempool_manager:
+        legacy_cost = constants.MAX_BLOCK_COST_CLVM - TEST_BLOCK_OVERHEAD
+        for height in range(hf2_height + 3):
+            expected = legacy_cost if height < hf2_height else constants.MAX_BLOCK_COST_CLVM
+            assert mempool_manager.max_block_clvm_cost_for_height(uint32(height)) == expected
+        # before the first peak, the mempool uses the limit at height 0
+        initial_cost = mempool_manager.max_block_clvm_cost_for_height(uint32(0))
+        assert mempool_manager.max_block_clvm_cost == initial_cost
+        assert mempool_manager.mempool.mempool_info.max_block_clvm_cost == initial_cost
