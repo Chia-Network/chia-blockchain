@@ -11,7 +11,6 @@ from chia_rs import CoinRecord, CoinState
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia.full_node.coin_store import CoinStore
 from chia.full_node.explorer_store_protocol import ExplorerStoreProtocol
 from chia.types.blockchain_format.coin import Coin
 from chia.types.mempool_item import UnspentLineageInfo
@@ -25,30 +24,24 @@ log = logging.getLogger(__name__)
 @dataclasses.dataclass
 class HintStore:
     """
-    The SQLite explorer store: hints, plus the explorer coin queries, which
-    read the coin_record table of the CoinStore database it shares.
+    The SQLite explorer store reads coin records and manages hints.
     """
 
     if TYPE_CHECKING:
         _protocol_check: ClassVar[ExplorerStoreProtocol] = cast("HintStore", None)
 
-    coin_store: CoinStore
+    db_wrapper: DBWrapper2
     # Fall back to the `coin_puzzle_hash` index if the ff unspent index
     # does not exist.
     _unspent_lineage_for_ph_idx: str = "coin_puzzle_hash"
     _has_coin_parent_index: bool = False
 
-    @property
-    def db_wrapper(self) -> DBWrapper2:
-        return self.coin_store.db_wrapper
-
     @classmethod
-    async def create(cls, coin_store: CoinStore) -> HintStore:
-        db_wrapper = coin_store.db_wrapper
+    async def create(cls, db_wrapper: DBWrapper2) -> HintStore:
         if db_wrapper.db_version != 2:
             raise RuntimeError(f"HintStore does not support database schema v{db_wrapper.db_version}")
 
-        self = HintStore(coin_store)
+        self = HintStore(db_wrapper)
 
         async with self.db_wrapper.writer_maybe_transaction() as conn:
             log.info("DB: Creating hint store tables and indexes.")
