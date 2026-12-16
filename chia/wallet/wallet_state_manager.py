@@ -1010,7 +1010,7 @@ class WalletStateManager:
         is_vc = VerifiedCredential.is_vc(unknown_puzzle=uncurried)
         if is_vc:
             vc = VerifiedCredential.get_next_from_coin_spend(coin_spend)
-            return await VCWallet.identify(self, vc), vc  # type: ignore[return-value]
+            return await VCWallet.identify(self, vc), vc  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
 
         # Check if the coin is a PlotNFT
         if uncurried.mod == SingletonStruct.singleton_puzzles.singleton_mod:

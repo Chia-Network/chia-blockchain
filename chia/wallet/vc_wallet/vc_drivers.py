@@ -916,7 +916,7 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
                     hidden_puzzle=UnknownPuzzle(known_tree_hash=STANDARD_BRICK_PUZZLE_HASH),
                     inner_puzzle=UnknownPuzzle(
                         known_tree_hash=bytes32(
-                            UnknownPuzzle(known_program=metadata_layer.curried_args[4]).curried_args[2].as_atom()  # type: ignore[index]
+                            UnknownPuzzle(known_program=metadata_layer.curried_args[4]).curried_args[2].as_atom()  # type: ignore[index]  # ty: ignore[not-subscriptable]
                         )
                     ),
                 ).tree_hash,
@@ -965,7 +965,7 @@ class VerifiedCredential(Singleton[VerifiedCredentialInnerPuzzle[_T_VCPuzzle]], 
             ),
         )
 
-    def standard_magic_condition(self) -> MagicTPCondition[None]:  # type: ignore[type-var]
+    def standard_magic_condition(self) -> MagicTPCondition[None]:  # type: ignore[type-var]  # ty: ignore[invalid-type-arguments]
         """
         Returns the standard magic condition that needs to be returned to the metadata layer. Returning this condition
         from the inner puzzle will leave the proof hash and transfer program the same.
