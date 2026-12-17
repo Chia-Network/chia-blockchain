@@ -5,7 +5,7 @@ from pathlib import Path
 from click.testing import CliRunner, Result
 
 from chia.cmds.chia import cli
-from chia.util.config import lock_and_load_config
+from chia.util.config import lock_and_load_config, save_config
 
 
 def run_configure(root_path: Path, *args: str) -> Result:
@@ -87,3 +87,42 @@ def test_configure_invalid_log_level(root_path_populated_with_config: Path) -> N
     result = run_configure(root_path, "--log-level", "INVALID")
     assert result.exit_code != 0
     assert "is not one of 'CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG', 'NOTSET'" in result.output
+
+
+def test_configure_testnet_updates_solver_selected_network(root_path_populated_with_config: Path) -> None:
+    root_path = root_path_populated_with_config
+
+    with lock_and_load_config(root_path, "config.yaml") as config:
+        assert config["selected_network"] == "mainnet"
+        assert config["solver"]["selected_network"] == "mainnet"
+
+    result = run_configure(root_path, "--testnet", "true")
+    assert result.exit_code == 0
+    with lock_and_load_config(root_path, "config.yaml") as config:
+        assert config["selected_network"] == "testnet11"
+        assert config["solver"]["selected_network"] == "testnet11"
+
+    result = run_configure(root_path, "--testnet", "false")
+    assert result.exit_code == 0
+    with lock_and_load_config(root_path, "config.yaml") as config:
+        assert config["selected_network"] == "mainnet"
+        assert config["solver"]["selected_network"] == "mainnet"
+
+
+def test_configure_testnet_fixes_solver_section_on_testnet11_install(root_path_populated_with_config: Path) -> None:
+    root_path = root_path_populated_with_config
+
+    # Simulate the reported state: everything is on testnet11 except the solver section
+    with lock_and_load_config(root_path, "config.yaml") as config:
+        config["selected_network"] = "testnet11"
+        for service in config:
+            if isinstance(config[service], dict) and "selected_network" in config[service] and service != "solver":
+                config[service]["selected_network"] = "testnet11"
+        assert config["solver"]["selected_network"] == "mainnet"
+        save_config(root_path, "config.yaml", config)
+
+    result = run_configure(root_path, "--testnet", "true")
+    assert result.exit_code == 0
+    with lock_and_load_config(root_path, "config.yaml") as config:
+        assert config["selected_network"] == "testnet11"
+        assert config["solver"]["selected_network"] == "testnet11"
