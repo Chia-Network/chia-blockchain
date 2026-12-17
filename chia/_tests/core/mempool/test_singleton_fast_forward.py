@@ -5,7 +5,15 @@ import dataclasses
 from typing import Any
 
 import pytest
-from chia_rs import AugSchemeMPL, CoinSpend, G1Element, G2Element, PrivateKey, SpendBundle
+from chia_rs import (
+    AugSchemeMPL,
+    CoinSpend,
+    G1Element,
+    G2Element,
+    PrivateKey,
+    SpendBundle,
+    get_conditions_from_spendbundle,
+)
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 from chiabip158 import PyBIP158
@@ -645,3 +653,49 @@ async def test_double_spend_ff_spend_no_latest_unspent() -> None:
         # It fails validation because it doesn't currently have a latest unspent
         assert status == MempoolInclusionStatus.FAILED
         assert error == Err.UNKNOWN_UNSPENT
+
+
+def test_fast_forward_that_changes_byte_cost() -> None:
+    """
+    Covers a fast forward that changes the byte cost after the hard fork to
+    make sure we still fast forward the spend.
+    """
+    hard_fork_height = DEFAULT_CONSTANTS.HARD_FORK2_HEIGHT
+    launcher_id = TEST_COIN_ID
+    # The eve's child names the launcher ID in its lineage proof so interning
+    # shares it with the launcher ID in the puzzle until the fast forward.
+    singleton_spend = make_singleton_spend(launcher_id=launcher_id, parent_parent_id=launcher_id)
+    singleton = singleton_spend.coin
+    singleton_name = singleton.name()
+    singleton_child = Coin(singleton_name, singleton.puzzle_hash, singleton.amount)
+    singleton_child_name = singleton_child.name()
+    latest_unspent = Coin(singleton_child_name, singleton.puzzle_hash, singleton.amount)
+    item = mempool_item_from_spendbundle(SpendBundle([singleton_spend], G2Element()))
+    item.bundle_coin_spends[singleton_name].latest_singleton_lineage = UnspentLineageInfo(
+        coin_id=latest_unspent.name(), parent_id=singleton_child_name, parent_parent_id=singleton_name
+    )
+    internal_mempool_item = InternalMempoolItem(
+        aggregated_signature=item.aggregated_signature,
+        conds=item.conds,
+        height_added_to_mempool=item.height_added_to_mempool,
+        bundle_coin_spends=item.bundle_coin_spends,
+    )
+    # We start from a spend of an earlier version than the latest unspent one
+    assert singleton != latest_unspent
+    singleton_ff = SingletonFastForward()
+    bundle_coin_spends, _ = singleton_ff.process_fast_forward_spends(
+        mempool_item=internal_mempool_item, prev_tx_height=hard_fork_height, constants=DEFAULT_CONSTANTS
+    )
+    # The spend got fast forwarded onto the latest unspent version
+    [fast_forwarded_spend] = [spend_data.coin_spend for spend_data in bundle_coin_spends.values()]
+    assert fast_forwarded_spend.coin == latest_unspent
+    # Its byte cost changed but its execution and condition costs didn't
+    fast_forwarded_conds = get_conditions_from_spendbundle(
+        spend_bundle=SpendBundle([fast_forwarded_spend], G2Element()),
+        max_cost=DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM,
+        constants=DEFAULT_CONSTANTS,
+        prev_tx_height=hard_fork_height,
+    )
+    assert fast_forwarded_conds.cost != item.conds.cost
+    assert fast_forwarded_conds.execution_cost == item.conds.execution_cost
+    assert fast_forwarded_conds.condition_cost == item.conds.condition_cost

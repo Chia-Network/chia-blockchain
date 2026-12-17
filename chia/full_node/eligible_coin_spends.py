@@ -365,10 +365,14 @@ class SingletonFastForward:
                 raise ValueError(
                     "Mempool item became invalid after singleton fast forward with an unspecified error."
                 )  # pragma: no cover
-        if new_conds.cost != mempool_item.conds.cost:
+        # Interning can change the byte cost but the block builder measures
+        # that itself so we compare only the execution and condition costs.
+        new_cost = new_conds.execution_cost + new_conds.condition_cost
+        admission_cost = mempool_item.conds.execution_cost + mempool_item.conds.condition_cost
+        if new_cost != admission_cost:
             raise ValueError(
                 "Singleton fast forward changed the spend's cost "
-                f"({mempool_item.conds.cost} -> {new_conds.cost}), rejecting the fast forward"
+                f"({admission_cost} -> {new_cost}), rejecting the fast forward"
             )
         return new_bundle_coin_spends, ff_state_update
 
