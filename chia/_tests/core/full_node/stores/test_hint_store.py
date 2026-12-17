@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 @pytest.mark.anyio
 async def test_basic_store(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         hint_0 = 32 * b"\0"
         hint_1 = 32 * b"\1"
         not_existing_hint = 32 * b"\3"
@@ -55,7 +55,7 @@ async def test_basic_store(db_version: int) -> None:
 @pytest.mark.anyio
 async def test_duplicate_coins(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         hint_0 = 32 * b"\0"
         hint_1 = 32 * b"\1"
 
@@ -73,7 +73,7 @@ async def test_duplicate_coins(db_version: int) -> None:
 @pytest.mark.anyio
 async def test_duplicate_hints(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         hint_0 = 32 * b"\0"
         hint_1 = 32 * b"\1"
 
@@ -93,7 +93,7 @@ async def test_duplicate_hints(db_version: int) -> None:
 @pytest.mark.anyio
 async def test_duplicates(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         hint_0 = 32 * b"\0"
         coin_id_0 = bytes32(32 * b"\4")
 
@@ -115,7 +115,7 @@ async def test_duplicates(db_version: int) -> None:
 @pytest.mark.anyio
 async def test_coin_ids_multi(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         hints = [32 * i.to_bytes(1, byteorder="big", signed=False) for i in range(256)]
         coin_ids = [bytes32(32 * i.to_bytes(1, byteorder="big", signed=False)) for i in range(256)]
 
@@ -191,7 +191,7 @@ async def test_hints_in_blockchain(
 @pytest.mark.anyio
 async def test_counts(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
         count = await hint_store.count_hints()
         assert count == 0
 
@@ -210,7 +210,7 @@ async def test_counts(db_version: int) -> None:
 @pytest.mark.anyio
 async def test_limits(db_version: int) -> None:
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
 
         # Add 200 coins, all with the same hint
         hint = 32 * b"\0"
@@ -233,7 +233,7 @@ async def test_multi_batch_limit(db_version: int, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr("chia.full_node.hint_store.SQLITE_MAX_VARIABLE_NUMBER", 5)
 
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
 
         num_hints = 20
         coins_per_hint = 3
@@ -270,7 +270,7 @@ async def test_get_coin_ids_by_hints(db_version: int, monkeypatch: pytest.Monkey
     monkeypatch.setattr("chia.full_node.hint_store.SQLITE_MAX_VARIABLE_NUMBER", 5)
 
     async with DBConnection(db_version) as db_wrapper:
-        hint_store = await HintStore.create(await CoinStore.create(db_wrapper))
+        hint_store = await HintStore.create(db_wrapper)
 
         # empty input returns an empty set without opening a transaction
         assert await hint_store.get_coin_ids_by_hints(set()) == set()
@@ -304,14 +304,14 @@ async def test_get_coin_ids_by_hints(db_version: int, monkeypatch: pytest.Monkey
 async def test_unsupported_version() -> None:
     with pytest.raises(RuntimeError, match="HintStore does not support database schema v1"):
         async with DBConnection(1) as db_wrapper:
-            await HintStore.create(CoinStore(db_wrapper))
+            await HintStore.create(db_wrapper)
 
 
 @pytest.mark.anyio
 async def test_explorer_queries_use_shared_database() -> None:
     async with DBConnection(2) as db_wrapper:
         coin_store = await CoinStore.create(db_wrapper)
-        hint_store = await HintStore.create(coin_store)
+        hint_store = await HintStore.create(db_wrapper)
         # one database, so hints and coin records are visible to the same queries
         assert hint_store.db_wrapper is coin_store.db_wrapper
 
