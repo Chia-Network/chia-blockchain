@@ -20,6 +20,16 @@ def run_configure(root_path: Path, *args: str) -> Result:
     )
 
 
+def test_configure_introducer_dns_servers(root_path_populated_with_config: Path) -> None:
+    root_path = root_path_populated_with_config
+    for testnet, dns_server in (("true", "dns-introducer-testnet11.chia.net"), ("false", "dns-introducer.chia.net")):
+        result = run_configure(root_path, "--testnet", testnet)
+        assert result.exit_code == 0, result.output
+
+        with lock_and_load_config(root_path, "config.yaml") as config:
+            assert config["introducer"]["dns_servers"] == [dns_server]
+
+
 def test_configure_log_systemd(root_path_populated_with_config: Path) -> None:
     root_path = root_path_populated_with_config
 

@@ -170,6 +170,7 @@ def configure(
                 set_peer_info(config["wallet"], peer_type=NodeType.FULL_NODE, peer_port=int(testnet_port))
                 config["wallet"]["introducer_peer"]["port"] = int(testnet_port)
                 config["introducer"]["port"] = int(testnet_port)
+                config["introducer"]["dns_servers"] = [testnet_dns_introducer]
                 config["full_node"]["introducer_peer"]["host"] = testnet_introducer
                 config["full_node"]["dns_servers"] = [testnet_dns_introducer]
                 config["wallet"]["introducer_peer"]["host"] = testnet_introducer
@@ -210,6 +211,7 @@ def configure(
                 set_peer_info(config["wallet"], peer_type=NodeType.FULL_NODE, peer_port=int(mainnet_port))
                 config["wallet"]["introducer_peer"]["port"] = int(mainnet_port)
                 config["introducer"]["port"] = int(mainnet_port)
+                config["introducer"]["dns_servers"] = [mainnet_dns_introducer]
                 config["full_node"]["introducer_peer"]["host"] = mainnet_introducer
                 config["full_node"]["dns_servers"] = [mainnet_dns_introducer]
                 config["wallet"]["introducer_peer"]["host"] = mainnet_introducer
