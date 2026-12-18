@@ -148,5 +148,6 @@ class ProtocolMessageTypes(Enum):
     # Do not reuse these values.
     plot_sync_loaded2 = 114
     respond_plots2 = 115
+    farming_info2 = 116
 
     error = 255

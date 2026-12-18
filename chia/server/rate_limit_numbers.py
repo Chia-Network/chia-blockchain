@@ -83,6 +83,7 @@ rate_limits: dict[int, dict[ProtocolMessageTypes, RLSettings | Unlimited]] = {
         ProtocolMessageTypes.declare_proof_of_space: RLSettings(True, 100, 10 * 1024),
         ProtocolMessageTypes.request_signed_values: RLSettings(True, 100, 10 * 1024),
         ProtocolMessageTypes.farming_info: RLSettings(True, 100, 1024),
+        ProtocolMessageTypes.farming_info2: RLSettings(True, 100, 1024),
         ProtocolMessageTypes.signed_values: RLSettings(True, 100, 1024),
         ProtocolMessageTypes.new_peak_timelord: RLSettings(True, 100, 20 * 1024),
         ProtocolMessageTypes.new_unfinished_block_timelord: RLSettings(True, 100, 10 * 1024),

@@ -18,6 +18,7 @@ Note: When changing this file, also change protocol_message_types.py, and the pr
 
 LEGACY_PLOT_SERIALIZATION_VERSION = Version("0.0.37")
 PLOT_GROUP_SERIALIZATION_VERSION = Version("0.0.39")
+FARMING_INFO2_VERSION = Version("0.0.40")
 
 
 def supports_plot_groups(version: Version) -> bool:
@@ -26,6 +27,10 @@ def supports_plot_groups(version: Version) -> bool:
 
 def supports_legacy_plot_serialization(version: Version) -> bool:
     return version <= LEGACY_PLOT_SERIALIZATION_VERSION
+
+
+def supports_farming_info2(version: Version) -> bool:
+    return version >= FARMING_INFO2_VERSION
 
 
 @streamable

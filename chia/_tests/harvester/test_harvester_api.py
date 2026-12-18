@@ -21,7 +21,7 @@ from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.harvester.harvester_api import HarvesterAPI
 from chia.plotting.prover import V1Prover, V2Prover, V2Quality
 from chia.plotting.util import PlotInfo
-from chia.protocols import harvester_protocol
+from chia.protocols import farmer_protocol, harvester_protocol
 from chia.protocols.harvester_protocol import PoolDifficulty
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
 from chia.server.ws_connection import WSChiaConnection
@@ -109,6 +109,7 @@ def create_test_setup(
     block = default_400_blocks[2]
     new_challenge = signage_point_from_block(block, blockchain_constants)
     mock_peer = MagicMock(spec=WSChiaConnection)
+    mock_peer.protocol_version = harvester_protocol.FARMING_INFO2_VERSION
     return env, new_challenge, mock_peer
 
 
@@ -154,14 +155,64 @@ def mock_successful_proof(plot_info: PlotInfo) -> Generator[None, None, None]:
             yield
 
 
+def get_farming_info_messages(mock_peer: MagicMock, message_type: ProtocolMessageTypes) -> list[bytes]:
+    return [call[0][0].data for call in mock_peer.send_message.call_args_list if call[0][0].type == message_type.value]
+
+
 def assert_farming_info_sent(mock_peer: MagicMock) -> None:
     mock_peer.send_message.assert_called()
-    farming_info_calls = [
-        call
-        for call in mock_peer.send_message.call_args_list
-        if call[0][0].type == ProtocolMessageTypes.farming_info.value
-    ]
-    assert len(farming_info_calls) == 1
+    assert len(get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info2)) == 1
+    assert get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info) == []
+
+
+def count_v1_plots(env: HarvesterTestEnvironment) -> int:
+    plots = env.harvester_api.harvester.plot_manager.plots.values()
+    return sum(1 for plot_info in plots if isinstance(plot_info.prover, V1Prover))
+
+
+# Before hard fork 2 only v1 plots can pass the filter
+@pytest.mark.anyio
+@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN])
+async def test_farming_info_reports_v1_and_v2_counts_to_new_farmers(
+    harvester_environment: HarvesterTestEnvironment,
+    default_400_blocks: list[FullBlock],
+    blockchain_constants: ConsensusConstants,
+) -> None:
+    env, new_challenge, mock_peer = create_test_setup(harvester_environment, default_400_blocks, blockchain_constants)
+    plot_count = len(env.harvester_api.harvester.plot_manager.plots)
+    v1_plot_count = count_v1_plots(env)
+    assert v1_plot_count > 0
+    with patch.object(env.harvester_api, "_plot_passes_filter", return_value=True):
+        await env.harvester_api.new_signage_point_harvester(new_challenge, mock_peer)
+
+    [data] = get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info2)
+    farming_info = farmer_protocol.FarmingInfo2.from_bytes(data)
+    assert farming_info.passed == v1_plot_count
+    assert farming_info.passed_v1 == v1_plot_count
+    assert farming_info.passed_v2 == 0
+    assert farming_info.qualities_v2 == 0
+    assert farming_info.total_plots == plot_count
+    assert get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN])
+async def test_farming_info_reports_combined_counts_to_old_farmers(
+    harvester_environment: HarvesterTestEnvironment,
+    default_400_blocks: list[FullBlock],
+    blockchain_constants: ConsensusConstants,
+) -> None:
+    env, new_challenge, mock_peer = create_test_setup(harvester_environment, default_400_blocks, blockchain_constants)
+    mock_peer.protocol_version = Version("0.0.39")
+    plot_count = len(env.harvester_api.harvester.plot_manager.plots)
+    with patch.object(env.harvester_api, "_plot_passes_filter", return_value=True):
+        await env.harvester_api.new_signage_point_harvester(new_challenge, mock_peer)
+
+    [data] = get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info)
+    farming_info = farmer_protocol.FarmingInfo.from_bytes(data)
+    assert farming_info.passed == count_v1_plots(env)
+    assert farming_info.total_plots == plot_count
+    assert get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info2) == []
 
 
 @pytest.mark.anyio
@@ -218,6 +269,13 @@ async def test_v2_partial_proof_path_supports_per_quality_signature_identifier(
             if call[0][0].type == ProtocolMessageTypes.partial_proofs.value
         ]
         assert len(partial_proof_messages) == 1
+        [farming_info_data] = get_farming_info_messages(mock_peer, ProtocolMessageTypes.farming_info2)
+        farming_info = farmer_protocol.FarmingInfo2.from_bytes(farming_info_data)
+        assert farming_info.passed == 1
+        assert farming_info.passed_v1 == 0
+        assert farming_info.passed_v2 == 1
+        assert farming_info.proofs == 0
+        assert farming_info.qualities_v2 == 1
         partial_proofs = harvester_protocol.PartialProofsData.from_bytes(partial_proof_messages[0].data)
         assert partial_proofs.plot_identifier == str(env.plot_path.resolve())
         quality_string = partial_proofs.partial_proofs[0].get_string(partial_proofs.strength)

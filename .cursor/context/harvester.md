@@ -58,7 +58,7 @@ Public docs describe harvesters as checking plots for a farmer, but source corre
 - `new_signage_point_harvester()` ignores challenges until farmer/pool keys are available. This preserves the invariant that loaded plots have already been filtered against farmer-owned keys.
 - For each challenge, the harvester snapshots eligible plots under lock, applies the plot filter, skips V2 plots before `HARD_FORK2_HEIGHT`, skips V1 plots after `v1_cut_off_height()`, and performs blocking quality/proof work in the harvester executor.
 - V1 plots return full `NewProofOfSpace` messages directly. V2 plots return `PartialProofsData`; the farmer forwards each partial proof to solver services and later reconstructs a `NewProofOfSpace` for normal farmer processing.
-- The harvester sends `FarmingInfo` to the farmer after each signage-point lookup with total plots, plots passing filter, V1 proof count, and elapsed lookup time. UI/metrics consumers receive this through farmer and harvester state-change paths.
+- The harvester sends `FarmingInfo` to the farmer after each signage-point lookup with total plots, plots passing filter, V1 proof count, and elapsed lookup time. Farmers on protocol `0.0.40` or later get `FarmingInfo2` instead, which keeps those fields and adds plots passing filter per V1/V2 and the V2 quality count. UI/metrics consumers receive this through farmer and harvester state-change paths.
 
 ## Proof Lookup Invariants
 

@@ -89,6 +89,19 @@ partial_proof_json: dict[str, Any] = {
     "plot_public_key": "0xa04c6b5ac7dfb935f6feecfdd72348ccf1d4be4fe7e26acf271ea3b7d308da61e0a308f7a62495328a81f5147b66634c",
 }
 
+farming_info2_json: dict[str, Any] = {
+    "challenge_hash": "0x345cefad6a04d3ea4fec4b31e56000de622de9fe861afa53424138dd45307fc2",
+    "sp_hash": "0x1105c288abb976e95804796aea5bb6f66a6b500c0f538d4e71f0d701cad9ff11",
+    "timestamp": 16359391077414942762,
+    "passed": 1390832181,
+    "proofs": 908923578,
+    "total_plots": 2259819406,
+    "lookup_time": 3942498,
+    "passed_v1": 1390832000,
+    "passed_v2": 181,
+    "qualities_v2": 1073741823,
+}
+
 new_peak_json: dict[str, Any] = {
     "header_hash": "0x8a346e8dc02e9b44c0571caa74fd99f163d4c5d7deae9f8ddb00528721493f7a",
     "height": 2653549198,

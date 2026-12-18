@@ -143,6 +143,20 @@ farming_info = farmer_protocol.FarmingInfo(
     uint64(3942498),
 )
 
+# same FarmingInfo fields as farming_info, passed == passed_v1 + passed_v2
+farming_info2 = farmer_protocol.FarmingInfo2(
+    challenge_hash=farming_info.challenge_hash,
+    sp_hash=farming_info.sp_hash,
+    timestamp=farming_info.timestamp,
+    passed=farming_info.passed,
+    proofs=farming_info.proofs,
+    total_plots=farming_info.total_plots,
+    lookup_time=farming_info.lookup_time,
+    passed_v1=uint32(1390832000),
+    passed_v2=uint32(181),
+    qualities_v2=uint32(1073741823),
+)
+
 signed_values = farmer_protocol.SignedValues(
     bytes32(bytes.fromhex("915de5949724e1fc92d334e589c26ddbcd67415cbbdbbfc5e6de93b3b33bb267")),
     G2Element.from_bytes(

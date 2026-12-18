@@ -10,8 +10,8 @@ from chia.util.streamable import Streamable, streamable
 
 protocol_version = {
     NodeType.FULL_NODE: "0.0.36",
-    NodeType.HARVESTER: "0.0.39",
-    NodeType.FARMER: "0.0.39",
+    NodeType.HARVESTER: "0.0.40",
+    NodeType.FARMER: "0.0.40",
     NodeType.TIMELORD: "0.0.36",
     NodeType.INTRODUCER: "0.0.36",
     NodeType.WALLET: "0.0.38",
