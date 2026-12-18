@@ -326,7 +326,7 @@ async def test_explorer_queries_forward_to_coin_store() -> None:
         names = [parent.coin.name(), child.coin.name(), hinted.coin.name()]
         assert set(await hint_store.get_coin_records_by_puzzle_hash(True, ph)) == {parent, child}
         assert set(await hint_store.get_coin_records_by_puzzle_hashes(False, [ph])) == {child}
-        assert set(await hint_store.get_coin_records_by_names(True, names)) == {parent, child, hinted}
+        assert set(await coin_store.get_coin_records_by_names(True, names)) == {parent, child, hinted}
         assert await hint_store.get_coin_records_by_parent_ids(True, [parent.coin.name()]) == [child]
         assert await hint_store.get_coin_states_by_puzzle_hashes(True, {ph}) == {parent.coin_state, child.coin_state}
         assert set(await hint_store.get_coin_states_by_ids(True, names)) == {
