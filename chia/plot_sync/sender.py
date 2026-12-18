@@ -30,6 +30,7 @@ from chia.protocols.harvester_protocol import (
     PlotSyncStart,
     supports_legacy_plot_serialization,
     supports_plot_groups,
+    supports_v2_plot_size,
 )
 from chia.protocols.outbound_message import NodeType, make_msg
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
@@ -66,13 +67,13 @@ def _convert_plot_info_list(plot_infos: list[PlotInfo]) -> list[Plot]:
     return converted
 
 
-def _convert_plot_info_list2(plot_infos: list[PlotInfo]) -> list[Plot2]:
+def _convert_plot_info_list2(plot_infos: list[PlotInfo], include_v2_size: bool = False) -> list[Plot2]:
     converted: list[Plot2] = []
     for plot_info in plot_infos:
         group_size: uint16 | None
         if isinstance(plot_info.prover, V2Prover):
             group_size = plot_info.prover.get_group_size()
-            size = None
+            size = plot_info.prover.get_size() if include_v2_size else None
             plot_id = None
             compression_level = None
             meta_group = plot_info.prover.get_meta_group()
@@ -346,7 +347,7 @@ class Sender:
             if self._protocol_version is None:
                 return
             if supports_plot_groups(self._protocol_version):
-                converted2 = _convert_plot_info_list2(loaded)
+                converted2 = _convert_plot_info_list2(loaded, supports_v2_plot_size(self._protocol_version))
                 self._add_message(ProtocolMessageTypes.plot_sync_loaded2, PlotSyncPlotList2, converted2, remaining == 0)
             elif supports_legacy_plot_serialization(self._protocol_version):
                 converted = _convert_plot_info_list(loaded)
