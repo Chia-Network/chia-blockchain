@@ -4,7 +4,7 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
@@ -13,6 +13,7 @@ from typing import Literal, Self, TypeVar
 from chia_rs import (
     ELIGIBLE_FOR_DEDUP,
     ELIGIBLE_FOR_FF,
+    INTERNED_SPEND_LIST,
     MEMPOOL_MODE,
     BLSCache,
     CoinRecord,
@@ -381,11 +382,8 @@ class MempoolManager:
         self.nonzero_fee_minimum_fpc = 5
         self.minimum_block_fee_per_cost = minimum_block_fee_per_cost
 
-        # We need to deduct the block overhead, which consists of the wrapping
-        # quote opcode's bytes cost as well as its execution cost.
-        BLOCK_OVERHEAD = QUOTE_BYTES * self.constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
-
-        self.max_block_clvm_cost = uint64(self.constants.MAX_BLOCK_COST_CLVM - BLOCK_OVERHEAD)
+        # new_peak() updates this for the flags at the current peak
+        self.max_block_clvm_cost = self.max_block_clvm_cost_for_height(uint32(0))
         self.max_tx_clvm_cost = (
             max_tx_clvm_cost if max_tx_clvm_cost is not None else uint64(self.constants.MAX_BLOCK_COST_CLVM // 2)
         )
@@ -455,6 +453,30 @@ class MempoolManager:
         traceback: TracebackType | None,
     ) -> None:
         self.shut_down()
+
+    def max_block_clvm_cost_for_height(self, height: uint32) -> uint64:
+        """
+        Returns the cost available to mempool items in a block created on top
+        of a transaction block at the specified height
+        """
+        flags = get_flags_for_height_and_constants(height, self.constants)
+        if flags & INTERNED_SPEND_LIST:
+            # the cost of a serde_2026 spend bundle includes its share of the
+            # generator wrapper, so items may use the full block cost
+            return self.constants.MAX_BLOCK_COST_CLVM
+        # block generators wrap the spends in a quote. Deduct the quote
+        # opcode's byte cost as well as its execution cost.
+        block_overhead = QUOTE_BYTES * self.constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
+        return uint64(self.constants.MAX_BLOCK_COST_CLVM - block_overhead)
+
+    def _update_max_block_clvm_cost(self, height: uint32) -> None:
+        max_block_clvm_cost = self.max_block_clvm_cost_for_height(height)
+        if max_block_clvm_cost == self.max_block_clvm_cost:
+            return
+        self.max_block_clvm_cost = max_block_clvm_cost
+        self.mempool.mempool_info = replace(
+            self.mempool.mempool_info, max_block_clvm_cost=CLVMCost(max_block_clvm_cost)
+        )
 
     def effective_minimum_fee_per_cost(self) -> uint64:
         """
@@ -1019,6 +1041,7 @@ class MempoolManager:
 
         use_optimization: bool = self.peak is not None and new_peak.prev_transaction_block_hash == self.peak.header_hash
         self.peak = new_peak
+        self._update_max_block_clvm_cost(new_peak.height)
 
         lineage_cache = LineageInfoCache(self.get_unspent_lineage_info_for_puzzle_hash)
 
