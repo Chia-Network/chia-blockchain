@@ -135,406 +135,173 @@ async def run_clawback_cmd(
     ]
 
 
-class TestWalletSimulator:
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 1, "blocks_needed": [10], "reuse_puzhash": True}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_coinbase(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        wsm = env.wallet_state_manager
-
-        all_txs = await wsm.get_all_transactions(1)
-        assert len(all_txs) == 20
-
-        pool_rewards = 0
-        farm_rewards = 0
-
-        for tx in all_txs:
-            if TransactionType(tx.type) == TransactionType.COINBASE_REWARD:
-                pool_rewards += 1
-            elif TransactionType(tx.type) == TransactionType.FEE_REWARD:
-                farm_rewards += 1
-
-        assert pool_rewards == 10
-        assert farm_rewards == 10
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 1, "blocks_needed": [1]}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_make_transaction(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-
-        tx_amount = 10
-
-        await SendCMD(
-            **{
-                **wallet_environments.cmd_tx_endpoint_args(env),
-                "wallet_id": 1,
-                "amount": CliAmount(mojos=True, amount=uint64(tx_amount)),
-                "memo": None,
-                "address": CliAddress(
-                    puzzle_hash=bytes32.zeros,
-                    original_address=encode_puzzle_hash(bytes32.zeros, "txch"),
-                    address_type=AddressType.XCH,
-                ),
-                "override": False,
-                "clawback_time": 0,
-                "push": True,
+def outgoing_xch_with_change(debit: int, *, inputs: int = 1, change_coins: int = 1) -> WalletStateTransition:
+    """Spend XCH with change, including any fee in the debit."""
+    return WalletStateTransition(
+        pre_block_balance_updates={
+            1: {
+                "unconfirmed_wallet_balance": -debit,
+                "<=#spendable_balance": -debit,
+                "<=#max_send_amount": -debit,
+                ">=#pending_change": 1,
+                "pending_coin_removal_count": inputs,
             }
-        ).run()
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,
-                            ">=#max_send_amount": 1,
-                            "<=#pending_change": 1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                )
-            ]
-        )
-
-        # Test match_hinted_coin
-        async with env.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=False) as action_scope:
-            selected_coin = next(iter(await env.xch_wallet.select_coins(uint64(0), action_scope)))
-        assert await env.xch_wallet.match_hinted_coin(selected_coin, selected_coin.puzzle_hash)
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 1, "blocks_needed": [1], "reuse_puzhash": True}],
-        indirect=True,
+        },
+        post_block_balance_updates={
+            1: {
+                "confirmed_wallet_balance": -debit,
+                ">=#spendable_balance": 1,
+                ">=#max_send_amount": 1,
+                "<=#pending_change": -1,
+                "pending_coin_removal_count": -inputs,
+                "unspent_coin_count": change_coins - inputs,
+            }
+        },
     )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_reuse_address(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        wallet = env.xch_wallet
 
-        tx_amount = 10
 
-        async with wallet.wallet_state_manager.new_action_scope(
-            DEFAULT_TX_CONFIG.override(reuse_puzhash=True), push=True
-        ) as action_scope:
-            await wallet.generate_signed_transaction(
-                [uint64(tx_amount)],
-                [bytes32.zeros],
-                action_scope,
-                uint64(0),
-            )
-        [tx] = action_scope.side_effects.transactions
-        assert tx.spend_bundle is not None
-        assert len(tx.spend_bundle.coin_spends) == 1
-        new_puzhash = [c.puzzle_hash.hex() for c in tx.additions]
-        assert tx.spend_bundle.coin_spends[0].coin.puzzle_hash.hex() in new_puzhash
-        [tx] = await wallet.wallet_state_manager.add_pending_transactions([tx])
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,
-                            ">=#max_send_amount": 1,
-                            "<=#pending_change": 1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                )
-            ]
-        )
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 2, "blocks_needed": [1, 1], "reuse_puzhash": True}],
-        indirect=True,
+def incoming_xch(amount: int) -> WalletStateTransition:
+    return WalletStateTransition(
+        post_block_balance_updates={
+            1: {
+                "confirmed_wallet_balance": amount,
+                "unconfirmed_wallet_balance": amount,
+                "spendable_balance": amount,
+                "max_send_amount": amount,
+                "unspent_coin_count": 1,
+            }
+        }
     )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_clawback_errors(self, wallet_environments: WalletTestFramework) -> None:
-        env_1 = wallet_environments.environments[0]
-        env_2 = wallet_environments.environments[1]
-        env_1.wallet_aliases = {"xch": 1}
-        env_2.wallet_aliases = {"xch": 1}
 
-        async with env_2.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            wallet_2_puzhash = await action_scope.get_puzzle_hash(env_2.wallet_state_manager)
 
-        [send_transaction] = await run_send_cmd(
-            wallet_environments,
-            env_1,
-            amount=uint64(500),
-            puzzle_hash=wallet_2_puzhash,
-            clawback_time=5,
+async def check_invalid_clawback_claims(
+    wallet_environments: WalletTestFramework, recipient: WalletEnvironment, coin_id: bytes32
+) -> None:
+    wsm = recipient.wallet_state_manager
+
+    async def assert_no_claim(requested_id: bytes32) -> None:
+        response = await recipient.rpc_client.spend_clawback_coins(
+            SpendClawbackCoins(coin_ids=[requested_id]), tx_config=wallet_environments.tx_config
         )
-        clawback_coin_id = send_transaction.additions[0].name()
+        assert response.transaction_ids == []
 
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={"xch": {"set_remainder": True}},
-                    post_block_balance_updates={"xch": {"set_remainder": True}},
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={"xch": {"set_remainder": True}},
-                    post_block_balance_updates={"xch": {"set_remainder": True}},
-                ),
-            ]
-        )
-        await wallet_environments.full_node.farm_blocks_to_puzzlehash(1)  # make clawback expire
+    await assert_no_claim(bytes32.zeros)
+    record = await wsm.coin_store.get_coin_record(coin_id)
+    assert record is not None
+    await wsm.coin_store.add_coin_record(dataclasses.replace(record, wallet_type=WalletType.CAT))
+    await assert_no_claim(coin_id)
+    await wsm.coin_store.add_coin_record(dataclasses.replace(record, metadata=None))
+    await assert_no_claim(coin_id)
+    await wsm.coin_store.add_coin_record(record)
 
-        # no transaction from invalid coins specified
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[bytes32.zeros]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
+    # Neither a missing transaction record nor a transaction for a coin the wallet
+    # cannot spend should produce a claim.
+    fake_coin = Coin(record.coin.parent_coin_info, bytes32.zeros, record.coin.amount)
+    await wsm.coin_store.add_coin_record(dataclasses.replace(record, coin=fake_coin))
+    await assert_no_claim(fake_coin.name())
+    farmed_tx = (await wsm.tx_store.get_farming_rewards())[0]
+    await wsm.tx_store.add_transaction_record(dataclasses.replace(farmed_tx, name=fake_coin.name()))
+    await assert_no_claim(fake_coin.name())
+    await wsm.tx_store.delete_transaction_record(fake_coin.name())
+    await wsm.coin_store.delete_coin_record(fake_coin.name())
 
-        # no transaction from invalid wallet specified
-        coin_record = await env_2.wallet_state_manager.coin_store.get_coin_record(clawback_coin_id)
-        assert coin_record is not None
-        await env_2.wallet_state_manager.coin_store.add_coin_record(
-            dataclasses.replace(coin_record, wallet_type=WalletType.CAT)
-        )
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[clawback_coin_id]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
 
-        # no transaction from missing metadata
-        await env_2.wallet_state_manager.coin_store.add_coin_record(dataclasses.replace(coin_record, metadata=None))
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[clawback_coin_id]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
-
-        # reset
-        await env_2.wallet_state_manager.coin_store.add_coin_record(coin_record)
-
-        # no transaction from missing corresponding TX record
-        fake_coin = Coin(coin_record.coin.parent_coin_info, bytes32.zeros, coin_record.coin.amount)
-        fake_coin_id = fake_coin.name()
-        await env_2.wallet_state_manager.coin_store.add_coin_record(dataclasses.replace(coin_record, coin=fake_coin))
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[fake_coin_id]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
-
-        # no transaction from coin that doesn't belong to wallet
-        farmed_tx = (await env_2.wallet_state_manager.tx_store.get_farming_rewards())[0]
-        await env_2.wallet_state_manager.tx_store.add_transaction_record(
-            dataclasses.replace(farmed_tx, name=fake_coin_id)
-        )
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[fake_coin_id]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
-
-        # reset and claim the coin
-        await env_2.wallet_state_manager.coin_store.add_coin_record(coin_record)
-        await run_clawback_cmd(wallet_environments, env_2, coin_ids=[clawback_coin_id])
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={"xch": {"set_remainder": True}},
-                    post_block_balance_updates={"xch": {"set_remainder": True}},
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={"xch": {"set_remainder": True}},
-                    post_block_balance_updates={"xch": {"set_remainder": True}},
-                ),
-            ]
-        )
-
-        # no transaction for attempting to claim a coin already claimed
-        resp = await env_2.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(coin_ids=[clawback_coin_id]), tx_config=wallet_environments.tx_config
-        )
-        assert resp.transaction_ids == []
-
+class TestWalletSimulator:
     @pytest.mark.parametrize(
         "wallet_environments",
         [{"num_environments": 2, "blocks_needed": [2, 1], "reuse_puzhash": True}],
         indirect=True,
     )
-    @pytest.mark.parametrize("number_of_coins", [1, 3])
     @pytest.mark.limit_consensus_modes(reason="irrelevant")
     @pytest.mark.anyio
-    async def test_wallet_clawback_claim_auto(
-        self, wallet_environments: WalletTestFramework, number_of_coins: int
-    ) -> None:
-        env = wallet_environments.environments[0]
-        env_1 = wallet_environments.environments[1]
-        wsm = env.wallet_state_manager
-        wsm_1 = env_1.wallet_state_manager
+    async def test_wallet_clawback_claim_auto(self, wallet_environments: WalletTestFramework) -> None:
+        sender, recipient = wallet_environments.environments
+        tx_amount = uint64(500)
+        async with recipient.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as scope:
+            recipient_ph = await scope.get_puzzle_hash(recipient.wallet_state_manager)
 
-        tx_amount = 500
-        async with env_1.xch_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            normal_puzhash = await action_scope.get_puzzle_hash(env_1.xch_wallet.wallet_state_manager)
+        async def check_unspent(count: int) -> None:
+            for env in (sender, recipient):
+                await time_out_assert(
+                    20, env.wallet_state_manager.coin_store.count_small_unspent, count, 2 * tx_amount, CoinType.CLAWBACK
+                )
 
-        # Transfer to normal wallet
-        for _ in range(number_of_coins):
-            await run_send_cmd(
-                wallet_environments,
-                env,
-                amount=uint64(tx_amount),
-                puzzle_hash=normal_puzhash,
-                clawback_time=10,
+        async def confirm_auto_claim(batch_sizes: list[int]) -> None:
+            count = sum(batch_sizes)
+            total = tx_amount * count
+            # One block triggers automatic submission. The next confirms the claim(s).
+            await wallet_environments.process_pending_states(
+                [
+                    WalletStateTransition(),
+                    WalletStateTransition(
+                        post_block_balance_updates={
+                            1: {
+                                "unconfirmed_wallet_balance": total,
+                                "pending_change": total,
+                                "pending_coin_removal_count": count,
+                            }
+                        }
+                    ),
+                ],
+                reorg_exempt=True,
+            )
+            pending = await recipient.wallet_state_manager.tx_store.get_unconfirmed_for_wallet(
+                recipient.xch_wallet.id()
+            )
+            claim_amounts = [tx.amount for tx in pending if tx.type == TransactionType.OUTGOING_CLAWBACK.value]
+            assert sorted(claim_amounts) == sorted(tx_amount * size for size in batch_sizes)
+            await wallet_environments.process_pending_states(
+                [
+                    WalletStateTransition(),
+                    WalletStateTransition(
+                        post_block_balance_updates={
+                            1: {
+                                "confirmed_wallet_balance": total,
+                                "spendable_balance": total,
+                                "max_send_amount": total,
+                                "unspent_coin_count": count,
+                                "pending_change": -total,
+                                "pending_coin_removal_count": -count,
+                            }
+                        }
+                    ),
+                ]
             )
 
+        for _ in range(3):
+            await run_send_cmd(
+                wallet_environments, sender, amount=tx_amount, puzzle_hash=recipient_ph, clawback_time=10
+            )
         await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount * number_of_coins,
-                            "<=#spendable_balance": -1 * tx_amount * number_of_coins,
-                            "<=#max_send_amount": -1 * tx_amount * number_of_coins,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": number_of_coins,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount * number_of_coins,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -number_of_coins,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
+            [outgoing_xch_with_change(3 * tx_amount, inputs=3, change_coins=3), WalletStateTransition()]
         )
-
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, number_of_coins, tx_amount * 2, CoinType.CLAWBACK)
-        await time_out_assert(
-            20, wsm_1.coin_store.count_small_unspent, number_of_coins, tx_amount * 2, CoinType.CLAWBACK
-        )
+        await check_unspent(3)
 
         [tx_bad] = await run_send_cmd(
-            wallet_environments,
-            env,
-            amount=uint64(tx_amount),
-            puzzle_hash=normal_puzhash,
-            clawback_time=10,
+            wallet_environments, sender, amount=tx_amount, puzzle_hash=recipient_ph, clawback_time=10
         )
+        await wallet_environments.process_pending_states([outgoing_xch_with_change(tx_amount), WalletStateTransition()])
+        [bad_coin] = [coin for coin in tx_bad.additions if coin.amount == tx_amount]
+        store = recipient.wallet_state_manager.coin_store
+        record = await store.get_coin_record(bad_coin.name())
+        assert record is not None
+        await store.add_coin_record(dataclasses.replace(record, metadata=None))
 
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
-        )
-
-        # Change one coin to test missing metadata case
-        clawback_coin_id = tx_bad.additions[0].name()
-        coin_record = await wsm_1.coin_store.get_coin_record(clawback_coin_id)
-        assert coin_record is not None
-        await wsm_1.coin_store.add_coin_record(dataclasses.replace(coin_record, metadata=None))
-        # Claim merkle coin
-        original_settings = AutoClaimSettings.from_json_dict(env_1.wallet_state_manager.config["auto_claim"])
-        await env_1.rpc_client.set_auto_claim(AutoClaimSettings(enabled=True, batch_size=uint16(2)))
-        assert await env_1.rpc_client.get_auto_claim() == dataclasses.replace(
+        original_settings = AutoClaimSettings.from_json_dict(recipient.wallet_state_manager.config["auto_claim"])
+        await recipient.rpc_client.set_auto_claim(AutoClaimSettings(enabled=True, batch_size=uint16(2)))
+        assert await recipient.rpc_client.get_auto_claim() == dataclasses.replace(
             original_settings, enabled=True, batch_size=uint16(2)
         )
-        # Trigger auto claim
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    # After auto claim is set, the next block will trigger submission of clawback claims
-                    post_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": tx_amount * number_of_coins,
-                            "pending_change": tx_amount
-                            * number_of_coins,  # This is a little weird but I think intentional and correct
-                            "pending_coin_removal_count": number_of_coins,
-                        }
-                    },
-                ),
-            ],
-            reorg_exempt=True,
-        )
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": tx_amount * number_of_coins,
-                            "spendable_balance": tx_amount * number_of_coins,
-                            "max_send_amount": tx_amount * number_of_coins,
-                            "unspent_coin_count": number_of_coins,
-                            "pending_change": -tx_amount * number_of_coins,
-                            "pending_coin_removal_count": -1 * number_of_coins,
-                        }
-                    },
-                ),
-            ]
-        )
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 1, tx_amount * 2, CoinType.CLAWBACK)
-        await time_out_assert(20, wsm_1.coin_store.count_small_unspent, 1, tx_amount * 2, CoinType.CLAWBACK)
+        # A full batch and a remainder are claimed; the record without metadata stays unspent.
+        await confirm_auto_claim([2, 1])
+        await check_unspent(1)
+        remaining = await store.get_coin_record(bad_coin.name())
+        assert remaining is not None and not remaining.spent
+
+        # Repairing it leaves just one eligible coin, less than a full batch.
+        await store.add_coin_record(record)
+        await confirm_auto_claim([1])
+        await check_unspent(0)
 
     @pytest.mark.parametrize(
         "wallet_environments",
@@ -543,93 +310,58 @@ class TestWalletSimulator:
     )
     @pytest.mark.limit_consensus_modes(reason="irrelevant")
     @pytest.mark.anyio
-    async def test_wallet_clawback_clawback(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        env_2 = wallet_environments.environments[1]
-        wsm = env.wallet_state_manager
-        wsm_2 = env_2.wallet_state_manager
-
+    async def test_wallet_clawback_sender_reclaims(self, wallet_environments: WalletTestFramework) -> None:
+        sender, recipient = wallet_environments.environments
         tx_amount = 500
-        async with wsm_2.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            normal_puzhash = await action_scope.get_puzzle_hash(wsm_2)
+        async with recipient.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as scope:
+            recipient_ph = await scope.get_puzzle_hash(recipient.wallet_state_manager)
 
-        # Transfer to normal wallet
         [tx] = await run_send_cmd(
             wallet_environments,
-            env,
+            sender,
             amount=uint64(tx_amount),
-            puzzle_hash=normal_puzhash,
+            puzzle_hash=recipient_ph,
             clawback_time=500,
             memo="Test",
         )
+        await wallet_environments.process_pending_states([outgoing_xch_with_change(tx_amount), WalletStateTransition()])
 
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
-        )
-
-        # Check merkle coins
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 1, 1000, CoinType.CLAWBACK)
-        await time_out_assert(20, wsm_2.coin_store.count_small_unspent, 1, 1000, CoinType.CLAWBACK)
-        txs_response = await env.rpc_client.get_transactions(
+        [clawback_coin] = [coin for coin in tx.additions if coin.amount == tx_amount]
+        coin_id = clawback_coin.name()
+        for env in (sender, recipient):
+            await time_out_assert(
+                20, env.wallet_state_manager.coin_store.count_small_unspent, 1, 1000, CoinType.CLAWBACK
+            )
+        txs_response = await sender.rpc_client.get_transactions(
             GetTransactions(
-                wallet_id=env.xch_wallet.id(),
-                type_filter=TransactionTypeFilter(
-                    values=[uint8(TransactionType.INCOMING_CLAWBACK_SEND.value)], mode=uint8(1)
-                ),
+                wallet_id=sender.xch_wallet.id(),
+                type_filter=TransactionTypeFilter.include([TransactionType.INCOMING_CLAWBACK_SEND]),
             ),
         )
-        # clawback merkle coin
-        merkle_coin = tx.additions[0] if tx.additions[0].amount == tx_amount else tx.additions[1]
-        interested_coins = await wsm_2.interested_store.get_interested_coin_ids()
-        assert merkle_coin.name() in set(interested_coins)
-        assert len(txs_response.transactions) == 1
-        assert not txs_response.transactions[0].confirmed
-        assert txs_response.transactions[0].metadata is not None
-        assert txs_response.transactions[0].metadata.content["recipient_puzzle_hash"] == f"0x{normal_puzhash.hex()}"
-        assert txs_response.transactions[0].metadata.coin_id == merkle_coin.name()
+        [pending] = txs_response.transactions
+        assert not pending.confirmed
+        assert pending.metadata is not None
+        assert pending.metadata.content["recipient_puzzle_hash"] == f"0x{recipient_ph.hex()}"
+        assert pending.metadata.coin_id == coin_id
+        response = await sender.rpc_client.get_coin_records(
+            GetCoinRecords(wallet_id=sender.xch_wallet.id(), coin_type=uint8(CoinType.CLAWBACK.value))
+        )
+        assert [record.id for record in response.coin_records] == [coin_id]
+        assert coin_id in await recipient.wallet_state_manager.interested_store.get_interested_coin_ids()
 
         test_fee = 10
         clawback_transactions = await run_clawback_cmd(
             wallet_environments,
-            env,
-            coin_ids=[merkle_coin.name()],
+            sender,
+            coin_ids=[coin_id],
             fee=uint64(test_fee),
         )
         assert len(clawback_transactions) == 1
-        # just test that an extra submission doesn't do anything
-        await env.rpc_client.spend_clawback_coins(
-            SpendClawbackCoins(
-                coin_ids=[merkle_coin.name()],
-                fee=uint64(test_fee),
-                push=True,
-            ),
+        duplicate = await sender.rpc_client.spend_clawback_coins(
+            SpendClawbackCoins(coin_ids=[coin_id], fee=uint64(test_fee), push=True),
             wallet_environments.tx_config,
         )
+        assert duplicate.transaction_ids == []
 
         await wallet_environments.process_pending_states(
             [
@@ -654,47 +386,36 @@ class TestWalletSimulator:
                         }
                     },
                 ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
+                WalletStateTransition(),
             ]
         )
 
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK)
-        await time_out_assert(20, wsm_2.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK)
-        txs_response = await env.rpc_client.get_transactions(
+        for env in (sender, recipient):
+            await time_out_assert(
+                20, env.wallet_state_manager.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK
+            )
+        txs_response = await sender.rpc_client.get_transactions(
             GetTransactions(
-                wallet_id=env.xch_wallet.id(),
-                type_filter=TransactionTypeFilter(
-                    values=[
-                        uint8(TransactionType.INCOMING_CLAWBACK_SEND.value),
-                        uint8(TransactionType.OUTGOING_CLAWBACK.value),
-                    ],
-                    mode=uint8(1),
+                wallet_id=sender.xch_wallet.id(),
+                type_filter=TransactionTypeFilter.include(
+                    [TransactionType.INCOMING_CLAWBACK_SEND, TransactionType.OUTGOING_CLAWBACK]
                 ),
             ),
         )
         assert len(txs_response.transactions) == 2
-        assert txs_response.transactions[0].confirmed
-        assert txs_response.transactions[1].confirmed
+        assert all(tx.confirmed for tx in txs_response.transactions)
 
-        txs_response = await env_2.rpc_client.get_transactions(
+        txs_response = await recipient.rpc_client.get_transactions(
             GetTransactions(
-                wallet_id=env_2.xch_wallet.id(),
-                type_filter=TransactionTypeFilter(
-                    values=[
-                        uint8(TransactionType.INCOMING_CLAWBACK_RECEIVE.value),
-                        uint8(TransactionType.OUTGOING_CLAWBACK.value),
-                    ],
-                    mode=uint8(1),
+                wallet_id=recipient.xch_wallet.id(),
+                type_filter=TransactionTypeFilter.include(
+                    [TransactionType.INCOMING_CLAWBACK_RECEIVE, TransactionType.OUTGOING_CLAWBACK]
                 ),
             ),
         )
         assert len(txs_response.transactions) == 1
         assert txs_response.transactions[0].confirmed
-        interested_coins = await wsm_2.interested_store.get_interested_coin_ids()
-        assert merkle_coin.name() not in set(interested_coins)
+        assert coin_id not in await recipient.wallet_state_manager.interested_store.get_interested_coin_ids()
 
     @pytest.mark.parametrize(
         "wallet_environments",
@@ -815,103 +536,47 @@ class TestWalletSimulator:
 
     @pytest.mark.parametrize(
         "wallet_environments",
-        [{"num_environments": 2, "blocks_needed": [1, 1], "reuse_puzhash": True}],
+        [{"num_environments": 2, "blocks_needed": [2, 1], "reuse_puzhash": True}],
         indirect=True,
     )
     @pytest.mark.limit_consensus_modes(reason="irrelevant")
     @pytest.mark.anyio
     async def test_wallet_clawback_claim_manual(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        env_2 = wallet_environments.environments[1]
-        wsm = env.wallet_state_manager
-        wsm_2 = env_2.wallet_state_manager
-
-        tx_amount_1 = 500
-        tx_amount_2 = 600
-        total_tx_amount = tx_amount_1 + tx_amount_2
-        async with wsm_2.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            normal_puzhash = await action_scope.get_puzzle_hash(wsm_2)
-        # Transfer to normal wallet
-        [tx_1] = await run_send_cmd(
-            wallet_environments,
-            env,
-            amount=uint64(tx_amount_1),
-            puzzle_hash=normal_puzhash,
-            clawback_time=5,
-        )
-        [tx_2] = await run_send_cmd(
-            wallet_environments,
-            env,
-            amount=uint64(tx_amount_2),
-            puzzle_hash=normal_puzhash,
-            clawback_time=5,
-        )
-
+        sender, recipient = wallet_environments.environments
+        async with recipient.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as scope:
+            recipient_ph = await scope.get_puzzle_hash(recipient.wallet_state_manager)
+        amounts = [500, 600, 700]
+        total_tx_amount = sum(amounts)
+        coin_ids = []
+        for amount in amounts:
+            [tx] = await run_send_cmd(
+                wallet_environments, sender, amount=uint64(amount), puzzle_hash=recipient_ph, clawback_time=5
+            )
+            [clawback_coin] = [coin for coin in tx.additions if coin.amount == amount]
+            coin_ids.append(clawback_coin.name())
         await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * total_tx_amount,
-                            "<=#spendable_balance": -1 * total_tx_amount,
-                            "<=#max_send_amount": -1 * total_tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 2,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * total_tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -2,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
+            [outgoing_xch_with_change(total_tx_amount, inputs=3, change_coins=3), WalletStateTransition()]
         )
+        for env in (sender, recipient):
+            await time_out_assert(
+                20, env.wallet_state_manager.coin_store.count_small_unspent, 3, 1000, CoinType.CLAWBACK
+            )
 
-        # Check merkle coins
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 2, 1000, CoinType.CLAWBACK)
-        await time_out_assert(20, wsm_2.coin_store.count_small_unspent, 2, 1000, CoinType.CLAWBACK)
-
-        # Farm a block to pass timelock
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
-        )
-
-        # Claim merkle coin
-        merkle_coin_1 = tx_1.additions[0] if tx_1.additions[0].amount == tx_amount_1 else tx_1.additions[1]
-        merkle_coin_2 = tx_2.additions[0] if tx_2.additions[0].amount == tx_amount_2 else tx_2.additions[1]
+        # Once the coins are mature, reject invalid records, then claim the repaired coin on its own
+        # without a fee and the other two in one fee-paying batch.
+        await wallet_environments.process_pending_states([WalletStateTransition(), WalletStateTransition()])
+        await check_invalid_clawback_claims(wallet_environments, recipient, coin_ids[0])
+        [single] = await run_clawback_cmd(wallet_environments, recipient, coin_ids=coin_ids[:1])
+        assert [coin.name() for coin in single.removals] == coin_ids[:1]
         test_fee = 10
-        clawback_transactions = await run_clawback_cmd(
-            wallet_environments,
-            env_2,
-            coin_ids=[merkle_coin_1.name(), merkle_coin_2.name()],
-            fee=uint64(test_fee),
-        )
-        assert len(clawback_transactions) == 1
+        [batch] = await run_clawback_cmd(wallet_environments, recipient, coin_ids=coin_ids[1:], fee=uint64(test_fee))
+        assert batch.spend_bundle is not None
+        assert set(coin_ids[1:]) <= {coin.name() for coin in batch.spend_bundle.removals()}
+        assert estimate_fees(batch.spend_bundle) == test_fee
 
         await wallet_environments.process_pending_states(
             [
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
+                WalletStateTransition(),
                 WalletStateTransition(
                     pre_block_balance_updates={
                         1: {
@@ -919,7 +584,7 @@ class TestWalletSimulator:
                             "<=#spendable_balance": -1 * total_tx_amount,
                             "<=#max_send_amount": -1 * total_tx_amount,
                             ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 3,  # 1 for fee, 2 for clawback
+                            "pending_coin_removal_count": 4,  # one fee coin and three clawbacks
                         }
                     },
                     post_block_balance_updates={
@@ -928,88 +593,30 @@ class TestWalletSimulator:
                             ">=#spendable_balance": 1,  # any amount increase
                             ">=#max_send_amount": 1,  # any amount increase
                             "<=#pending_change": -1,  # any amount decrease
-                            "unspent_coin_count": 2,
-                            "pending_coin_removal_count": -3,
+                            "unspent_coin_count": 3,
+                            "pending_coin_removal_count": -4,
                         }
                     },
                 ),
             ]
         )
 
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK)
-        await time_out_assert(20, wsm_2.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK)
-
-        txs_response = await env.rpc_client.get_transactions(
+        for env in (sender, recipient):
+            await time_out_assert(
+                20, env.wallet_state_manager.coin_store.count_small_unspent, 0, 1000, CoinType.CLAWBACK
+            )
+        already_claimed = await recipient.rpc_client.spend_clawback_coins(
+            SpendClawbackCoins(coin_ids=coin_ids), tx_config=wallet_environments.tx_config
+        )
+        assert already_claimed.transaction_ids == []
+        txs_response = await sender.rpc_client.get_transactions(
             GetTransactions(
-                wallet_id=env.xch_wallet.id(),
-                type_filter=TransactionTypeFilter(
-                    values=[
-                        uint8(TransactionType.INCOMING_CLAWBACK_SEND.value),
-                    ],
-                    mode=uint8(1),
-                ),
+                wallet_id=sender.xch_wallet.id(),
+                type_filter=TransactionTypeFilter.include([TransactionType.INCOMING_CLAWBACK_SEND]),
             ),
         )
-        assert len(txs_response.transactions) == 2
-        assert txs_response.transactions[0].confirmed
-        assert txs_response.transactions[1].confirmed
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 1, "blocks_needed": [1], "trusted": True, "reuse_puzhash": True}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_get_clawback_coins(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        wsm = env.wallet_state_manager
-
-        tx_amount = 500
-        [tx] = await run_send_cmd(
-            wallet_environments,
-            env,
-            amount=uint64(tx_amount),
-            puzzle_hash=bytes32.zeros,
-            clawback_time=5,
-        )
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={},
-                ),
-            ]
-        )
-
-        # Check merkle coins
-        await time_out_assert(20, wsm.coin_store.count_small_unspent, 1, 1000, CoinType.CLAWBACK)
-        # clawback merkle coin
-        merkle_coin = tx.additions[0] if tx.additions[0].amount == tx_amount else tx.additions[1]
-        resp = await env.rpc_client.get_coin_records(GetCoinRecords(wallet_id=uint32(1), coin_type=uint8(1)))
-        assert len(resp.coin_records) == 1
-        assert resp.coin_records[0].id == merkle_coin.name()
+        assert {tx.name for tx in txs_response.transactions} == set(coin_ids)
+        assert all(tx.confirmed for tx in txs_response.transactions)
 
     @pytest.mark.parametrize(
         "wallet_environments",
@@ -1261,6 +868,14 @@ class TestWalletSimulator:
         env = wallet_environments.environments[0]
         wallet = env.xch_wallet
 
+        async def reward_ids(expected_blocks: int) -> set[bytes32]:
+            txs = await env.wallet_state_manager.get_all_transactions(wallet.id())
+            assert len(txs) == 2 * expected_blocks
+            assert sum(tx.type == TransactionType.COINBASE_REWARD.value for tx in txs) == expected_blocks
+            assert sum(tx.type == TransactionType.FEE_REWARD.value for tx in txs) == expected_blocks
+            return {tx.name for tx in txs}
+
+        permanent_rewards = await reward_ids(3)
         peak = full_node_api.full_node.blockchain.get_peak()
         assert peak is not None
         permanent_height = peak.height  # The height of the blocks we will not reorg
@@ -1268,6 +883,7 @@ class TestWalletSimulator:
         extra_blocks = 2
         await full_node_api.farm_blocks_to_wallet(count=extra_blocks, wallet=wallet)
         await full_node_api.wait_for_wallet_synced(wallet_node=env.node, timeout=5)
+        assert permanent_rewards < await reward_ids(3 + extra_blocks)
         await env.change_balances(
             {
                 1: {
@@ -1279,6 +895,7 @@ class TestWalletSimulator:
                 }
             }
         )
+        await env.check_balances()
 
         await full_node_api.reorg_from_index_to_new_index(
             ReorgProtocol(
@@ -1287,6 +904,7 @@ class TestWalletSimulator:
         )
 
         await full_node_api.wait_for_wallet_synced(wallet_node=env.node, timeout=5)
+        assert await reward_ids(3) == permanent_rewards
 
         await env.change_balances(
             {
@@ -1299,6 +917,7 @@ class TestWalletSimulator:
                 }
             }
         )
+        await env.check_balances()
 
     @pytest.mark.parametrize("trusted", [True, False])
     @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
@@ -1366,259 +985,67 @@ class TestWalletSimulator:
 
     @pytest.mark.parametrize(
         "wallet_environments",
-        [{"num_environments": 2, "blocks_needed": [1, 1]}],
+        [{"num_environments": 2, "blocks_needed": [1, 0]}],
         indirect=True,
     )
     @pytest.mark.limit_consensus_modes(reason="irrelevant")
     @pytest.mark.anyio
-    async def test_wallet_make_transaction_hop(self, wallet_environments: WalletTestFramework) -> None:
-        env_0 = wallet_environments.environments[0]
-        env_1 = wallet_environments.environments[1]
-        wallet_0 = env_0.xch_wallet
-        wallet_1 = env_1.xch_wallet
+    async def test_wallet_transaction_round_trip(self, wallet_environments: WalletTestFramework) -> None:
+        sender, recipient = wallet_environments.environments
+        tx_config = wallet_environments.tx_config
+        # The unfunded recipient needs a first address, even when change addresses are reused.
+        async with recipient.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as scope:
+            recipient_ph = await scope.get_puzzle_hash(recipient.wallet_state_manager)
 
-        tx_amount = 10
-        async with wallet_1.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            wallet_1_ph = await action_scope.get_puzzle_hash(wallet_1.wallet_state_manager)
-        async with wallet_0.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            await wallet_0.generate_signed_transaction(
-                [uint64(tx_amount)],
-                [wallet_1_ph],
-                action_scope,
-                uint64(0),
+        # The fee puts the debit just over one pool reward, forcing a two-input spend.
+        amount = uint64(1_750_000_000_000)
+        fee = uint64(10)
+        async with sender.wallet_state_manager.new_action_scope(tx_config, push=True) as scope:
+            await sender.xch_wallet.generate_signed_transaction(
+                [amount], [recipient_ph], scope, fee, memos=[[recipient_ph]]
             )
-
+        [outbound] = scope.side_effects.transactions
+        assert outbound.spend_bundle is not None
+        assert estimate_fees(outbound.spend_bundle) == fee
+        [payment] = [coin for coin in outbound.additions if coin.puzzle_hash == recipient_ph]
+        assert payment.amount == amount
+        sender_memos = await sender.rpc_client.get_transaction_memo(GetTransactionMemo(transaction_id=outbound.name))
+        assert sender_memos.memo_dict == {payment.name(): [recipient_ph]}
         await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": tx_amount,
-                            "unconfirmed_wallet_balance": tx_amount,
-                            "spendable_balance": tx_amount,
-                            "max_send_amount": tx_amount,
-                            "unspent_coin_count": 1,
-                        }
-                    },
-                ),
-            ]
+            [outgoing_xch_with_change(amount + fee, inputs=2), incoming_xch(amount)]
+        )
+        recipient_memos = await recipient.rpc_client.get_transaction_memo(
+            GetTransactionMemo(transaction_id=payment.name())
+        )
+        assert recipient_memos.memo_dict == sender_memos.memo_dict
+
+        # Spend that very coin back to the sender, this time with a fee but without a memo.
+        async with sender.wallet_state_manager.new_action_scope(tx_config, push=True) as scope:
+            sender_ph = await scope.get_puzzle_hash(sender.wallet_state_manager)
+        return_amount = uint64(50)
+        async with recipient.wallet_state_manager.new_action_scope(tx_config, push=True) as scope:
+            await recipient.xch_wallet.generate_signed_transaction([return_amount], [sender_ph], scope, fee)
+        [returned] = scope.side_effects.transactions
+        assert returned.spend_bundle is not None
+        [spend] = returned.spend_bundle.coin_spends
+        assert spend.coin == payment
+        assert estimate_fees(returned.spend_bundle) == fee
+        [change] = [coin for coin in returned.additions if coin.puzzle_hash != sender_ph]
+        assert (change.puzzle_hash == payment.puzzle_hash) == tx_config.reuse_puzhash
+        await recipient.wallet_state_manager.add_pending_transactions([returned])
+        await wallet_environments.process_pending_states(
+            [incoming_xch(return_amount), outgoing_xch_with_change(return_amount + fee)]
         )
 
-        tx_amount = 5
-        async with wallet_0.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            wallet_0_ph = await action_scope.get_puzzle_hash(wallet_0.wallet_state_manager)
-        async with wallet_1.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            await wallet_1.generate_signed_transaction([uint64(tx_amount)], [wallet_0_ph], action_scope, uint64(0))
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": tx_amount,
-                            "unconfirmed_wallet_balance": tx_amount,
-                            "spendable_balance": tx_amount,
-                            "max_send_amount": tx_amount,
-                            "unspent_coin_count": 1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount,
-                            "<=#spendable_balance": -1 * tx_amount,
-                            "<=#max_send_amount": -1 * tx_amount,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 1,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -1,
-                        }
-                    },
-                ),
-            ]
-        )
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 2, "blocks_needed": [1, 1]}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_make_transaction_with_fee(self, wallet_environments: WalletTestFramework) -> None:
-        env_0 = wallet_environments.environments[0]
-        env_1 = wallet_environments.environments[1]
-        wallet_0 = env_0.xch_wallet
-        wallet_1 = env_1.xch_wallet
-
-        tx_amount = 1_750_000_000_000  # ensures we grab both coins
-        tx_fee = 10
-        async with wallet_1.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            wallet_1_ph = await action_scope.get_puzzle_hash(wallet_1.wallet_state_manager)
-        async with wallet_0.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            await wallet_0.generate_signed_transaction(
-                [uint64(tx_amount)],
-                [wallet_1_ph],
-                action_scope,
-                uint64(tx_fee),
-            )
-        [tx] = action_scope.side_effects.transactions
-        assert tx.spend_bundle is not None
-
-        fees = estimate_fees(tx.spend_bundle)
-        assert fees == tx_fee
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount - tx_fee,
-                            "<=#spendable_balance": -1 * tx_amount - tx_fee,
-                            "<=#max_send_amount": -1 * tx_amount - tx_fee,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 2,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount - tx_fee,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -2,
-                            "unspent_coin_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": tx_amount,
-                            "unconfirmed_wallet_balance": tx_amount,
-                            "spendable_balance": tx_amount,
-                            "max_send_amount": tx_amount,
-                            "unspent_coin_count": 1,
-                        }
-                    },
-                ),
-            ]
-        )
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 2, "blocks_needed": [1, 1]}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes(reason="irrelevant")
-    @pytest.mark.anyio
-    async def test_wallet_make_transaction_with_memo(self, wallet_environments: WalletTestFramework) -> None:
-        env_0 = wallet_environments.environments[0]
-        env_1 = wallet_environments.environments[1]
-        wallet_0 = env_0.xch_wallet
-        wallet_1 = env_1.xch_wallet
-
-        tx_amount = 1_750_000_000_000  # ensures we grab both coins
-        tx_fee = 10
-        async with wallet_1.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            ph_2 = await action_scope.get_puzzle_hash(wallet_1.wallet_state_manager)
-        async with wallet_0.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            await wallet_0.generate_signed_transaction(
-                [uint64(tx_amount)], [ph_2], action_scope, uint64(tx_fee), memos=[[ph_2]]
-            )
-        [tx] = action_scope.side_effects.transactions
-        assert tx.spend_bundle is not None
-
-        fees = estimate_fees(tx.spend_bundle)
-        assert fees == tx_fee
-
-        memo_response = await env_0.rpc_client.get_transaction_memo(GetTransactionMemo(transaction_id=tx.name))
-        assert len(memo_response.memo_dict) == 1
-        assert next(iter(memo_response.memo_dict.values()))[0] == ph_2
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        1: {
-                            "unconfirmed_wallet_balance": -1 * tx_amount - tx_fee,
-                            "<=#spendable_balance": -1 * tx_amount - tx_fee,
-                            "<=#max_send_amount": -1 * tx_amount - tx_fee,
-                            ">=#pending_change": 1,  # any amount increase
-                            "pending_coin_removal_count": 2,
-                        }
-                    },
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": -1 * tx_amount - tx_fee,
-                            ">=#spendable_balance": 1,  # any amount increase
-                            ">=#max_send_amount": 1,  # any amount increase
-                            "<=#pending_change": -1,  # any amount decrease
-                            "pending_coin_removal_count": -2,
-                            "unspent_coin_count": -1,
-                        }
-                    },
-                ),
-                WalletStateTransition(
-                    pre_block_balance_updates={},
-                    post_block_balance_updates={
-                        1: {
-                            "confirmed_wallet_balance": tx_amount,
-                            "unconfirmed_wallet_balance": tx_amount,
-                            "spendable_balance": tx_amount,
-                            "max_send_amount": tx_amount,
-                            "unspent_coin_count": 1,
-                        }
-                    },
-                ),
-            ]
-        )
-
-        tx_id = None
-        for coin in tx.additions:
-            if coin.amount == tx_amount:
-                tx_id = coin.name()
-        assert tx_id is not None
-        memo_response = await env_1.rpc_client.get_transaction_memo(GetTransactionMemo(transaction_id=tx_id))
-        assert len(memo_response.memo_dict) == 1
-        assert next(iter(memo_response.memo_dict.values()))[0] == ph_2
+        # Finally spend the change through the CLI, without a fee, to an external address.
+        [external] = await run_send_cmd(wallet_environments, recipient, amount=uint64(10), puzzle_hash=bytes32.zeros)
+        assert external.spend_bundle is not None
+        assert external.removals == [change]
+        assert estimate_fees(external.spend_bundle) == 0
+        await wallet_environments.process_pending_states([WalletStateTransition(), outgoing_xch_with_change(10)])
+        async with recipient.wallet_state_manager.new_action_scope(tx_config, push=False) as scope:
+            [selected] = await recipient.xch_wallet.select_coins(uint64(0), scope)
+        assert await recipient.xch_wallet.match_hinted_coin(selected, selected.puzzle_hash)
 
     @pytest.mark.parametrize(
         "wallet_environments",
@@ -2153,44 +1580,31 @@ class TestWalletSimulator:
     )
     @pytest.mark.limit_consensus_modes
     @pytest.mark.anyio
-    async def test_forced_new_puzzle_hash(self, wallet_environments: WalletTestFramework) -> None:
+    async def test_wallet_puzzle_hash_commitment(self, wallet_environments: WalletTestFramework) -> None:
         env = wallet_environments.environments[0]
         wallet = env.xch_wallet
+        store = env.wallet_state_manager.puzzle_store
+        used_before = await store.get_used_count(wallet.id())
 
+        # A dry run may allocate a fresh hash but must leave it available to the next scope.
+        async with env.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=False) as scope:
+            uncommitted = await scope.get_puzzle_hash(env.wallet_state_manager, override_reuse_puzhash_with=False)
+        assert await store.get_used_count(wallet.id()) == used_before
+
+        # Equal payment and change to the same address would produce duplicate coins.
+        # The pushed spend must commit a fresh change hash despite reuse being enabled.
         with wallet_environments.new_puzzle_hashes_allowed():
-            async with wallet.wallet_state_manager.new_action_scope(
-                wallet_environments.tx_config, push=True
-            ) as action_scope:
-                coins = await wallet.select_coins(uint64(1), action_scope)
-                coin_list = list(coins)
-                assert len(coin_list) == 1
+            async with env.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as scope:
+                coins = await wallet.select_coins(uint64(1), scope)
+                [coin] = coins
                 await wallet.generate_signed_transaction(
-                    [uint64(coin_list[0].amount / 2)],
-                    [coin_list[0].puzzle_hash],
-                    action_scope,
-                    coins=coins,
+                    [uint64(coin.amount // 2)], [coin.puzzle_hash], scope, coins=coins
                 )
-        [tx] = action_scope.side_effects.transactions
+        [tx] = scope.side_effects.transactions
         assert tx.spend_bundle is not None
-        assert len(list(set(coin.puzzle_hash for coin in tx.spend_bundle.additions()))) == 2
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [{"num_environments": 1, "blocks_needed": [1], "reuse_puzhash": True, "trusted": True}],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes
-    @pytest.mark.anyio
-    async def test_puzzle_hashes_not_committed(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        wallet = env.xch_wallet
-
-        # Our framework
-        async with wallet.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config,
-            push=False,
-        ) as action_scope:
-            await action_scope.get_puzzle_hash(wallet.wallet_state_manager, override_reuse_puzhash_with=False)
+        assert uncommitted != coin.puzzle_hash
+        assert {addition.puzzle_hash for addition in tx.spend_bundle.additions()} == {coin.puzzle_hash, uncommitted}
+        assert await store.get_used_count(wallet.id()) > used_before
 
 
 def test_wallet_command_parsing() -> None:

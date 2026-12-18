@@ -606,20 +606,15 @@ async def test_did_find_lost_did(wallet_environments: WalletTestFramework, capsy
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1]}], indirect=True)
 @pytest.mark.anyio
-async def test_did_transfer(wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]) -> None:
+async def test_did_update_metadata_and_transfer(
+    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
+) -> None:
     env_0, env_1 = wallet_environments.environments
     env_0.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
     env_1.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
     fee = uint64(1000)
 
-    await create_did_via_cli(
-        wallet_environments,
-        env_0,
-        amount=101,
-        name="Profile 1",
-        metadata={"Twitter": "https://twitter.com/myusername", "GitHub": "测试"},
-    )
-    did_wallet_1 = await get_did_wallet(env_0)
+    did_wallet_1 = await create_did_via_cli(wallet_environments, env_0, amount=101, fee=fee, name="Profile 1")
     assert did_wallet_1.get_name() == "Profile 1"
 
     await wallet_environments.process_pending_states(
@@ -647,13 +642,11 @@ async def test_did_transfer(wallet_environments: WalletTestFramework, capsys: py
                 },
             ),
             WalletStateTransition(),
-            WalletStateTransition(
-                pre_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-                post_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-            ),
         ]
     )
 
+    # Confirm the update on the sender before checking that the new owner sees it.
+    await update_and_check_did_metadata(wallet_environments, env_0, did_wallet_1, fee, capsys)
     async with env_1.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
         new_puzhash = await action_scope.get_puzzle_hash(env_1.wallet_state_manager)
     target_address = CliAddress(
@@ -867,36 +860,28 @@ async def test_did_auto_transfer_limit(
 
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1]}], indirect=True)
-@pytest.mark.parametrize(
-    "recovery_list",
-    [
-        pytest.param(RecoveryList(ids=[]), id="program_nil"),
-        pytest.param(RecoveryList(tree_hash=NIL_TREEHASH), id="nil_treehash"),
-    ],
-)
 @pytest.mark.anyio
-async def test_get_info(
-    wallet_environments: WalletTestFramework,
-    capsys: pytest.CaptureFixture[str],
-    recovery_list: RecoveryList,
+async def test_get_info_with_empty_recovery_lists(
+    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env_0, env_1 = wallet_environments.environments
-    env_0.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
-    env_1.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
     fee = uint64(1000)
     did_amount = uint64(101)
 
     async with env_1.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
         ph_1 = await action_scope.get_puzzle_hash(env_1.wallet_state_manager)
 
-    with patch.object(DIDWallet, "recovery_list", new_callable=PropertyMock, return_value=recovery_list):
-        await create_did_via_cli(
-            wallet_environments, env_0, amount=did_amount, fee=fee, name="Profile 1", metadata={"twitter": "twitter"}
-        )
-    did_wallet_1 = await get_did_wallet(env_0)
-    assert did_wallet_1.get_name() == "Profile 1"
-    metadata = json.loads(did_wallet_1.did_info.metadata)
-    assert metadata["twitter"] == "twitter"
+    # Each independently funded wallet mints one representation. Both DIDs
+    # confirm in the same block, without sharing coin selection or DID state.
+    cases = ((env_0, RecoveryList(ids=[])), (env_1, RecoveryList(tree_hash=NIL_TREEHASH)))
+    for env, recovery_list in cases:
+        env.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
+        with patch.object(DIDWallet, "recovery_list", new_callable=PropertyMock, return_value=recovery_list):
+            did_wallet = await create_did_via_cli(
+                wallet_environments, env, amount=did_amount, fee=fee, name="Profile 1", metadata={"twitter": "twitter"}
+            )
+        assert did_wallet.get_name() == "Profile 1"
+        assert json.loads(did_wallet.did_info.metadata)["twitter"] == "twitter"
 
     await wallet_environments.process_pending_states(
         [
@@ -921,41 +906,36 @@ async def test_get_info(
                         "pending_coin_removal_count": -1,
                     },
                 },
-            ),
-            WalletStateTransition(),
-            WalletStateTransition(
-                pre_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-                post_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-            ),
+            )
+            for _ in cases
         ]
     )
 
-    assert did_wallet_1.did_info.origin_coin is not None
-    coin_id_as_bech32 = encode_puzzle_hash(did_wallet_1.did_info.origin_coin.name(), AddressType.DID.value)
-    capsys.readouterr()
-    await DidGetDetailsCMD(
-        rpc_info=wallet_environments.cmd_tx_endpoint_args(env_0)["rpc_info"],
-        coin_id=did_wallet_1.did_info.origin_coin.name().hex(),
-        latest=True,
-    ).run()
-    output = capsys.readouterr().out
-    assert coin_id_as_bech32 in output
-    assert "twitter" in output
+    for env, recovery_list in cases:
+        did_wallet = await get_did_wallet(env)
+        assert did_wallet.did_info.origin_coin is not None
+        launcher_id = did_wallet.did_info.origin_coin.name()
+        coin_id_as_bech32 = encode_puzzle_hash(launcher_id, AddressType.DID.value)
+        capsys.readouterr()
+        await DidGetDetailsCMD(
+            rpc_info=wallet_environments.cmd_tx_endpoint_args(env)["rpc_info"], coin_id=launcher_id.hex(), latest=True
+        ).run()
+        output = capsys.readouterr().out
+        assert coin_id_as_bech32 in output
+        assert "twitter" in output
 
-    response = await env_0.rpc_client.get_did_info(DIDGetInfo(coin_id=did_wallet_1.did_info.origin_coin.name().hex()))
-    response_with_bech32 = await env_0.rpc_client.get_did_info(DIDGetInfo(coin_id=coin_id_as_bech32))
-    assert response == response_with_bech32
-    assert response.did_id == coin_id_as_bech32
-    assert response.launcher_id == did_wallet_1.did_info.origin_coin.name()
-    assert did_wallet_1.did_info.current_inner is not None
-    assert response.full_puzzle == create_singleton_puzzle(
-        did_wallet_1.did_info.current_inner, did_wallet_1.did_info.origin_coin.name()
-    )
-    assert response.metadata["twitter"] == "twitter"
-    assert response.latest_coin == (await did_wallet_1.get_coin()).name()
-    assert response.num_verification == 0
-    assert response.recovery_list_hash == recovery_list.ids_hash
-    assert decode_puzzle_hash(response.p2_address) == response.hints[0]
+        response = await env.rpc_client.get_did_info(DIDGetInfo(coin_id=launcher_id.hex()))
+        response_with_bech32 = await env.rpc_client.get_did_info(DIDGetInfo(coin_id=coin_id_as_bech32))
+        assert response == response_with_bech32
+        assert response.did_id == coin_id_as_bech32
+        assert response.launcher_id == launcher_id
+        assert did_wallet.did_info.current_inner is not None
+        assert response.full_puzzle == create_singleton_puzzle(did_wallet.did_info.current_inner, launcher_id)
+        assert response.metadata["twitter"] == "twitter"
+        assert response.latest_coin == (await did_wallet.get_coin()).name()
+        assert response.num_verification == 0
+        assert response.recovery_list_hash == recovery_list.ids_hash
+        assert decode_puzzle_hash(response.p2_address) == response.hints[0]
 
     async with env_0.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
         coin = (await env_0.xch_wallet.select_coins(uint64(1), action_scope)).pop()
@@ -1011,10 +991,19 @@ async def test_get_info(
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
 @pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
 @pytest.mark.anyio
-async def test_message_spend(wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]) -> None:
+async def test_did_sign_message_and_message_spend(
+    wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = wallet_environments.environments[0]
     env.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
-    await create_did_via_cli(wallet_environments, env, amount=101, fee=uint64(1000))
+    did_wallet = await create_did_via_cli(
+        wallet_environments,
+        env,
+        amount=101,
+        fee=uint64(1000),
+        name="Profile 1",
+        metadata={"Twitter": "https://twitter.com/myusername", "GitHub": "测试"},
+    )
     await wallet_environments.process_pending_states(
         [
             WalletStateTransition(
@@ -1042,6 +1031,8 @@ async def test_message_spend(wallet_environments: WalletTestFramework, capsys: p
         ]
     )
 
+    # Signing is read-only; exercise every signing mode before spending the same DID.
+    await check_did_message_signatures(wallet_environments, env, did_wallet, capsys)
     capsys.readouterr()
     await DidMessageSpendCMD(
         **{
@@ -1095,41 +1086,13 @@ async def test_message_spend(wallet_environments: WalletTestFramework, capsys: p
     assert conditions[ConditionOpcode.CREATE_PUZZLE_ANNOUNCEMENT][0].vars[0].hex() == "0def"
 
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
-@pytest.mark.anyio
-async def test_update_metadata(wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]) -> None:
-    env = wallet_environments.environments[0]
-    env.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
-    fee = uint64(1000)
-    did_wallet_1 = await create_did_via_cli(wallet_environments, env, amount=101, fee=fee)
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "init": True,
-                        "unconfirmed_wallet_balance": 101,
-                        "pending_change": 101,
-                        "pending_coin_removal_count": 1,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "confirmed_wallet_balance": 101,
-                        "spendable_balance": 101,
-                        "max_send_amount": 101,
-                        "unspent_coin_count": 1,
-                        "pending_change": -101,
-                        "pending_coin_removal_count": -1,
-                    },
-                },
-            ),
-        ]
-    )
-
+async def update_and_check_did_metadata(
+    wallet_environments: WalletTestFramework,
+    env: WalletEnvironment,
+    did_wallet_1: DIDWallet,
+    fee: uint64,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     assert did_wallet_1.did_info.current_inner is not None
     puzhash = did_wallet_1.did_info.current_inner.get_tree_hash()
     parent_num = get_parent_num(did_wallet_1)
@@ -1150,7 +1113,7 @@ async def test_update_metadata(wallet_environments: WalletTestFramework, capsys:
         transaction_writer=TransactionsOut(transaction_file_out=None),
         tx_config_loader=wallet_environments.cmd_tx_endpoint_args(env)["tx_config_loader"],
         wallet_id=env.wallet_aliases["did"],
-        metadata=json.dumps({"Twitter": "http://www.twitter.com"}),
+        metadata=json.dumps({"Twitter": "https://twitter.com/myusername", "GitHub": "测试"}),
         fee=fee,
         push=True,
         valid_at=None,
@@ -1168,6 +1131,7 @@ async def test_update_metadata(wallet_environments: WalletTestFramework, capsys:
                     "did": {"confirmed_wallet_balance": 0, "set_remainder": True},
                 },
             ),
+            WalletStateTransition(),
         ],
         post_reorg_balance_differences=[
             WalletStateTransition(
@@ -1187,54 +1151,13 @@ async def test_update_metadata(wallet_environments: WalletTestFramework, capsys:
     assert did_wallet_1.did_info.metadata.find("Twitter") > 0
 
 
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.PLAIN], reason="irrelevant")
-@pytest.mark.parametrize("wallet_environments", [{"num_environments": 1, "blocks_needed": [1]}], indirect=True)
-@pytest.mark.anyio
-async def test_did_sign_message(wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]) -> None:
-    env = wallet_environments.environments[0]
-    env.wallet_aliases = {"xch": 1, "did": 2, "nft": 3}
+async def check_did_message_signatures(
+    wallet_environments: WalletTestFramework,
+    env: WalletEnvironment,
+    did_wallet_1: DIDWallet,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     api_0 = env.rpc_api
-    fee = uint64(1000)
-
-    did_wallet_1 = await create_did_via_cli(
-        wallet_environments,
-        env,
-        name="Profile 1",
-        amount=101,
-        fee=fee,
-        metadata={"Twitter": "https://twitter.com/myusername", "GitHub": "测试"},
-    )
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "init": True,
-                        "unconfirmed_wallet_balance": 101,
-                        "pending_change": 101,
-                        "pending_coin_removal_count": 1,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "did": {
-                        "confirmed_wallet_balance": 101,
-                        "spendable_balance": 101,
-                        "max_send_amount": 101,
-                        "unspent_coin_count": 1,
-                        "pending_change": -101,
-                        "pending_coin_removal_count": -1,
-                    },
-                },
-            ),
-            WalletStateTransition(),
-            WalletStateTransition(
-                pre_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-                post_block_balance_updates={"xch": {"set_remainder": True}, "did": {"set_remainder": True}},
-            ),
-        ]
-    )
 
     assert did_wallet_1.did_info.origin_coin is not None
     did_id = encode_puzzle_hash(did_wallet_1.did_info.origin_coin.name(), AddressType.DID.value)
@@ -1268,7 +1191,6 @@ async def test_did_sign_message(wallet_environments: WalletTestFramework, capsys
             is_hex=True,
         )
     )
-    puzzle = Program.to((CHIP_0002_SIGN_MESSAGE_PREFIX, bytes.fromhex(message)))
     puzzle = Program.to((CHIP_0002_SIGN_MESSAGE_PREFIX, bytes.fromhex(message)))
     assert AugSchemeMPL.verify(
         response.pubkey,

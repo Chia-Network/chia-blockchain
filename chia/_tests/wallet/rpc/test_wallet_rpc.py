@@ -8,7 +8,7 @@ import re
 from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
@@ -74,7 +74,7 @@ from chia.protocols.outbound_message import NodeType
 from chia.rpc.rpc_client import ResponseFailureError
 from chia.simulator.full_node_simulator import FullNodeSimulator
 from chia.types.blockchain_format.coin import Coin, coin_as_list
-from chia.types.blockchain_format.program import Program
+from chia.types.blockchain_format.program import Program, run
 from chia.types.coin_spend import make_spend
 from chia.types.fee_rate import FeeRate
 from chia.types.signing_mode import SigningMode
@@ -490,38 +490,6 @@ async def test_push_transactions(wallet_environments: WalletTestFramework, capsy
 
 @pytest.mark.parametrize(
     "wallet_environments",
-    [
-        {
-            "num_environments": 1,
-            "blocks_needed": [1],
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_get_balance(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    wallet: Wallet = env.xch_wallet
-    wallet_node: WalletNode = env.node
-    full_node_api: FullNodeSimulator = wallet_environments.full_node
-    wallet_rpc_client = env.rpc_client
-    async with wallet.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
-        cat_wallet = await CATWallet.create_new_cat_wallet(
-            wallet_node.wallet_state_manager,
-            wallet,
-            {"identifier": "genesis_by_id"},
-            uint64(100),
-            action_scope,
-        )
-    await full_node_api.wait_transaction_records_entered_mempool(action_scope.side_effects.transactions)
-    await full_node_api.wait_for_wallet_synced(wallet_node)
-    await assert_get_balance(wallet_rpc_client, wallet_node, wallet)
-    await assert_get_balance(wallet_rpc_client, wallet_node, cat_wallet)
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
     [{"num_environments": 1, "blocks_needed": [2], "reuse_puzhash": True, "trusted": True}],
     indirect=True,
 )
@@ -532,9 +500,11 @@ async def test_get_farmed_amount(wallet_environments: WalletTestFramework) -> No
     wallet_rpc_client = env.rpc_client
 
     get_farmed_amount_result = await wallet_rpc_client.get_farmed_amount(GetFarmedAmount())
+    first_timestamp = await wallet_rpc_client.get_timestamp_for_height(GetTimestampForHeight(height=uint32(1)))
     get_timestamp_for_height_result = await wallet_rpc_client.get_timestamp_for_height(
         GetTimestampForHeight(height=uint32(3))
     )  # genesis + 2
+    assert first_timestamp.timestamp <= get_timestamp_for_height_result.timestamp
 
     expected_result = GetFarmedAmountResponse(
         blocks_won=uint32(2),
@@ -547,19 +517,9 @@ async def test_get_farmed_amount(wallet_environments: WalletTestFramework) -> No
     )
     assert get_farmed_amount_result == expected_result
 
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [2], "reuse_puzhash": True, "trusted": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_get_farmed_amount_with_fee(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
+    # A subsequent block farmed by this wallet also earns the transaction fee.
     wallet: Wallet = env.xch_wallet
     full_node_api: FullNodeSimulator = wallet_environments.full_node
-    wallet_rpc_client = env.rpc_client
     wallet_node: WalletNode = env.node
 
     fee_amount = 100
@@ -578,21 +538,6 @@ async def test_get_farmed_amount_with_fee(wallet_environments: WalletTestFramewo
 
     result = await wallet_rpc_client.get_farmed_amount(GetFarmedAmount())
     assert result.fee_amount == fee_amount
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [1], "reuse_puzhash": True, "trusted": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_get_timestamp_for_height(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    client: WalletRpcClient = env.rpc_client
-
-    # This tests that the client returns successfully, rather than raising or returning something unexpected
-    await client.get_timestamp_for_height(GetTimestampForHeight(height=uint32(1)))
 
 
 @pytest.mark.parametrize(
@@ -648,49 +593,52 @@ async def test_get_fee_estimate(wallet_environments: WalletTestFramework) -> Non
 
 
 @pytest.mark.parametrize(
-    "output_args, fee, select_coin, is_cat",
-    [
-        ([(348026, None)], 0, False, False),
-        ([(1270495230, ["memo_1"]), (902347, ["memo_2"])], 1, True, False),
-        ([(84920, ["memo_1_0", "memo_1_1"]), (1, ["memo_2_0"])], 0, False, False),
-        (
-            [(32058710, ["memo_1_0", "memo_1_1"]), (1, ["memo_2_0"]), (923, ["memo_3_0", "memo_3_1"])],
-            32804,
-            True,
-            False,
-        ),
-        ([(1337, ["LEET"]), (81000, ["pingwei"])], 817, False, True),
-        ([(120000000000, None), (120000000000, None)], 10000000000, True, False),
-    ],
-)
-@pytest.mark.parametrize(
     "wallet_environments",
     [{"num_environments": 2, "blocks_needed": [2, 1], "config_overrides": {"automatically_add_unknown_cats": True}}],
     indirect=True,
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.anyio
-async def test_create_signed_transaction(
+async def test_create_signed_transaction(wallet_environments: WalletTestFramework) -> None:
+    sender, recipient = wallet_environments.environments
+    sender.wallet_aliases = {"xch": 1, "cat": 2}
+    recipient.wallet_aliases = {"xch": 1, "cat": 2}
+
+    # Spend an untouched 0.25 XCH reward exactly. Identical amounts need distinct destination puzzle hashes.
+    if not wallet_environments.tx_config.reuse_puzhash:
+        await _check_signed_transaction(
+            wallet_environments,
+            [(120_000_000_000, None), (120_000_000_000, None)],
+            fee=10_000_000_000,
+            select_coin=True,
+        )
+
+    await _check_signed_transaction(wallet_environments, [(348026, None)])
+    await _check_signed_transaction(
+        wallet_environments, [(1270495230, ["memo_1"]), (902347, ["memo_2"])], fee=1, select_coin=True
+    )
+    await _check_signed_transaction(wallet_environments, [(84920, ["memo_1_0", "memo_1_1"]), (1, ["memo_2_0"])])
+    await _check_signed_transaction(
+        wallet_environments,
+        [(32058710, ["memo_1_0", "memo_1_1"]), (1, ["memo_2_0"]), (923, ["memo_3_0", "memo_3_1"])],
+        fee=32804,
+        select_coin=True,
+    )
+    await _check_signed_transaction(wallet_environments, [(1337, ["LEET"]), (81000, ["pingwei"])], fee=817, is_cat=True)
+
+
+async def _check_signed_transaction(
     wallet_environments: WalletTestFramework,
     output_args: list[tuple[int, list[str] | None]],
-    fee: int,
-    select_coin: bool,
-    is_cat: bool,
+    *,
+    fee: int = 0,
+    select_coin: bool = False,
+    is_cat: bool = False,
 ) -> None:
-    if (
-        len(set(amount for amount, _ in output_args)) != len(output_args)
-        and wallet_environments.tx_config.reuse_puzhash
-    ):
-        pytest.skip("Skipping reuse_puzhash + identical amounts for simplicity sake")
-    env = wallet_environments.environments[0]
-    env_2 = wallet_environments.environments[1]
-
+    env, env_2 = wallet_environments.environments
     wallet_2: Wallet = env_2.xch_wallet
     wallet_1_rpc: WalletRpcClient = env.rpc_client
     full_node_rpc: FullNodeRpcClient = wallet_environments.full_node_rpc_client
-
-    env.wallet_aliases = {"xch": 1, "cat": 2}
-    env_2.wallet_aliases = {"xch": 1, "cat": 2}
 
     outputs = await create_tx_outputs(wallet_2, wallet_environments.tx_config, output_args)
     amount_outputs = sum(output.amount for output in outputs)
@@ -837,7 +785,7 @@ async def test_create_signed_transaction(
 
     # Assert every coin comes from the same parent
     additions: list[Coin] = spend_bundle.additions()
-    assert len({c.parent_coin_info for c in additions}) == 2 if is_cat else 1
+    assert len({c.parent_coin_info for c in additions}) == (2 if is_cat else 1)
 
     # Assert you can get the spend for each addition
     for addition in additions:
@@ -876,73 +824,45 @@ async def test_create_signed_transaction(
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.anyio
-async def test_create_signed_transaction_with_coin_announcement(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    env_2 = wallet_environments.environments[1]
+async def test_create_signed_transaction_with_announcements(wallet_environments: WalletTestFramework) -> None:
+    wallet_1, wallet_2 = wallet_environments.environments
+    hashed_message = std_hash(b"\xca" + std_hash(b"message"))
+    encoded_message = bytes(Program.to("a string"))
 
-    wallet_2: Wallet = env_2.xch_wallet
-    client: WalletRpcClient = env.rpc_client
-    client_node: FullNodeRpcClient = wallet_environments.full_node_rpc_client
-
-    signed_tx_amount = uint64(888000)
-    tx_coin_announcements = [
-        CreateCoinAnnouncement(
-            std_hash(b"\xca" + std_hash(b"message")),
-            std_hash(b"coin_id_1"),
+    # Each push uses a different funded wallet so the second spend cannot conflict with the first in the mempool.
+    for sender, recipient, announcements in (
+        (
+            wallet_1,
+            wallet_2,
+            (
+                CreateCoinAnnouncement(hashed_message, std_hash(b"coin_id_1")),
+                CreateCoinAnnouncement(encoded_message, std_hash(b"coin_id_2")),
+            ),
         ),
-        CreateCoinAnnouncement(
-            bytes(Program.to("a string")),
-            std_hash(b"coin_id_2"),
+        (
+            wallet_2,
+            wallet_1,
+            (
+                CreatePuzzleAnnouncement(hashed_message, std_hash(b"puzzle_hash_1")),
+                CreatePuzzleAnnouncement(encoded_message, std_hash(b"puzzle_hash_2")),
+            ),
         ),
-    ]
-    outputs = await create_tx_outputs(wallet_2, wallet_environments.tx_config, [(signed_tx_amount, None)])
-    tx_res: TransactionRecord = (
-        await client.create_signed_transactions(
-            CreateSignedTransaction(additions=outputs),
-            tx_config=wallet_environments.tx_config,
-            extra_conditions=(*tx_coin_announcements,),
-        )
-    ).signed_tx
-    assert_tx_amounts(tx_res, outputs, amount_fee=uint64(0), change_expected=True)
-    await assert_push_tx_error(client_node, tx_res)
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 2, "blocks_needed": [1, 1]}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_create_signed_transaction_with_puzzle_announcement(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    env_2 = wallet_environments.environments[1]
-
-    wallet_2: Wallet = env_2.xch_wallet
-    client: WalletRpcClient = env.rpc_client
-    client_node: FullNodeRpcClient = wallet_environments.full_node_rpc_client
-
-    signed_tx_amount = uint64(888000)
-    tx_puzzle_announcements = [
-        CreatePuzzleAnnouncement(
-            std_hash(b"\xca" + std_hash(b"message")),
-            std_hash(b"puzzle_hash_1"),
-        ),
-        CreatePuzzleAnnouncement(
-            bytes(Program.to("a string")),
-            std_hash(b"puzzle_hash_2"),
-        ),
-    ]
-    outputs = await create_tx_outputs(wallet_2, wallet_environments.tx_config, [(signed_tx_amount, None)])
-    tx_res = (
-        await client.create_signed_transactions(
-            CreateSignedTransaction(additions=outputs),
-            tx_config=wallet_environments.tx_config,
-            extra_conditions=(*tx_puzzle_announcements,),
-        )
-    ).signed_tx
-    assert_tx_amounts(tx_res, outputs, amount_fee=uint64(0), change_expected=True)
-    await assert_push_tx_error(client_node, tx_res)
+    ):
+        outputs = await create_tx_outputs(recipient.xch_wallet, wallet_environments.tx_config, [(888000, None)])
+        tx = (
+            await sender.rpc_client.create_signed_transactions(
+                CreateSignedTransaction(additions=outputs),
+                tx_config=wallet_environments.tx_config,
+                extra_conditions=announcements,
+            )
+        ).signed_tx
+        assert_tx_amounts(tx, outputs, amount_fee=uint64(0), change_expected=True)
+        assert tx.spend_bundle is not None
+        [spend] = tx.spend_bundle.coin_spends
+        conditions = list(run(spend.puzzle_reveal, Program.from_serialized(spend.solution)).as_iter())
+        for announcement in announcements:
+            assert announcement.to_program() in conditions
+        await wallet_environments.full_node_rpc_client.push_tx(tx.spend_bundle)
 
 
 @pytest.mark.parametrize(
@@ -3207,15 +3127,30 @@ async def test_get_coin_records_rpc(wallet_environments: WalletTestFramework) ->
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.anyio
-async def test_get_coin_records_rpc_limits(wallet_environments: WalletTestFramework) -> None:
+async def test_get_coin_records_rpc_limits(
+    wallet_environments: WalletTestFramework, monkeypatch: pytest.MonkeyPatch
+) -> None:
     env = wallet_environments.environments[0]
     wallet_node: WalletNode = env.node
     client: WalletRpcClient = env.rpc_client
     store = wallet_node.wallet_state_manager.coin_store
 
-    # Adjust the limits for faster testing
-    WalletRpcApi.max_get_coin_records_limit = uint32(5)
-    WalletRpcApi.max_get_coin_records_filter_items = uint32(5)
+    # Requests exceeding the default limits are rejected even with an empty store.
+    too_many_hashes = [bytes32.secret() for _ in range(WalletRpcApi.max_get_coin_records_filter_items + 1)]
+    too_many_amounts = [uint64(i) for i in range(WalletRpcApi.max_get_coin_records_filter_items + 1)]
+    for name, request in {
+        "limit": GetCoinRecords(limit=uint32(WalletRpcApi.max_get_coin_records_limit + 1)),
+        "coin_id_filter": GetCoinRecords(coin_id_filter=HashFilter.include(too_many_hashes)),
+        "puzzle_hash_filter": GetCoinRecords(puzzle_hash_filter=HashFilter.include(too_many_hashes)),
+        "parent_coin_id_filter": GetCoinRecords(parent_coin_id_filter=HashFilter.include(too_many_hashes)),
+        "amount_filter": GetCoinRecords(amount_filter=AmountFilter.include(too_many_amounts)),
+    }.items():
+        with pytest.raises(ValueError, match=name):
+            await client.get_coin_records(request)
+
+    # Exercise pagination and exactly-at-limit filters with a small data set.
+    monkeypatch.setattr(WalletRpcApi, "max_get_coin_records_limit", uint32(5))
+    monkeypatch.setattr(WalletRpcApi, "max_get_coin_records_filter_items", uint32(5))
 
     max_coins = WalletRpcApi.max_get_coin_records_limit * 10
     coin_records = [
@@ -3271,31 +3206,6 @@ async def test_get_coin_records_rpc_limits(wallet_environments: WalletTestFramew
         expected_records = [wallet_coin_record_with_metadata(coin) for coin in filter_records]
         for expected_record in expected_records:
             assert expected_record in response_records
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [0], "reuse_puzhash": True, "trusted": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_get_coin_records_rpc_failures(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    client: WalletRpcClient = env.rpc_client
-
-    too_many_hashes = [bytes32.secret() for i in range(WalletRpcApi.max_get_coin_records_filter_items + 1)]
-    too_many_amounts = [uint64(i) for i in range(WalletRpcApi.max_get_coin_records_filter_items + 1)]
-    # Run requests which exceeds the allowed limit and contain too much filter items
-    for name, request in {
-        "limit": GetCoinRecords(limit=uint32(WalletRpcApi.max_get_coin_records_limit + 1)),
-        "coin_id_filter": GetCoinRecords(coin_id_filter=HashFilter.include(too_many_hashes)),
-        "puzzle_hash_filter": GetCoinRecords(puzzle_hash_filter=HashFilter.include(too_many_hashes)),
-        "parent_coin_id_filter": GetCoinRecords(parent_coin_id_filter=HashFilter.include(too_many_hashes)),
-        "amount_filter": GetCoinRecords(amount_filter=AmountFilter.include(too_many_amounts)),
-    }.items():
-        with pytest.raises(ValueError, match=name):
-            await client.get_coin_records(request)
 
 
 @pytest.mark.parametrize(
@@ -3423,11 +3333,11 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
 # $ chia wallet sign_message -m $(echo -n 'hello world' | xxd -p)
 # -a xch1vk0dj7cx7d638h80mcuw70xqlnr56pmuhzajemn5ym02vhl3mzyqrrd4wp
 #
-@pytest.mark.parametrize(
-    ["rpc_request", "rpc_response"],
-    [
+async def _check_signature_vectors(client: WalletRpcClient) -> None:
+    cases: list[tuple[str, dict[str, str], VerifySignatureResponse]] = [
         # Valid signatures
         (
+            "keys sign",
             # chia keys sign -d "Let's eat, Grandma" -t "m/12381/8444/1/1"
             {
                 "message": "4c65742773206561742c204772616e646d61",  # Let's eat, Grandma
@@ -3443,6 +3353,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             VerifySignatureResponse(isValid=True),
         ),
         (
+            "CHIP-0002 without address",
             # chia wallet sign_message -m $(echo -n 'Happy happy joy joy' | xxd -p)
             # -a xch1e2pcue5q7t4sg8gygz3aht369sk78rzzs92zx65ktn9a9qurw35saajvkh
             {
@@ -3460,6 +3371,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             VerifySignatureResponse(isValid=True),
         ),
         (
+            "CHIP-0002 with address",
             # chia wallet sign_message -m $(echo -n 'Happy happy joy joy' | xxd -p)
             # -a xch1e2pcue5q7t4sg8gygz3aht369sk78rzzs92zx65ktn9a9qurw35saajvkh
             {
@@ -3478,6 +3390,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             VerifySignatureResponse(isValid=True),
         ),
         (
+            "delegated conditions",
             {
                 "message": "4f7a6f6e65",  # Ozone
                 "pubkey": (
@@ -3495,7 +3408,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
         ),
         # Negative tests
         (
-            # Message was modified
+            "modified message",
             {
                 "message": "4c6574277320656174204772616e646d61",  # Let's eat Grandma
                 "pubkey": (
@@ -3510,7 +3423,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             VerifySignatureResponse(isValid=False, error="Signature is invalid."),
         ),
         (
-            # Valid signature but address doesn't match pubkey
+            "valid signature for a different address",
             {
                 "message": "4861707079206861707079206a6f79206a6f79",  # Happy happy joy joy
                 "pubkey": (
@@ -3527,6 +3440,7 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             VerifySignatureResponse(isValid=False, error="Public key doesn't match the address"),
         ),
         (
+            "delegated conditions without signing mode",
             {
                 "message": "4f7a6f6e65",  # Ozone
                 "pubkey": (
@@ -3541,36 +3455,12 @@ async def test_notification_rpcs(wallet_environments: WalletTestFramework) -> No
             },
             VerifySignatureResponse(isValid=False, error="Public key doesn't match the address"),
         ),
-    ],
-)
-@pytest.mark.parametrize("prefix_hex_strings", [True, False], ids=["with 0x", "no 0x"])
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 1,
-            "blocks_needed": [1],
-            "reuse_puzhash": True,
-            "trusted": True,
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.anyio
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-async def test_verify_signature(
-    wallet_environments: WalletTestFramework,
-    rpc_request: dict[str, Any],
-    rpc_response: VerifySignatureResponse,
-    prefix_hex_strings: bool,
-) -> None:
-    updated_request = rpc_request.copy()
-    updated_request["pubkey"] = ("0x" if prefix_hex_strings else "") + updated_request["pubkey"]
-    updated_request["signature"] = ("0x" if prefix_hex_strings else "") + updated_request["signature"]
-    res = await wallet_environments.environments[0].rpc_client.verify_signature(
-        VerifySignature.from_json_dict(updated_request)
-    )
-    assert res == rpc_response
+    ]
+    for case, request, expected in cases:
+        for prefix in ("0x", ""):
+            encoded = {**request, "pubkey": prefix + request["pubkey"], "signature": prefix + request["signature"]}
+            result = await client.verify_signature(VerifySignature.from_json_dict(encoded))
+            assert result == expected, (case, prefix)
 
 
 @pytest.mark.parametrize(
@@ -3587,11 +3477,13 @@ async def test_verify_signature(
 )
 @pytest.mark.anyio
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
-async def test_sign_message_by_address(
+async def test_sign_message_by_address_and_verify_signature(
     wallet_environments: WalletTestFramework, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env = wallet_environments.environments[0]
     rpc_info = wallet_environments.cmd_tx_endpoint_args(env)["rpc_info"]
+
+    await _check_signature_vectors(env.rpc_client)
 
     message = "foo"
     capsys.readouterr()
@@ -3608,7 +3500,7 @@ async def test_sign_message_by_address(
     signature = G2Element.from_bytes(bytes.fromhex(output.split("Signature:")[1].split("\n")[0].strip()))
     signing_mode = output.split("Signing Mode:")[1].split("\n")[0].strip()
 
-    await env.rpc_client.verify_signature(
+    result = await env.rpc_client.verify_signature(
         VerifySignature(
             message=message,
             pubkey=pubkey,
@@ -3616,6 +3508,7 @@ async def test_sign_message_by_address(
             signing_mode=signing_mode,
         )
     )
+    assert result == VerifySignatureResponse(isValid=True)
 
 
 @pytest.mark.parametrize(
@@ -4047,8 +3940,8 @@ async def test_get_balances(wallet_environments: WalletTestFramework) -> None:
         "cat2": 3,
     }
 
-    # Creates a CAT wallet with 100 mojos and a CAT with 20 mojos
-    await client.create_new_wallet(
+    # Check individual balances while the first CAT mint is still pending.
+    first_cat = await client.create_new_wallet(
         CreateNewWallet(
             wallet_type=CreateNewWalletType.CAT_WALLET,
             mode=WalletCreationMode.NEW,
@@ -4058,7 +3951,12 @@ async def test_get_balances(wallet_environments: WalletTestFramework) -> None:
         ),
         tx_config=wallet_environments.tx_config,
     )
+    await wallet_environments.full_node.wait_transaction_records_entered_mempool(first_cat.transactions)
     await wallet_environments.full_node.wait_for_wallet_synced(env.node)
+    await assert_get_balance(client, env.node, env.xch_wallet)
+    await assert_get_balance(client, env.node, env.wallet_state_manager.wallets[first_cat.wallet_id])
+
+    # Mint another CAT, then check the confirmed balances for all wallets and for a subset.
     await client.create_new_wallet(
         CreateNewWallet(
             wallet_type=CreateNewWalletType.CAT_WALLET,
@@ -4917,9 +4815,7 @@ def test_send_transaction_multi_post_init() -> None:
 )
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
 @pytest.mark.anyio
-async def test_create_remote_wallet_via_create_new_wallet_is_singleton(
-    wallet_environments: WalletTestFramework,
-) -> None:
+async def test_remote_wallet_creation_and_registration_validation(wallet_environments: WalletTestFramework) -> None:
     env = wallet_environments.environments[0]
     response = await env.rpc_client.create_new_wallet(
         CreateNewWallet(wallet_type=CreateNewWalletType.REMOTE_WALLET, name="Remote Wallet #1", push=True),
@@ -4940,21 +4836,6 @@ async def test_create_remote_wallet_via_create_new_wallet_is_singleton(
     assert len(remote_wallets) == 1
     assert remote_wallets[0].id() == response.wallet_id
     assert remote_wallets[0].get_name() == "Remote Wallet #1"
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [1], "trusted": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
-@pytest.mark.anyio
-async def test_register_remote_coins_validates_wallet_id(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    response = await env.rpc_client.create_new_wallet(
-        CreateNewWallet(wallet_type=CreateNewWalletType.REMOTE_WALLET, name="Remote Wallet #1", push=True),
-        tx_config=wallet_environments.tx_config,
-    )
 
     # Main wallet id exists but is not a RemoteWallet.
     with pytest.raises(ValueError, match="type RemoteWallet is required"):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import click
 import pytest
@@ -26,6 +27,7 @@ from chia.cmds.signer import (
     SPIn,
     SPOut,
 )
+from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.types.blockchain_format.coin import Coin as ConsensusCoin
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
@@ -71,6 +73,7 @@ from chia.wallet.util.clvm_streamable import (
 )
 from chia.wallet.util.rpc_marshal import ALL_TRANSLATION_LAYERS
 from chia.wallet.wallet import Wallet
+from chia.wallet.wallet_puzzle_store import WalletPuzzleStore
 from chia.wallet.wallet_request_types import (
     ApplySignatures,
     ExecuteSigningInstructions,
@@ -79,6 +82,7 @@ from chia.wallet.wallet_request_types import (
     SubmitTransactions,
 )
 from chia.wallet.wallet_rpc_client import WalletRpcClient
+from chia.wallet.wallet_signer import WalletSigner
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 from chia.wallet.wallet_state_manager import WalletStateManager
 
@@ -303,30 +307,25 @@ async def test_p2dohp_wallet_signer_protocol(wallet_environments: WalletTestFram
     assert response.signing_instructions == not_our_utx.signing_instructions
 
 
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 1,
-            "blocks_needed": [1],
-            "trusted": True,
-            "reuse_puzhash": True,
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
 @pytest.mark.anyio
-async def test_p2blsdohp_execute_signing_instructions(wallet_environments: WalletTestFramework) -> None:
-    wallet: Wallet = wallet_environments.environments[0].xch_wallet
-    root_sk: PrivateKey = wallet.wallet_state_manager.get_master_private_key()
+async def test_p2blsdohp_execute_signing_instructions() -> None:
+    # Executing instructions uses the supplied key hints, not the wallet DB or the network.
+    root_sk = AugSchemeMPL.key_gen(std_hash(b"signing instructions test"))
     root_pk: G1Element = root_sk.get_g1()
+    signer = WalletSigner(
+        root_pubkey=root_pk,
+        root_private_key=root_sk,
+        puzzle_store=Mock(spec_set=WalletPuzzleStore),
+        max_block_cost_clvm=DEFAULT_CONSTANTS.MAX_BLOCK_COST_CLVM,
+        agg_sig_me_additional_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA,
+        spend_bundle_push=AsyncMock(),
+    )
     root_fingerprint: bytes = root_pk.get_fingerprint().to_bytes(4, "big")
 
     # Test just a path hint
     test_name: bytes32 = std_hash(b"path hint only")
     child_sk: PrivateKey = _derive_path_unhardened(root_sk, [uint64(1), uint64(2), uint64(3), uint64(4)])
-    signing_responses: list[SigningResponse] = await wallet.wallet_state_manager.signer.execute_signing_instructions(
+    signing_responses: list[SigningResponse] = await signer.execute_signing_instructions(
         SigningInstructions(
             KeyHints(
                 [],
@@ -349,9 +348,7 @@ async def test_p2blsdohp_execute_signing_instructions(wallet_environments: Walle
         [SigningTarget(sum_pk.get_fingerprint().to_bytes(4, "big"), test_name, test_name)],
     )
     for partial_allowed in (True, False):
-        signing_responses = await wallet.wallet_state_manager.signer.execute_signing_instructions(
-            signing_instructions, partial_allowed
-        )
+        signing_responses = await signer.execute_signing_instructions(signing_instructions, partial_allowed)
         assert signing_responses == [
             SigningResponse(
                 bytes(
@@ -373,9 +370,7 @@ async def test_p2blsdohp_execute_signing_instructions(wallet_environments: Walle
             SigningTarget(b"random fingerprint", test_name, test_name),
         ],
     )
-    signing_responses = await wallet.wallet_state_manager.signer.execute_signing_instructions(
-        signing_instructions, partial_allowed=True
-    )
+    signing_responses = await signer.execute_signing_instructions(signing_instructions, partial_allowed=True)
     assert signing_responses == [
         SigningResponse(
             bytes(
@@ -404,9 +399,7 @@ async def test_p2blsdohp_execute_signing_instructions(wallet_environments: Walle
         [SigningTarget(sum_pk.get_fingerprint().to_bytes(4, "big"), test_name, test_name)],
     )
     for partial_allowed in (True, False):
-        signing_responses = await wallet.wallet_state_manager.signer.execute_signing_instructions(
-            signing_instructions, partial_allowed
-        )
+        signing_responses = await signer.execute_signing_instructions(signing_instructions, partial_allowed)
         assert signing_responses == [
             SigningResponse(
                 bytes(
@@ -431,7 +424,7 @@ async def test_p2blsdohp_execute_signing_instructions(wallet_environments: Walle
     other_sk_2 = PrivateKey.from_bytes(test_name_2)
     sum_pk = child_sk.get_g1() + other_sk.get_g1()
     sum_pk_2 = child_sk_2.get_g1() + other_sk_2.get_g1()
-    signing_responses = await wallet.wallet_state_manager.signer.execute_signing_instructions(
+    signing_responses = await signer.execute_signing_instructions(
         SigningInstructions(
             KeyHints(
                 [
@@ -490,18 +483,18 @@ async def test_p2blsdohp_execute_signing_instructions(wallet_environments: Walle
         [SigningTarget(b"unknown fingerprint", b"", std_hash(b"some hook"))],
     )
     with pytest.raises(ValueError, match="No root pubkey for fingerprint"):
-        await wallet.wallet_state_manager.signer.execute_signing_instructions(unknown_path_hint)
+        await signer.execute_signing_instructions(unknown_path_hint)
     with pytest.raises(ValueError, match="No pubkey found"):
-        await wallet.wallet_state_manager.signer.execute_signing_instructions(unknown_sum_hint)
+        await signer.execute_signing_instructions(unknown_sum_hint)
     with pytest.raises(ValueError, match="not found"):
-        await wallet.wallet_state_manager.signer.execute_signing_instructions(unknown_target)
+        await signer.execute_signing_instructions(unknown_target)
 
     # Test no private key partial sign sum hint
-    wallet.wallet_state_manager.signer = dataclasses.replace(wallet.wallet_state_manager.signer, root_private_key=None)
+    signer = dataclasses.replace(signer, root_private_key=None)
     test_name = std_hash(b"sum hint partial no private key")
     other_sk = PrivateKey.from_bytes(test_name)
     sum_pk = other_sk.get_g1() + root_pk
-    signing_responses = await wallet.wallet_state_manager.signer.execute_signing_instructions(
+    signing_responses = await signer.execute_signing_instructions(
         SigningInstructions(
             KeyHints(
                 [SumHint([root_fingerprint], test_name, bytes(sum_pk))],
