@@ -4,7 +4,7 @@ from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from chia_rs import CoinRecord
+from chia_rs import CoinRecord, FullBlock, SpendBundleConditions, UnfinishedBlock
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
@@ -100,3 +100,48 @@ class CoinStoreProtocol(Protocol):
         """
         Rolls back the blockchain to the specified block index
         """
+
+
+class CoinStoreWarm(Protocol):
+    """
+    An in-progress warm of the coin store pages a block's `new_block()` will
+    touch, started by `CoinStoreWarmerProtocol.warm_block()`.
+    """
+
+    async def wait(self) -> None:
+        """
+        Wait for the warm to finish, but no longer than its deadline. Never
+        raises and never cancels database queries. Once this returns, no
+        further warm queries are dispatched.
+        """
+        ...
+
+    def stop(self) -> None:
+        """
+        Stop dispatching warm queries without waiting. In-flight queries
+        complete on their own.
+        """
+        ...
+
+
+class CoinStoreWarmerProtocol(Protocol):
+    """
+    Optional read-ahead for the coin store. It pulls the index pages that
+    adding a block's coins will touch into the OS page cache in parallel, so
+    the single writer doesn't fetch them one random read at a time.
+    Warming is only a performance hint and never affects block validity.
+    """
+
+    def warm_block(self, block: FullBlock, conds: SpendBundleConditions) -> CoinStoreWarm | None:
+        """
+        Start warming for a block about to be added. Returns None if there's
+        nothing to warm (or warming is disabled).
+        """
+        ...
+
+    def prewarm_unfinished_block(self, block: UnfinishedBlock, conds: SpendBundleConditions) -> None:
+        """
+        Warm in the background for a validated unfinished block, so the
+        matching full block finds its pages already cached
+        """
+        ...

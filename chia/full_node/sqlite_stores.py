@@ -10,6 +10,7 @@ from typing import Any, TextIO
 from chia.consensus.block_height_map import BlockHeightMap
 from chia.full_node.block_store import BlockStore
 from chia.full_node.coin_store import CoinStore
+from chia.full_node.coin_store_warmer import DEFAULT_WARM_DEADLINE, CoinStoreWarmer
 from chia.full_node.hint_store import HintStore
 from chia.full_node.store_protocols import NodeStores, OpenNodeStores
 from chia.util.db_synchronous import db_synchronous_on
@@ -53,6 +54,7 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
             db_path,
             db_version=db_version,
             reader_count=config.get("db_readers", 4),
+            warm_reader_count=config.get("db_warm_readers", 12),
             log_path=sql_log_path,
             synchronous=db_sync,
         ) as db_wrapper:
@@ -77,11 +79,16 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
             coin_store = await CoinStore.create(db_wrapper, block_store=block_store)
             hint_store = await HintStore.create(coin_store)
             height_map = await BlockHeightMap.create(db_path.parent, db_wrapper, config.get("selected_network"))
-            yield NodeStores(
-                block_store=block_store,
-                coin_store=coin_store,
-                hint_store=hint_store,
-                height_map=height_map,
-            )
+            # closed before the db_wrapper, so warms drain before their connections close
+            async with CoinStoreWarmer.managed(
+                db_wrapper, deadline=config.get("db_warm_deadline", DEFAULT_WARM_DEADLINE)
+            ) as coin_store_warmer:
+                yield NodeStores(
+                    block_store=block_store,
+                    coin_store=coin_store,
+                    hint_store=hint_store,
+                    height_map=height_map,
+                    coin_store_warmer=coin_store_warmer,
+                )
 
     return open_stores

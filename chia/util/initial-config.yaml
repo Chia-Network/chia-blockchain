@@ -370,6 +370,16 @@ full_node:
   # configurable
   db_readers: 4
 
+  # Extra read-only database connections used only to read ahead the index
+  # pages a new block's coins are written to, in parallel, so the single writer
+  # doesn't wait on one random disk read at a time. They start when a block (or
+  # the unfinished block before it) arrives. Set to 0 to disable.
+  db_warm_readers: 12
+  # How long (seconds) adding a block waits for its read-ahead before writing
+  # regardless. Unfinished-block read-ahead runs in the background and isn't
+  # limited by this.
+  db_warm_deadline: 1.5
+
   # Run multiple nodes with different databases by changing the database_path
   database_path: db/blockchain_v2_CHALLENGE.sqlite
   peers_file_path: db/peers.dat

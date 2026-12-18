@@ -98,6 +98,23 @@ class PurposefulAbort(DBWrapperError):
         self.obj = obj
 
 
+# Page cache of each warm reader. Warm readers only pull pages into the OS page
+# cache (where the writer finds them), so they don't need a cache of their own.
+WARM_READER_CACHE_SIZE_KIB = 512
+
+
+def warm_reader_uri(database: str | Path, uri: bool, journal_mode: str = "WAL") -> str | None:
+    """
+    The read-only URI warm readers open `database` with, or None if there
+    should be no warm readers: `database` is not a plain file on disk
+    (in-memory databases have nothing to warm, and URIs aren't rewritten), or
+    is not in WAL mode (without WAL, readers can hold up the writer's commit).
+    """
+    if uri or str(database) in {"", ":memory:"} or journal_mode.upper() != "WAL":
+        return None
+    return f"{Path(database).resolve().as_uri()}?mode=ro"
+
+
 def generate_in_memory_db_uri() -> str:
     # We need to use shared cache as our DB wrapper uses different types of connections
     return f"file:db_{secrets.token_hex(16)}?mode=memory&cache=shared"
@@ -199,6 +216,12 @@ def _suppress_task_cancellation() -> Generator[None, None, None]:
                 task.cancel()
 
 
+async def _configure_warm_connection(connection: aiosqlite.Connection) -> None:
+    await (await connection.execute("PRAGMA query_only = ON")).close()
+    await (await connection.execute(f"PRAGMA cache_size = -{WARM_READER_CACHE_SIZE_KIB}")).close()
+    await (await connection.execute("PRAGMA temp_store = MEMORY")).close()
+
+
 @final
 @dataclass
 class DBWrapper2:
@@ -209,6 +232,11 @@ class DBWrapper2:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _read_connections: asyncio.Queue[aiosqlite.Connection] = field(default_factory=asyncio.Queue)
     _num_read_connections: int = 0
+    # Warm readers are a separate pool of read-only connections that only
+    # pull B-tree pages into the OS page cache ahead of a write. They are never
+    # handed out by reader(), so warming can't starve regular readers.
+    _warm_connections: asyncio.Queue[aiosqlite.Connection] = field(default_factory=asyncio.Queue)
+    _num_warm_connections: int = 0
     _in_use: dict[asyncio.Task[object], aiosqlite.Connection] = field(default_factory=dict)
     _current_writer: asyncio.Task[object] | None = None
     _savepoint_name: int = 0
@@ -220,6 +248,15 @@ class DBWrapper2:
         self._read_connections.put_nowait(c)
         self._num_read_connections += 1
 
+    def _add_warm_connection(self, c: aiosqlite.Connection) -> None:
+        assert c != self._write_connection
+        self._warm_connections.put_nowait(c)
+        self._num_warm_connections += 1
+
+    @property
+    def warm_reader_count(self) -> int:
+        return self._num_warm_connections
+
     @classmethod
     @contextlib.asynccontextmanager
     async def managed(
@@ -229,6 +266,7 @@ class DBWrapper2:
         db_version: int = 1,
         uri: bool = False,
         reader_count: int = 4,
+        warm_reader_count: int = 0,
         log_path: Path | None = None,
         journal_mode: str = "WAL",
         synchronous: str | None = None,
@@ -270,6 +308,15 @@ class DBWrapper2:
                 read_connection.row_factory = row_factory
                 await self.add_connection(c=read_connection)
 
+            warm_uri = warm_reader_uri(database, uri, journal_mode) if warm_reader_count > 0 else None
+            if warm_uri is not None:
+                for index in range(warm_reader_count):
+                    warm_connection = await async_exit_stack.enter_async_context(
+                        manage_connection(database=warm_uri, uri=True, log_file=log_file, name=f"warm-{index}"),
+                    )
+                    await _configure_warm_connection(warm_connection)
+                    self._add_warm_connection(warm_connection)
+
             try:
                 yield self
             finally:
@@ -277,6 +324,9 @@ class DBWrapper2:
                     while self._num_read_connections > 0:
                         await self._read_connections.get()
                         self._num_read_connections -= 1
+                    while self._num_warm_connections > 0:
+                        await self._warm_connections.get()
+                        self._num_warm_connections -= 1
 
     @classmethod
     async def create(
@@ -286,6 +336,7 @@ class DBWrapper2:
         db_version: int = 1,
         uri: bool = False,
         reader_count: int = 4,
+        warm_reader_count: int = 0,
         log_path: Path | None = None,
         journal_mode: str = "WAL",
         synchronous: str | None = None,
@@ -319,6 +370,15 @@ class DBWrapper2:
             read_connection.row_factory = row_factory
             await self.add_connection(c=read_connection)
 
+        warm_uri = warm_reader_uri(database, uri, journal_mode) if warm_reader_count > 0 else None
+        if warm_uri is not None:
+            for index in range(warm_reader_count):
+                warm_connection = await _create_connection(
+                    database=warm_uri, uri=True, log_file=log_file, name=f"warm-{index}"
+                )
+                self._add_warm_connection(warm_connection)
+                await _configure_warm_connection(warm_connection)
+
         return self
 
     async def close(self) -> None:
@@ -327,6 +387,9 @@ class DBWrapper2:
             while self._num_read_connections > 0:
                 await (await self._read_connections.get()).close()
                 self._num_read_connections -= 1
+            while self._num_warm_connections > 0:
+                await (await self._warm_connections.get()).close()
+                self._num_warm_connections -= 1
             await self._write_connection.close()
         finally:
             if self._log_file is not None:
@@ -542,3 +605,19 @@ class DBWrapper2:
             finally:
                 del self._in_use[task]
                 self._read_connections.put_nowait(c)
+
+    @contextlib.asynccontextmanager
+    async def warm_reader(self) -> AsyncGenerator[aiosqlite.Connection, None]:
+        """
+        Borrow a dedicated read-only warm connection. These are separate from
+        the reader() pool and only exist when the database is a file and
+        warm_reader_count > 0. Queries on them must be short, since each one
+        holds a WAL read mark for its duration.
+        """
+        assert self._num_warm_connections > 0
+        c = await self._warm_connections.get()
+        try:
+            async with _log_sqlite_errors("warm reader"):
+                yield c
+        finally:
+            self._warm_connections.put_nowait(c)

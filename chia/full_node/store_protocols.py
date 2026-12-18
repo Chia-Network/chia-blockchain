@@ -5,7 +5,7 @@ from contextlib import AbstractAsyncContextManager
 from typing import NamedTuple
 
 from chia.consensus.block_height_map import BlockHeightMap
-from chia.consensus.coin_store_protocol import CoinStoreProtocol
+from chia.consensus.coin_store_protocol import CoinStoreProtocol, CoinStoreWarmerProtocol
 from chia.full_node.block_archive_protocol import BlockArchiveProtocol
 from chia.full_node.explorer_store_protocol import ExplorerStoreProtocol
 
@@ -20,6 +20,8 @@ class NodeStores(NamedTuple):
     coin_store: CoinStoreProtocol
     hint_store: ExplorerStoreProtocol
     height_map: BlockHeightMap
+    # optional read-ahead for coin store writes
+    coin_store_warmer: CoinStoreWarmerProtocol | None = None
 
 
 # Opens the stores for the node's lifetime and closes them on exit.

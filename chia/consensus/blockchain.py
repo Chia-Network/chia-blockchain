@@ -36,7 +36,7 @@ from chia.consensus.block_store_protocol import BlockStoreProtocol
 from chia.consensus.blockchain_interface import MMRManagerProtocol
 from chia.consensus.blockchain_mmr import BlockchainMMRManager
 from chia.consensus.coin_commitments import coin_commitments_root_from_conds, compute_coin_commitments_root
-from chia.consensus.coin_store_protocol import CoinStoreProtocol
+from chia.consensus.coin_store_protocol import CoinStoreProtocol, CoinStoreWarm, CoinStoreWarmerProtocol
 from chia.consensus.difficulty_adjustment import get_next_sub_slot_iters_and_difficulty
 from chia.consensus.find_fork_point import lookup_fork_chain
 from chia.consensus.full_block_to_block_record import block_to_block_record
@@ -109,6 +109,8 @@ class Blockchain:
     __height_map: BlockHeightMap
     # Unspent Store
     coin_store: CoinStoreProtocol
+    # Optional read-ahead of the pages coin_store.new_block() touches
+    coin_store_warmer: CoinStoreWarmerProtocol | None
     # Store
     block_store: BlockStoreProtocol
     mmr_manager: MMRManagerProtocol
@@ -135,6 +137,7 @@ class Blockchain:
         pool: Executor,
         *,
         log_coins: bool = False,
+        coin_store_warmer: CoinStoreWarmerProtocol | None = None,
     ) -> Blockchain:
         """
         Initializes a blockchain with the BlockRecords from disk, assuming they have all been
@@ -150,6 +153,7 @@ class Blockchain:
         self.pool = pool
         self.constants = consensus_constants
         self.coin_store = coin_store
+        self.coin_store_warmer = coin_store_warmer
         self.block_store = block_store
         self.mmr_manager = BlockchainMMRManager(
             consensus_constants.GENESIS_CHALLENGE, aggregate_from=consensus_constants.HARD_FORK2_HEIGHT
@@ -420,6 +424,14 @@ class Blockchain:
             or pre_validation_result.validated_signature
             or (assumevalid_height is not None and block.height < assumevalid_height)
         )
+
+        # Start reading the pages coin_store.new_block() will write, so the
+        # reads overlap with body validation. Only when extending the main
+        # chain, since only then is this block's new_block() imminent
+        warm: CoinStoreWarm | None = None
+        if self.coin_store_warmer is not None and extending_main_chain and pre_validation_result.conds is not None:
+            warm = self.coin_store_warmer.warm_block(block, pre_validation_result.conds)
+
         error_code = await validate_block_body(
             self.constants,
             self,
@@ -434,6 +446,8 @@ class Blockchain:
             log_coins=self._log_coins,
         )
         if error_code is not None:
+            if warm is not None:
+                warm.stop()
             return AddBlockResult.INVALID_BLOCK, error_code, None
 
         # commit the additions and removals from this block into the ForkInfo, in
@@ -460,6 +474,11 @@ class Blockchain:
         # peak height
         previous_peak_height = self._peak_height
         prev_fork_peak = (fork_info.peak_height, fork_info.peak_hash)
+
+        if warm is not None:
+            # bounded by the warm deadline. Waiting outside the transaction
+            # keeps the DB writer free in the meantime
+            await warm.wait()
 
         try:
             # Always add the block to the database
