@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -648,8 +649,12 @@ def test_missing_savepoint_is_not_logged_as_error(caplog: pytest.LogCaptureFixtu
     assert caplog.records == []
 
 
+# "?" is not a legal filename character on Windows; test_warm_reader_uri covers it in the URI on all platforms
+SPECIAL_DIRECTORY_NAME = "with space%20and #&=;" if sys.platform == "win32" else "with space%20and #?&=;"
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("directory_name", ["plain", "with space%20and #?&=;"])
+@pytest.mark.parametrize("directory_name", ["plain", SPECIAL_DIRECTORY_NAME])
 async def test_warm_readers(tmp_path: Path, directory_name: str) -> None:
     db_path = tmp_path / directory_name / "db.sqlite"
     db_path.parent.mkdir()
