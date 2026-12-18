@@ -3452,10 +3452,11 @@ def test_create_block_generator_custom_spend(puzzle: str, solution: str, old: bo
     removals = set(generator.removals)
 
     flags = get_flags_for_height_and_constants(height, test_constants)
+    assert generator.cost <= test_constants.MAX_BLOCK_COST_CLVM
     err, _err_msg, conds = run_block_generator2(
         bytes(generator.program),
         generator.generator_refs,
-        test_constants.MAX_BLOCK_COST_CLVM,
+        generator.cost,
         flags,
         generator.signature,
         None,
@@ -3464,6 +3465,7 @@ def test_create_block_generator_custom_spend(puzzle: str, solution: str, old: bo
 
     assert err is None
     assert conds is not None
+    assert conds.cost == generator.cost
 
     assert len(conds.spends) == len(removals)
 
@@ -3499,10 +3501,11 @@ def test_create_block_generator(old: bool) -> None:
     assert len(generator.additions) == len(expected_additions)
     assert generator.signature == expected_signature
 
+    assert generator.cost <= test_constants.MAX_BLOCK_COST_CLVM
     err, _err_msg, conds = run_block_generator2(
         bytes(generator.program),
         generator.generator_refs,
-        test_constants.MAX_BLOCK_COST_CLVM,
+        generator.cost,
         0,
         generator.signature,
         None,
@@ -3511,6 +3514,7 @@ def test_create_block_generator(old: bool) -> None:
 
     assert err is None
     assert conds is not None
+    assert conds.cost == generator.cost
 
     assert len(conds.spends) == len(coins)
 
