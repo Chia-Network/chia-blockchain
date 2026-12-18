@@ -6,8 +6,18 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint64
 
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
+from chia.simulator.vdf_prover import get_vdf_info_and_proof
 from chia.types.blockchain_format import vdf
 from chia.types.blockchain_format.classgroup import ClassgroupElement
+
+
+def test_validate_vdf_with_precomputed_discriminant(monkeypatch: pytest.MonkeyPatch) -> None:
+    input_el = ClassgroupElement.get_default_element()
+    info, proof = get_vdf_info_and_proof(DEFAULT_CONSTANTS, input_el, bytes32.zeros, uint64(1000))
+    discriminant = vdf.get_discriminant(info.challenge, DEFAULT_CONSTANTS.DISCRIMINANT_SIZE_BITS)
+    monkeypatch.setattr(vdf, "get_discriminant", lambda *_: pytest.fail("unexpected discriminant lookup"))
+
+    assert vdf.validate_vdf(proof, DEFAULT_CONSTANTS, input_el, info, discriminant=discriminant)
 
 
 @pytest.mark.parametrize(
