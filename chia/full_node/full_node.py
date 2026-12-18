@@ -298,6 +298,7 @@ class FullNode:
                 height_map=stores.height_map,
                 pool=self.pool,
                 log_coins=log_coins,
+                coin_store_warmer=stores.coin_store_warmer,
             )
 
             async with MempoolManager.managed(
@@ -2743,6 +2744,10 @@ class FullNode:
         )
 
         self.full_node_store.add_unfinished_block(height, block, validate_result)
+        if conds is not None and self.blockchain.coin_store_warmer is not None:
+            # the full block usually arrives many seconds later. Warming its
+            # coin store pages now takes that read time off add_block()
+            self.blockchain.coin_store_warmer.prewarm_unfinished_block(block, conds)
         pre_validation_log = (
             f"pre_validation time {pre_validation_time:0.4f}, " if pre_validation_time is not None else ""
         )

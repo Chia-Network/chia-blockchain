@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -16,7 +17,15 @@ from _pytest.fixtures import SubRequest
 
 from chia._tests.util.db_connection import DBConnection, PathDBConnection
 from chia._tests.util.misc import Marks, boolean_datacases, datacases
-from chia.util.db_wrapper import DBWrapper2, ForeignKeyError, InternalError, NestedForeignKeyDelayedRequestError
+from chia.util.db_wrapper import (
+    WARM_READER_CACHE_SIZE_KIB,
+    DBWrapper2,
+    ForeignKeyError,
+    InternalError,
+    NestedForeignKeyDelayedRequestError,
+    generate_in_memory_db_uri,
+    warm_reader_uri,
+)
 from chia.util.task_referencer import create_referenced_task
 
 if TYPE_CHECKING:
@@ -637,3 +646,89 @@ def test_missing_savepoint_is_not_logged_as_error(caplog: pytest.LogCaptureFixtu
         _log_sqlite_error(error, "writer savepoint rollback")
 
     assert caplog.records == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("directory_name", ["plain", "with space%20and #?&=;"])
+async def test_warm_readers(tmp_path: Path, directory_name: str) -> None:
+    db_path = tmp_path / directory_name / "db.sqlite"
+    db_path.parent.mkdir()
+    async with DBWrapper2.managed(database=db_path, reader_count=2, warm_reader_count=3) as db_wrapper:
+        async with db_wrapper.writer() as connection:
+            await connection.execute("CREATE TABLE t(x INTEGER)")
+            await connection.execute("INSERT INTO t VALUES (42)")
+
+        assert db_wrapper.warm_reader_count == 3
+        assert db_wrapper._num_read_connections == 2
+        warm_connections = [await db_wrapper._warm_connections.get() for _ in range(3)]
+        for connection in warm_connections:
+            db_wrapper._warm_connections.put_nowait(connection)
+
+        for connection in warm_connections:
+            assert connection not in db_wrapper._read_connections._queue  # type: ignore[attr-defined]
+            # sees the writer's (committed) data in the same file
+            assert list(await connection.execute_fetchall("SELECT x FROM t")) == [(42,)]
+            assert list(await connection.execute_fetchall("PRAGMA query_only")) == [(1,)]
+            assert list(await connection.execute_fetchall("PRAGMA cache_size")) == [(-WARM_READER_CACHE_SIZE_KIB,)]
+            # 2 = MEMORY
+            assert list(await connection.execute_fetchall("PRAGMA temp_store")) == [(2,)]
+            # read-only at the file level too, not just query_only
+            await connection.execute("PRAGMA query_only = OFF")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                await connection.execute("INSERT INTO t VALUES (1)")
+            await connection.execute("PRAGMA query_only = ON")
+
+        # the pools are independent: holding every warm reader doesn't block readers, and vice versa
+        async with contextlib.AsyncExitStack() as stack:
+            held_warm = [await stack.enter_async_context(db_wrapper.warm_reader()) for _ in range(3)]
+            assert sorted(map(id, held_warm)) == sorted(map(id, warm_connections))
+            async with db_wrapper.reader() as connection:
+                assert connection not in warm_connections
+        async with contextlib.AsyncExitStack() as stack:
+            for _ in range(2):
+                await stack.enter_async_context(db_wrapper.reader_no_transaction())
+            async with db_wrapper.warm_reader() as connection:
+                assert connection in warm_connections
+
+    assert db_wrapper.warm_reader_count == 0
+    for connection in warm_connections:
+        assert not connection._running
+        assert connection._connection is None
+
+
+@pytest.mark.anyio
+async def test_close_closes_warm_readers(tmp_path: Path) -> None:
+    db_wrapper = await DBWrapper2.create(database=tmp_path / "db.sqlite", reader_count=1, warm_reader_count=2)
+    warm_connections = [await db_wrapper._warm_connections.get() for _ in range(2)]
+    for connection in warm_connections:
+        db_wrapper._warm_connections.put_nowait(connection)
+    await db_wrapper.close()
+    assert db_wrapper.warm_reader_count == 0
+    for connection in warm_connections:
+        assert not connection._running
+        assert connection._connection is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "database, uri, count", [(":memory:", False, 4), ("in-memory-uri", True, 4), ("file", False, 0)]
+)
+async def test_no_warm_readers(tmp_path: Path, database: str, uri: bool, count: int) -> None:
+    path: str | Path = database
+    if database == "in-memory-uri":
+        path = generate_in_memory_db_uri()
+    elif database == "file":
+        path = tmp_path / "db.sqlite"
+    async with DBWrapper2.managed(database=path, uri=uri, reader_count=1, warm_reader_count=count) as db_wrapper:
+        assert db_wrapper.warm_reader_count == 0
+
+
+def test_warm_reader_uri(tmp_path: Path) -> None:
+    assert warm_reader_uri(":memory:", False) is None
+    assert warm_reader_uri("", False) is None
+    assert warm_reader_uri(generate_in_memory_db_uri(), True) is None
+    assert warm_reader_uri("file:db.sqlite?mode=rwc", True) is None
+    assert warm_reader_uri(tmp_path / "db.sqlite", False, journal_mode="DELETE") is None
+    assert warm_reader_uri(tmp_path / "db.sqlite", False, journal_mode="wal") is not None
+    assert warm_reader_uri(tmp_path / "a b#?.sqlite", False) == f"{(tmp_path / 'a b#?.sqlite').as_uri()}?mode=ro"
+    assert "%23%3F" in str(warm_reader_uri(tmp_path / "a b#?.sqlite", False))
