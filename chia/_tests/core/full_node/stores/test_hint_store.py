@@ -19,6 +19,7 @@ from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.coin import Coin
 from chia.types.condition_opcodes import ConditionOpcode
 from chia.types.condition_with_args import ConditionWithArgs
+from chia.types.mempool_item import UnspentLineageInfo
 from chia.util.casts import int_to_bytes
 from chia.util.hash import std_hash
 
@@ -307,7 +308,7 @@ async def test_unsupported_version() -> None:
 
 
 @pytest.mark.anyio
-async def test_explorer_queries_forward_to_coin_store() -> None:
+async def test_explorer_queries_use_shared_database() -> None:
     async with DBConnection(2) as db_wrapper:
         coin_store = await CoinStore.create(db_wrapper)
         hint_store = await HintStore.create(coin_store)
@@ -322,6 +323,8 @@ async def test_explorer_queries_forward_to_coin_store() -> None:
         )
         await add_coin_records_to_db(coin_store, [parent, child, hinted])
         await hint_store.add_hints([(hinted.coin.name(), ph)])
+        async with db_wrapper.writer_maybe_transaction() as conn:
+            await conn.execute("UPDATE coin_record SET spent_index=-1 WHERE coin_name=?", (child.coin.name(),))
 
         names = [parent.coin.name(), child.coin.name(), hinted.coin.name()]
         assert set(await hint_store.get_coin_records_by_puzzle_hash(True, ph)) == {parent, child}
@@ -338,6 +341,6 @@ async def test_explorer_queries_forward_to_coin_store() -> None:
         coin_states, next_height = await hint_store.batch_coin_states_by_puzzle_hashes([ph])
         assert set(coin_states) == {parent.coin_state, child.coin_state, hinted.coin_state}
         assert next_height is None
-        assert await hint_store.get_unspent_lineage_info_for_puzzle_hash(
-            ph
-        ) == await coin_store.get_unspent_lineage_info_for_puzzle_hash(ph)
+        assert await hint_store.get_unspent_lineage_info_for_puzzle_hash(ph) == UnspentLineageInfo(
+            coin_id=child.coin.name(), parent_id=parent.coin.name(), parent_parent_id=parent.coin.parent_coin_info
+        )
