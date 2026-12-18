@@ -6,7 +6,8 @@ import pickle  # ruff: ignore[suspicious-pickle-import]  # TODO: use explicit se
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
-from chia_rs import ConsensusConstants, FullBlock
+from chia_rs import Coin, ConsensusConstants, FullBlock
+from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 from filelock import FileLock
 
@@ -15,7 +16,7 @@ from chia.consensus.block_height_map import BlockHeightMap
 from chia.consensus.blockchain import Blockchain
 from chia.full_node.block_store import BlockStore
 from chia.full_node.coin_store import CoinStore
-from chia.simulator.block_tools import BlockTools
+from chia.simulator.block_tools import BlockTools, test_constants
 from chia.util.db_wrapper import DBWrapper2, generate_in_memory_db_uri
 from chia.util.default_root import DEFAULT_ROOT_PATH
 from chia.util.inline_executor import InlineExecutor
@@ -146,3 +147,15 @@ def new_test_db(
         temporary.write_bytes(bytes_fn)
         temporary.replace(path)
         return blocks
+
+
+def find_farmer_reward_coin(b: FullBlock, puzzle_hash: bytes32) -> Coin:
+    """
+    Return the farmer reward coin that `b` includes for `puzzle_hash`. A farmer
+    coin's parent ID starts with the second half of the genesis challenge.
+    """
+    farmer_parent_prefix = test_constants.GENESIS_CHALLENGE[16:]
+    for c in b.get_included_reward_coins():
+        if c.puzzle_hash == puzzle_hash and c.parent_coin_info[:16] == farmer_parent_prefix:
+            return c
+    raise ValueError("no farmer reward coin with the specified puzzle hash found")

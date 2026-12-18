@@ -7,7 +7,7 @@ from chia_rs import CoinRecord
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia._tests.core.full_node.test_full_node import find_reward_coin
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.coin_store import add_coin_records_to_db
 from chia._tests.util.db_connection import DBConnection
 from chia.full_node.coin_store import CoinStore
@@ -151,20 +151,15 @@ async def test_hints_in_blockchain(
 ) -> None:
     full_node_1, _full_node_2, _server_1, _server_2, _wallet_a, _wallet_receiver, bt = wallet_nodes
 
-    blocks = bt.get_consecutive_blocks(
-        5,
-        block_list_input=[],
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-    )
+    blocks = bt.get_consecutive_blocks(5, block_list_input=[], guarantee_transaction_block=True)
     for block in blocks:
         await full_node_1.full_node.add_block(block, None)
 
-    wt: WalletTool = bt.get_pool_wallet_tool()
+    wt = bt.get_farmer_wallet_tool()
     puzzle_hash = bytes32(32 * b"\0")
     amount = int_to_bytes(1)
     hint = bytes32(32 * b"\5")
-    coin_spent = find_reward_coin(blocks[-1], bt.pool_ph)
+    coin_spent = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
     condition_dict = {
         ConditionOpcode.CREATE_COIN: [ConditionWithArgs(ConditionOpcode.CREATE_COIN, [puzzle_hash, amount, hint])]
     }

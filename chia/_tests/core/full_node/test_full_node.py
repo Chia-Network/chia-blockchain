@@ -45,10 +45,10 @@ from packaging.version import Version
 from chia._tests.blockchain.blockchain_test_utils import _validate_and_add_block, _validate_and_add_block_no_error
 from chia._tests.conftest import ConsensusMode, make_old_setup_simulators_and_wallets
 from chia._tests.connection_utils import add_dummy_connection, add_dummy_connection_wsc, connect_and_get_peer
-from chia._tests.core.full_node.stores.test_coin_store import get_future_reward_coins
 from chia._tests.core.make_block_generator import make_spend_bundle
 from chia._tests.core.node_height import node_height_at_least
 from chia._tests.core.test_db_validation import make_db
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.misc import wallet_height_at_least
 from chia._tests.util.setup_nodes import (
     OldSimulatorsAndWallets,
@@ -136,13 +136,6 @@ from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 def _is_macos_intel() -> bool:
     """True when running on macOS with an Intel CPU (x86_64). Used to skip slow test params."""
     return platform.system() == "Darwin" and platform.machine() in {"x86_64", "i386"}
-
-
-def find_reward_coin(b: FullBlock, puzzle_hash: bytes32) -> Coin:
-    for c in b.get_included_reward_coins():
-        if c.puzzle_hash == puzzle_hash:
-            return c
-    raise ValueError("no reward coin with the specified puzzle hash found")
 
 
 def test_pre_validation_result() -> None:
@@ -1215,18 +1208,19 @@ async def test_new_transaction_and_mempool(
     conditions_dict: dict[ConditionOpcode, list[ConditionWithArgs]] = {ConditionOpcode.CREATE_COIN: []}
     # This should fit in one transaction. The test constants have a max block cost of 400,000,000
     # and the default max *transaction* cost is half that, so 200,000,000. CREATE_COIN has a cost of
-    # 1,800,000, we create 80 coins
+    # 1,800,000, we create 80 coins. Each coin gets 3 billion mojos, so all 80 fit in the farmer coin
+    # (0.25 XCH) we spend.
     for _ in range(80):
         receiver_puzzlehash = wallet_receiver.get_new_puzzlehash()
         puzzle_hashes.append(receiver_puzzlehash)
-        output = ConditionWithArgs(ConditionOpcode.CREATE_COIN, [receiver_puzzlehash, int_to_bytes(10000000000)])
+        output = ConditionWithArgs(ConditionOpcode.CREATE_COIN, [receiver_puzzlehash, int_to_bytes(3000000000)])
 
         conditions_dict[ConditionOpcode.CREATE_COIN].append(output)
 
     spend_bundle = wallet_a.generate_signed_transaction(
         uint64(100),
         puzzle_hashes[0],
-        get_future_reward_coins(blocks[1])[0],
+        find_farmer_reward_coin(blocks[2], wallet_ph),
         condition_dic=conditions_dict,
     )
     assert spend_bundle is not None
@@ -1415,7 +1409,7 @@ async def test_request_respond_transaction(
 
     receiver_puzzlehash = wallet_receiver.get_new_puzzlehash()
 
-    coin = find_reward_coin(blocks[-1], wallet_ph)
+    coin = find_farmer_reward_coin(blocks[-1], wallet_ph)
     spend_bundle = wallet_a.generate_signed_transaction(uint64(100), receiver_puzzlehash, coin)
     assert spend_bundle is not None
     respond_transaction = fnp.RespondTransaction(spend_bundle)
@@ -1470,7 +1464,7 @@ async def test_respond_transaction_fail(
 
     await time_out_assert(10, time_out_messages(incoming_queue, "new_peak", 3))
     # Invalid transaction does not propagate
-    coin = find_reward_coin(blocks_new[-1], cb_ph)
+    coin = find_farmer_reward_coin(blocks_new[-1], cb_ph)
     spend_bundle = wallet_a.generate_signed_transaction(uint64(100_000_000_000_000), receiver_puzzlehash, coin)
 
     assert spend_bundle is not None
@@ -1684,14 +1678,11 @@ async def test_log_mempool_true_logs_spend_bundle(
     fn = full_node_1.full_node
     fn.config["log_mempool"] = log_mempool
 
-    blocks = bt.get_consecutive_blocks(
-        3, guarantee_transaction_block=True, farmer_reward_puzzle_hash=bt.pool_ph, pool_reward_puzzle_hash=bt.pool_ph
-    )
+    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
     await add_blocks_in_batches(blocks, fn)
-    wt = bt.get_pool_wallet_tool()
-    spend_bundle = wt.generate_signed_transaction(
-        uint64(42), wt.get_new_puzzlehash(), blocks[-1].get_included_reward_coins()[0]
-    )
+    wt = bt.get_farmer_wallet_tool()
+    farmer_coin = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
+    spend_bundle = wt.generate_signed_transaction(uint64(42), wt.get_new_puzzlehash(), farmer_coin)
     spend_name = spend_bundle.name()
 
     status, err = await fn.add_transaction(spend_bundle, spend_name, test=True)
@@ -1804,7 +1795,7 @@ async def test_request_block(
         guarantee_transaction_block=True,
         farmer_reward_puzzle_hash=wallet_ph,
     )
-    coin = find_reward_coin(blocks[-1], wallet_ph)
+    coin = find_farmer_reward_coin(blocks[-1], wallet_ph)
     spend_bundle = wallet_a.generate_signed_transaction(uint64(1123), wallet_receiver.get_new_puzzlehash(), coin)
     blocks = bt.get_consecutive_blocks(
         1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=spend_bundle
@@ -1854,7 +1845,7 @@ async def test_request_blocks(
         farmer_reward_puzzle_hash=wallet_ph,
     )
 
-    coin = find_reward_coin(blocks[-1], wallet_ph)
+    coin = find_farmer_reward_coin(blocks[-1], wallet_ph)
     spend_bundle = wallet_a.generate_signed_transaction(
         uint64(1123),
         wallet_receiver.get_new_puzzlehash(),
@@ -2025,10 +2016,11 @@ async def test_new_unfinished_block2_forward_limit(
     self_hostname: str,
 ) -> None:
     full_node_1, _full_node_2, server_1, server_2, wallet_a, wallet_receiver, bt = wallet_nodes
-    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
+    reward_ph = wallet_a.get_new_puzzlehash()
+    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True, farmer_reward_puzzle_hash=reward_ph)
     for block in blocks:
         await full_node_1.full_node.add_block(block)
-    coin = blocks[-1].get_included_reward_coins()[0]
+    coin = find_farmer_reward_coin(blocks[-1], reward_ph)
     puzzle_hash = wallet_receiver.get_new_puzzlehash()
 
     peer = await connect_and_get_peer(server_1, server_2, self_hostname)
@@ -2274,7 +2266,7 @@ async def test_double_blocks_same_pospace(
         await full_node_1.farm_new_transaction_block(FarmNewBlockProtocol(ph))
     blocks: list[FullBlock] = await full_node_1.get_all_full_blocks()
 
-    coin = blocks[-1].get_included_reward_coins()[0]
+    coin = find_farmer_reward_coin(blocks[-1], ph)
     tx = wallet_a.generate_signed_transaction(uint64(10_000), wallet_receiver.get_new_puzzlehash(), coin)
 
     blocks = bt.get_consecutive_blocks(
@@ -2336,10 +2328,11 @@ async def test_request_unfinished_block2(
 ) -> None:
     full_node_1, _full_node_2, server_1, server_2, wallet_a, wallet_receiver, bt = wallet_nodes
     blocks = await full_node_1.get_all_full_blocks()
-    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True)
+    reward_ph = wallet_a.get_new_puzzlehash()
+    blocks = bt.get_consecutive_blocks(3, guarantee_transaction_block=True, farmer_reward_puzzle_hash=reward_ph)
     for block in blocks:
         await full_node_1.full_node.add_block(block)
-    coin = blocks[-1].get_included_reward_coins()[0]
+    coin = find_farmer_reward_coin(blocks[-1], reward_ph)
     puzzle_hash = wallet_receiver.get_new_puzzlehash()
 
     peer = await connect_and_get_peer(server_1, server_2, self_hostname)
@@ -3553,16 +3546,12 @@ async def test_sync_from_fork_point_adds_hints_for_committed_prefix(
     [full_node_service], _, bt = one_node
     full_node = full_node_service._node
 
-    blocks = bt.get_consecutive_blocks(
-        5,
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-    )
-    wt = bt.get_pool_wallet_tool()
+    blocks = bt.get_consecutive_blocks(5, guarantee_transaction_block=True)
+    wt = bt.get_farmer_wallet_tool()
     puzzle_hash = bytes32(32 * b"\0")
     hint = bytes32(32 * b"\5")
     amount = int_to_bytes(1)
-    coin_spent = find_reward_coin(blocks[-1], bt.pool_ph)
+    coin_spent = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
     tx = wt.generate_signed_transaction(
         uint64(10),
         wt.get_new_puzzlehash(),
@@ -4001,10 +3990,7 @@ async def test_shallow_reorg_nodes(three_nodes: list[FullNodeAPI], self_hostname
     receiver_puzzlehash = WALLET_A_PUZZLE_HASHES[1]
 
     chain = bt.get_consecutive_blocks(
-        10,
-        farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
-        guarantee_transaction_block=True,
+        10, farmer_reward_puzzle_hash=coinbase_puzzlehash, guarantee_transaction_block=True
     )
     await add_blocks_in_batches(chain, full_node_1.full_node)
 
@@ -4039,7 +4025,6 @@ async def test_shallow_reorg_nodes(three_nodes: list[FullNodeAPI], self_hostname
         1,
         chain,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         transaction_data=spend_bundle,
         guarantee_transaction_block=True,
         min_signage_point=chain_b[-1].reward_chain_block.signage_point_index,
@@ -4077,7 +4062,6 @@ async def test_shallow_reorg_nodes(three_nodes: list[FullNodeAPI], self_hostname
         1,
         chain,
         farmer_reward_puzzle_hash=coinbase_puzzlehash,
-        pool_reward_puzzle_hash=receiver_puzzlehash,
         guarantee_transaction_block=True,
     )
     for coin in chain[-1].get_included_reward_coins():
@@ -4089,7 +4073,6 @@ async def test_shallow_reorg_nodes(three_nodes: list[FullNodeAPI], self_hostname
             1,
             chain,
             farmer_reward_puzzle_hash=coinbase_puzzlehash,
-            pool_reward_puzzle_hash=receiver_puzzlehash,
             transaction_data=spend_bundle,
             guarantee_transaction_block=True,
         )
@@ -4112,15 +4095,16 @@ async def test_eviction_from_bls_cache(one_node_one_block: tuple[FullNodeSimulat
     all its pk msg pairs from the BLS cache.
     """
     full_node_1, _, bt = one_node_one_block
-    blocks = bt.get_consecutive_blocks(
-        3, guarantee_transaction_block=True, farmer_reward_puzzle_hash=bt.pool_ph, pool_reward_puzzle_hash=bt.pool_ph
-    )
+    # A tx block's farmer coin is included by the next tx block and the genesis
+    # rewards go to the prefarm so the last 2 of these 4 tx blocks include a
+    # farmer coin at `bt.farmer_ph`.
+    blocks = bt.get_consecutive_blocks(4, guarantee_transaction_block=True)
     await add_blocks_in_batches(blocks, full_node_1.full_node)
-    wt = bt.get_pool_wallet_tool()
-    reward_coins = blocks[-1].get_included_reward_coins()
+    wt = bt.get_farmer_wallet_tool()
+    farmer_reward_coins = [find_farmer_reward_coin(block, bt.farmer_ph) for block in blocks[-2:]]
     # Setup a test block with two pk msg pairs
-    tx1 = wt.generate_signed_transaction(uint64(42), wt.get_new_puzzlehash(), reward_coins[0])
-    tx2 = wt.generate_signed_transaction(uint64(1337), wt.get_new_puzzlehash(), reward_coins[1])
+    tx1 = wt.generate_signed_transaction(uint64(42), wt.get_new_puzzlehash(), farmer_reward_coins[0])
+    tx2 = wt.generate_signed_transaction(uint64(1337), wt.get_new_puzzlehash(), farmer_reward_coins[1])
     tx = SpendBundle.aggregate([tx1, tx2])
     await full_node_1.full_node.add_transaction(tx, tx.name(), None, test=True)
     assert len(full_node_1.full_node._bls_cache.items()) == 2
@@ -4264,7 +4248,7 @@ async def test_add_unfinished_block_with_generator_refs(
             transaction_data=wallet.generate_signed_transaction(
                 uint64(1000),
                 wallet_receiver.get_new_puzzlehash(),
-                blocks[-3].get_included_reward_coins()[0],
+                find_farmer_reward_coin(blocks[-3], coinbase_puzzlehash),
             ),
             block_refs=[blocks[-1].height, blocks[-2].height],
         )
@@ -4339,7 +4323,7 @@ async def test_add_unfinished_block_with_generator_refs(
             transaction_data=wallet.generate_signed_transaction(
                 uint64(1000),
                 wallet_receiver.get_new_puzzlehash(),
-                fork_blocks[-3].get_included_reward_coins()[0],
+                find_farmer_reward_coin(fork_blocks[-3], coinbase_puzzlehash),
             ),
             min_signage_point=blocks[-1].reward_chain_block.signage_point_index + 1,
             seed=b"random_seed",
@@ -4577,7 +4561,7 @@ async def test_pending_tx_cache_retry_on_new_peak(
         assert peak is not None
         current_height = peak.height
         # Create a transaction with a height condition that makes it pending
-        coin = find_reward_coin(blocks[-1], ph)
+        coin = find_farmer_reward_coin(blocks[-1], ph)
         if condition == ConditionOpcode.ASSERT_HEIGHT_RELATIVE:
             condition_height = 1
         else:
@@ -4664,7 +4648,7 @@ async def test_ban_for_mismatched_tx_cost_fee(
     for block in blocks:
         await node.add_block(block)
     # Create a transaction and add it to the relevant full node's mempool
-    coin = find_reward_coin(blocks[-1], wallet_ph)
+    coin = find_farmer_reward_coin(blocks[-1], wallet_ph)
     sb = wallet.generate_signed_transaction(uint64(42), wallet_ph, coin)
     sb_name = sb.name()
     await node.add_transaction(sb, sb_name, ws_con)

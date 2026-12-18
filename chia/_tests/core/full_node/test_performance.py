@@ -8,8 +8,8 @@ from chia_rs import BlockRecord, UnfinishedBlock
 from chia_rs.sized_ints import uint64
 
 from chia._tests.connection_utils import add_dummy_connection
-from chia._tests.core.full_node.stores.test_coin_store import get_future_reward_coins
 from chia._tests.core.node_height import node_height_at_least
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.misc import BenchmarkRunner
 from chia._tests.util.time_out_assert import time_out_assert
 from chia.consensus.pot_iterations import is_overflow_block
@@ -69,7 +69,7 @@ class TestPerformance:
             spend_bundle = wallet_a.generate_signed_transaction(
                 uint64(100),
                 puzzle_hashes[0],
-                get_future_reward_coins(blocks[1 + i])[0],
+                find_farmer_reward_coin(blocks[2 + i], wallet_ph),
                 condition_dic=conditions_dict,
             )
             assert spend_bundle is not None
@@ -81,6 +81,7 @@ class TestPerformance:
                 1,
                 block_list_input=blocks,
                 guarantee_transaction_block=True,
+                farmer_reward_puzzle_hash=wallet_ph,
                 transaction_data=spend_bundle,
             )
             await full_node_1.full_node.add_block(blocks[-1], fake_peer)

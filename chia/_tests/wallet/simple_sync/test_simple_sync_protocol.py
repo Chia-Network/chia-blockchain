@@ -478,7 +478,7 @@ async def test_subscribe_for_hint(simulator_and_wallet: OldSimulatorsAndWallets,
     await server_2.start_client(PeerInfo(self_hostname, fn_server.get_port()), None)
     incoming_queue, peer_id = await add_dummy_connection(fn_server, self_hostname, 12312, NodeType.WALLET)
 
-    wt = bt.get_pool_wallet_tool()
+    wt = bt.get_farmer_wallet_tool()
     ph = wt.get_new_puzzlehash()
     for _ in range(num_blocks):
         await full_node_api.farm_new_transaction_block(FarmNewBlockProtocol(ph))
@@ -543,7 +543,7 @@ async def test_subscribe_for_puzzle_hash_coin_hint_duplicates(
 
     await wallet_server.start_client(PeerInfo(self_hostname, full_node_server.get_port()), None)
 
-    wt = bt.get_pool_wallet_tool()
+    wt = bt.get_farmer_wallet_tool()
     ph = wt.get_new_puzzlehash()
     await full_node_api.farm_blocks_to_puzzlehash(4, ph)
     coins = await full_node_api.full_node.hint_store.get_coin_records_by_puzzle_hashes(False, [ph])
@@ -587,7 +587,7 @@ async def test_subscribe_for_hint_long_sync(
     incoming_queue, peer_id = await add_dummy_connection(fn_server, self_hostname, 12312, NodeType.WALLET)
     incoming_queue_1, peer_id_1 = await add_dummy_connection(fn_server_1, self_hostname, 12313, NodeType.WALLET)
 
-    wt = bt.get_pool_wallet_tool()
+    wt = bt.get_farmer_wallet_tool()
     ph = wt.get_new_puzzlehash()
     for _ in range(2):
         await full_node_api.farm_new_transaction_block(FarmNewBlockProtocol(ph))
