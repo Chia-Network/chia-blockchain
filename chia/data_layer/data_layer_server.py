@@ -52,9 +52,11 @@ class DataLayerServer:
         self.host_ip = self.config["host_ip"]
         self.port = self.config["host_port"]
 
-        # Setup UPnP for the data_layer_service port
-        self.upnp.setup()
-        self.upnp.remap(self.port)
+        # Setup UPnP for the data_layer_service port. Configs written before this
+        # option existed do not have the key, so keep UPnP on for them.
+        if self.config.get("enable_upnp", True):
+            self.upnp.setup()
+            self.upnp.remap(self.port)
 
         server_files_replaced: str = self.config.get(
             "server_files_location", "data_layer/db/server_files_location_CHALLENGE"
