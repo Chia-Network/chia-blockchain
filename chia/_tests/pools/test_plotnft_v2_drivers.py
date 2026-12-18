@@ -575,7 +575,7 @@ def test_plotnft_errors(monkeypatch: pytest.MonkeyPatch) -> None:
                 P2Conditions(
                     conditions=[
                         CreateCoin(puzzle_hash=bytes32.zeros, amount=uint64(1)),
-                    ],
+                    ]
                 ).program
             ),
             genesis_challenge=bytes32.zeros,

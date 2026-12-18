@@ -25,6 +25,7 @@ from chia.wallet.puzzles.puzzle_drivers import (
     UnknownPuzzle,
     UnknownSolution,
 )
+from chia.wallet.puzzles.singleton_drivers import SingletonCorePuzzles
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
     launch_conditions_and_coinsol,
     puzzle_for_singleton,
@@ -52,7 +53,6 @@ from chia.wallet.vc_wallet.vc_drivers import (
     VCLineageProof,
     VerifiedCredential,
     VerifiedCredentialInnerPuzzle,
-    create_did_tp,
 )
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 
@@ -226,7 +226,7 @@ async def test_covenant_layer(cost_logger: CostLogger) -> None:
 
 
 @pytest.mark.anyio
-async def test_did_tp(cost_logger: CostLogger) -> None:
+async def test_did_tp(cost_logger: CostLogger, monkeypatch: pytest.MonkeyPatch) -> None:
     async with sim_and_client() as (sim, client):
         # Make a mock exigent metadata layer
         # Prepends new metadata and new transfer program as REMARK condition to conditions of TP
@@ -236,10 +236,19 @@ async def test_did_tp(cost_logger: CostLogger) -> None:
             "ff02ffff01ff04ffff04ffff0101ffff04ff02ffff04ff05ff80808080ff0b80ffff02ff05ffff04ff02ffff04ff80ffff04ff0bff808080808080"
         )
         # Create it with mock singleton info
-        transfer_program_puzzle = create_did_tp(MOCK_SINGLETON_MOD_HASH, MOCK_LAUNCHER_HASH)
-        assert (
-            DidTransferProgram.match(unknown_puzzle=UnknownPuzzle(known_program=transfer_program_puzzle))
-            == DidTransferProgram()
+        monkeypatch.setattr(
+            DidTransferProgram,
+            "singleton_puzzles",
+            SingletonCorePuzzles(
+                singleton_mod=MOCK_SINGLETON_MOD,
+                singleton_mod_hash_pre_computed=None,
+                singleton_launcher_hash_pre_computed=MOCK_LAUNCHER_HASH,
+            ),
+        )
+        transfer_program = DidTransferProgram()
+        transfer_program_puzzle = transfer_program.program
+        assert DidTransferProgram.match(unknown_puzzle=UnknownPuzzle(known_program=transfer_program_puzzle)) == (
+            transfer_program
         )
         eml_puzzle: Program = MOCK_OWNERSHIP_LAYER.curry((MOCK_LAUNCHER_ID, None), transfer_program_puzzle)
 
@@ -561,13 +570,13 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
         assert other_lineage_proof is not None
         assert other_did is not None
         # Now let's launch the VC
-        vc: VerifiedCredential
-        dpuzs, coin_spends, vc = VerifiedCredential.launch(
-            [vc_fund_coin],
-            launcher_id,
-            ACS_PH,
-            [bytes32.zeros],
+        launch_result = VerifiedCredential.launch_vc(
+            origin_coins=[vc_fund_coin],
+            provider_id=launcher_id,
+            new_inner_puzzle=ACS,
+            memos=[bytes32.zeros],
         )
+        vc = launch_result.launched_singleton
         result: tuple[MempoolInclusionStatus, Err | None] = await client.push_tx(
             cost_logger.add_cost(
                 "Launch VC",
@@ -576,9 +585,9 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
                         make_spend(
                             vc_fund_coin,
                             RUN_PUZ_PUZ,
-                            dpuzs[0],
+                            P2Conditions(conditions=launch_result.necessary_conditions).program,
                         ),
-                        *coin_spends,
+                        *launch_result.necessary_spends,
                     ],
                     G2Element(),
                 ),
@@ -587,23 +596,22 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
         await sim.farm_block()
         assert result == (MempoolInclusionStatus.SUCCESS, None)
         if test_syncing:
-            vc = VerifiedCredential.get_next_from_coin_spend(coin_spends[1])
-            assert VerifiedCredential.is_vc(UnknownPuzzle(known_program=coin_spends[1].puzzle_reveal))[0]
-        assert vc.construct_puzzle().get_tree_hash() == vc.coin.puzzle_hash
+            vc = VerifiedCredential.get_next_from_coin_spend(launch_result.necessary_spends[1])
+        assert vc.tree_hash == vc.coin.puzzle_hash
         assert len(await client.get_coin_records_by_puzzle_hashes([vc.coin.puzzle_hash], include_spent_coins=False)) > 0
 
         # Update the proofs with a proper announcement
         NEW_PROOFS: Program = Program.to((("test", "1"), ("test2", "1")))
         MALICIOUS_PROOFS: Program = Program.to(("malicious", "1"))
         NEW_PROOF_HASH: bytes32 = NEW_PROOFS.get_tree_hash()
+        vc = replace(vc, inner_puzzle=replace(vc.inner_puzzle, custody_puzzle=ACS))
         expected_announcement, update_spend, vc = vc.do_spend(
-            ACS.program,
             ACSSolution(
                 conditions=[
                     CreateCoin(ACS_2_PH, uint64(vc.coin.amount)),
                     vc.magic_condition_for_new_proofs(NEW_PROOF_HASH, ACS_PH),
                 ]
-            ).program,
+            ),
             new_proof_hash=NEW_PROOF_HASH,
         )
         assert expected_announcement is not None
@@ -655,7 +663,6 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
         await sim.farm_block()
         if test_syncing:
             vc = VerifiedCredential.get_next_from_coin_spend(update_spend)
-            assert VerifiedCredential.is_vc(UnknownPuzzle(known_program=update_spend.puzzle_reveal))[0]
 
         # Now lets farm a funds for some CR-CATs
         await sim.farm_block(RUN_PUZ_PUZ_PH)
@@ -785,12 +792,12 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
                 NilSolution(),
                 launcher_id,
                 vc.launcher_id,
-                vc.as_inner_puzzle.revocation_layer.tree_hash,
+                vc.inner_puzzle.revocation_layer.tree_hash,
             )
 
             # Try to spend the coin to ourselves
-            _, auth_spend, new_vc = vc.do_spend(
-                ACS_2.program,
+            vc_with_reveal = replace(vc, inner_puzzle=replace(vc.inner_puzzle, custody_puzzle=ACS_2))
+            _, auth_spend, new_vc = vc_with_reveal.do_spend(
                 ACSSolution(
                     conditions=[
                         CreateCoin(ACS_PH, uint64(vc.coin.amount)),
@@ -809,9 +816,9 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
                             )
                         ),
                         *expected_announcements,
-                        vc.standard_magic_condition(),
+                        vc_with_reveal.standard_magic_condition(),
                     ]
-                ).program,
+                ),
             )
 
             result = await client.push_tx(
@@ -923,14 +930,14 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
         # Rewind to pre-yoink state
         await sim.rewind(save_point)
 
+        vc = replace(vc, inner_puzzle=replace(vc.inner_puzzle, custody_puzzle=ACS))
         _, clear_spend, _ = vc.do_spend(
-            ACS.program,
             ACSSolution(
                 conditions=[
                     CreateCoin(ACS_PH, uint64(vc.coin.amount)),
                     vc.magic_condition_for_self_revoke(),
                 ]
-            ).program,
+            ),
         )
         result = await client.push_tx(
             cost_logger.add_cost(
@@ -953,7 +960,7 @@ async def test_vc_lifecycle(test_syncing: bool, cost_logger: CostLogger) -> None
             ExigentMetadataLayer(
                 metadata=None,
                 transfer_program=UnknownPuzzle(known_program=ACS_TRANSFER_PROGRAM),
-                inner_puzzle=vc.as_inner_puzzle.revocation_layer,
+                inner_puzzle=vc.inner_puzzle.revocation_layer,
             ).program,
         )
 
@@ -1005,7 +1012,7 @@ def test_magic_tp_condition() -> None:
     )
     parsed_with_tp = MagicTPCondition.from_program(with_tp.to_program())
     assert parsed_with_tp.tp_solution is not None
-    assert parsed_with_tp.tp_solution.program == tp_solution.program
+    assert parsed_with_tp.tp_solution == UnknownSolution(program=tp_solution.program)
 
     revoke = MagicTPCondition(
         eml_lineage_proof=steady_lineage,
@@ -1231,20 +1238,18 @@ def test_vc_driver_match_edge_cases() -> None:
 @pytest.mark.parametrize("proof_hash", [None, bytes32([4] * 32)])
 def test_vc_inner_puzzle_match_round_trip(proof_hash: bytes32 | None) -> None:
     launcher_id = bytes32([1] * 32)
-    vc = VerifiedCredential(
-        coin=Coin(bytes32.zeros, bytes32.zeros, uint64(1)),
-        singleton_lineage_proof=LineageProof(),
+    vc = VerifiedCredentialInnerPuzzle(
         eml_lineage_proof=VCLineageProof(),
-        launcher_id=launcher_id,
-        inner_puzzle_hash=ACS_PH,
+        self_launcher_id=launcher_id,
+        custody_puzzle=ACS,
         proof_provider=bytes32([3] * 32),
         proof_hash=proof_hash,
     )
-    puzzle = replace(vc.as_inner_puzzle, custody_puzzle=ACS)
+    puzzle = replace(vc, custody_puzzle=ACS)
     matched = VerifiedCredentialInnerPuzzle.match(unknown_puzzle=UnknownPuzzle(known_program=puzzle.program))
     assert matched is not None
     assert matched.program == puzzle.program
-    assert matched.tree_hash == puzzle.tree_hash == vc.as_inner_puzzle.tree_hash
+    assert matched.tree_hash == puzzle.tree_hash == vc.tree_hash
     assert matched.has_launcher_id(launcher_id)
     assert not matched.has_launcher_id(bytes32([2] * 32))
 
