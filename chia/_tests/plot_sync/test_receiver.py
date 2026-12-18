@@ -401,6 +401,15 @@ async def test_reset(seeded_random: random.Random) -> None:
     assert receiver.connection() == connection_before
 
 
+def assert_plot_version_split(plot_sync_dict: dict[str, Any], plot_count_v1: int, plot_count_v2: int) -> None:
+    assert plot_sync_dict["plot_count_v1"] == plot_count_v1
+    assert plot_sync_dict["plot_count_v2"] == plot_count_v2
+    assert plot_sync_dict["plot_count_v1"] + plot_sync_dict["plot_count_v2"] == plot_sync_dict["plot_count"]
+    assert (
+        plot_sync_dict["total_plot_size_v1"] + plot_sync_dict["total_plot_size_v2"] == plot_sync_dict["total_plot_size"]
+    )
+
+
 @pytest.mark.parametrize("counts_only", [True, False])
 @pytest.mark.anyio
 async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
@@ -412,6 +421,11 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
     assert get_list_or_len(plot_sync_dict_1["no_key_filenames"], not counts_only) == 0
     assert get_list_or_len(plot_sync_dict_1["duplicates"], not counts_only) == 0
     assert plot_sync_dict_1["total_plot_size"] == sum(plot.file_size for plot in receiver.plots().values())
+    # 5 v1 plots and 5 v2 groups of 8 plots
+    assert_plot_version_split(plot_sync_dict_1, plot_count_v1=5, plot_count_v2=40)
+    assert plot_sync_dict_1["total_plot_size_v1"] == sum(
+        plot.file_size for plot in receiver.plots().values() if not plot.is_v2()
+    )
     assert plot_sync_dict_1["total_effective_plot_size"] == int(
         5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
         + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
@@ -467,6 +481,10 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
     assert get_list_or_len(sync_steps[State.duplicates].args[0], counts_only) == plot_sync_dict_3["duplicates"]
 
     assert plot_sync_dict_3["total_plot_size"] == sum(plot.file_size for plot in receiver.plots().values())
+    assert_plot_version_split(plot_sync_dict_3, plot_count_v1=5, plot_count_v2=40)
+    # the sync test paths have no plot file extension, so they count as v1
+    assert plot_sync_dict_3["failed_to_open_filenames_v1"] == plot_sync_dict_3["failed_to_open_filenames"]
+    assert plot_sync_dict_3["failed_to_open_filenames_v2"] == get_list_or_len([], counts_only)
     assert plot_sync_dict_3["total_effective_plot_size"] == int(
         5 * UI_ACTUAL_SPACE_CONSTANT_FACTOR * _expected_plot_size(PlotParam.make_v1(32), DEFAULT_CONSTANTS)
         + 5 * 8 * _expected_plot_size(PlotParam.make_v2(0, 0, 3), DEFAULT_CONSTANTS)
@@ -496,6 +514,27 @@ async def test_to_dict(counts_only: bool, seeded_random: random.Random) -> None:
         "plot_files_processed": 0,
         "plot_files_total": 1,
     }
+
+
+@pytest.mark.parametrize("counts_only", [True, False])
+def test_to_dict_splits_unusable_plot_files_by_extension(counts_only: bool, seeded_random: random.Random) -> None:
+    receiver, _ = plot_sync_setup(seeded_random=seeded_random)
+    receiver._invalid = ["/plots/a.plot", "/plots/b.gplot", "/plots/c.gplot"]
+    receiver._keys_missing = ["/plots/d.gplot"]
+    receiver._duplicates = ["/plots/e.plot", "/plots/f.plot"]
+
+    plot_sync_dict = receiver.to_dict(counts_only)
+
+    # the v1 and v2 parts are lists or counts, like the field they split
+    assert plot_sync_dict["failed_to_open_filenames_v1"] == get_list_or_len(["/plots/a.plot"], counts_only)
+    assert plot_sync_dict["failed_to_open_filenames_v2"] == get_list_or_len(
+        ["/plots/b.gplot", "/plots/c.gplot"], counts_only
+    )
+    assert plot_sync_dict["no_key_filenames_v1"] == get_list_or_len([], counts_only)
+    assert plot_sync_dict["no_key_filenames_v2"] == get_list_or_len(["/plots/d.gplot"], counts_only)
+    assert plot_sync_dict["duplicates_v1"] == get_list_or_len(["/plots/e.plot", "/plots/f.plot"], counts_only)
+    assert plot_sync_dict["duplicates_v2"] == get_list_or_len([], counts_only)
+    assert plot_sync_dict["failed_to_open_filenames"] == get_list_or_len(receiver._invalid, counts_only)
 
 
 @pytest.mark.anyio
