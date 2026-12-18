@@ -87,7 +87,6 @@ from chia.server.server import ChiaServer
 from chia.server.ws_connection import WSChiaConnection
 from chia.types.blockchain_format.classgroup import ClassgroupElement
 from chia.types.blockchain_format.vdf import CompressibleVDFField, VDFInfo, VDFProof, validate_vdf
-from chia.types.clvm_cost import QUOTE_BYTES, QUOTE_EXECUTION_COST
 from chia.types.mempool_inclusion_status import MempoolInclusionStatus
 from chia.types.mempool_item import MempoolItem
 from chia.types.peer_info import PeerInfo
@@ -3112,50 +3111,53 @@ class FullNode:
 
         log_mempool_mode = self._log_mempool_mode()
 
-        # Mark as in-flight before the expensive pre_validate call so
-        # concurrent workers processing the same tx from different peers are
-        # deduplicated without churning the bounded seen cache.
-        self.mempool_manager.add_in_flight(spend_name)
-        try:
-            cost_result = await self.mempool_manager.pre_validate_spendbundle(
-                transaction, spend_name, self._bls_cache, fee_per_cost=fee_per_cost
-            )
-        except ValueError as e:
-            # ValueError is used to indicate a soft failure. We don't want to
-            # ban the peer. Timeouts are logged by MempoolManager when
-            # log_mempool is "timeout".
-            self.log.info(f"Rejecting transaction {spend_name}: {e}")
-            return MempoolInclusionStatus.FAILED, Err.INVALID_SPEND_BUNDLE
-        except ValidationError as e:
-            # Keep known-invalid bundles in seen-cache to prevent re-validation.
-            self.mempool_manager.add_and_maybe_pop_seen(spend_name)
-            self.log.info(f"Rejecting transaction {spend_name}: {e}")
-            return MempoolInclusionStatus.FAILED, e.code
-        finally:
-            self.mempool_manager.remove_in_flight(spend_name)
-
-        self.mempool_manager.add_and_maybe_pop_seen(spend_name)
-
-        if log_mempool_mode == "true":
+        # A duplicate can arrive during validation or while we wait for the blockchain mutex.
+        with self.mempool_manager.mark_in_flight(spend_name):
+            hf2_active = self.mempool_manager.hard_fork2_active
             try:
-                mempool_dir = path_from_root(self.root_path, "mempool-log") / f"{self.blockchain.get_peak_height()}"
-                mempool_dir.mkdir(parents=True, exist_ok=True)
-                with open(mempool_dir / f"{spend_name}.bundle", "wb+") as f:
-                    f.write(bytes(transaction))
-            except Exception:
-                self.log.exception(f"Failed to log mempool item: {spend_name}")
+                cost_result = await self.mempool_manager.pre_validate_spendbundle(
+                    transaction, spend_name, self._bls_cache, fee_per_cost=fee_per_cost
+                )
+            except ValueError as e:
+                # ValueError is used to indicate a soft failure. We don't want to
+                # ban the peer. Timeouts are logged by MempoolManager when
+                # log_mempool is "timeout".
+                self.log.info(f"Rejecting transaction {spend_name}: {e}")
+                return MempoolInclusionStatus.FAILED, Err.INVALID_SPEND_BUNDLE
+            except ValidationError as e:
+                if hf2_active != self.mempool_manager.hard_fork2_active:
+                    # This failure was produced under obsolete rules. Allow resubmission.
+                    return MempoolInclusionStatus.FAILED, Err.INVALID_COST_RESULT
+                # Keep known-invalid bundles in seen-cache to prevent re-validation.
+                self.mempool_manager.add_and_maybe_pop_seen(spend_name)
+                self.log.info(f"Rejecting transaction {spend_name}: {e}")
+                return MempoolInclusionStatus.FAILED, e.code
 
-        async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.low):
-            if self.mempool_manager.get_spendbundle(spend_name) is not None:
-                self.mempool_manager.remove_seen(spend_name)
-                return MempoolInclusionStatus.SUCCESS, None
-            if self.mempool_manager.peak is None:
-                return MempoolInclusionStatus.FAILED, Err.MEMPOOL_NOT_INITIALIZED
-            info = await self.mempool_manager.add_spend_bundle(
-                transaction, cost_result, spend_name, self.mempool_manager.peak.height
-            )
-            status = info.status
-            error = info.error
+            if log_mempool_mode == "true":
+                try:
+                    mempool_dir = path_from_root(self.root_path, "mempool-log") / f"{self.blockchain.get_peak_height()}"
+                    mempool_dir.mkdir(parents=True, exist_ok=True)
+                    with open(mempool_dir / f"{spend_name}.bundle", "wb+") as f:
+                        f.write(bytes(transaction))
+                except Exception:
+                    self.log.exception(f"Failed to log mempool item: {spend_name}")
+
+            async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.low):
+                if self.mempool_manager.get_spendbundle(spend_name) is not None:
+                    self.mempool_manager.remove_seen(spend_name)
+                    return MempoolInclusionStatus.SUCCESS, None
+                if self.mempool_manager.peak is None:
+                    return MempoolInclusionStatus.FAILED, Err.MEMPOOL_NOT_INITIALIZED
+                if hf2_active != self.mempool_manager.hard_fork2_active:
+                    return MempoolInclusionStatus.FAILED, Err.INVALID_COST_RESULT
+                info = await self.mempool_manager.add_spend_bundle(
+                    transaction, cost_result, spend_name, self.mempool_manager.peak.height
+                )
+                status = info.status
+                error = info.error
+                if status == MempoolInclusionStatus.SUCCESS:
+                    self.mempool_manager.add_and_maybe_pop_seen(spend_name)
+
         if status == MempoolInclusionStatus.SUCCESS:
             self.log.debug(
                 f"Added transaction to mempool: {spend_name} mempool size: "
@@ -3165,17 +3167,12 @@ class FullNode:
 
             mempool_item = self.mempool_manager.get_mempool_item(spend_name)
             assert mempool_item is not None
+            expected_costs = self.mempool_manager.expected_advertised_costs(mempool_item.cost)
+            current_hf2_active = self.mempool_manager.hf2_active_for_peer_costs()
             # Now that we validated this transaction, check what fees and
             # costs the peers have advertised for it.
             for peer_id, entry in peers_with_tx.items():
-                # Older nodes (2.4.3 and earlier) compute the cost slightly
-                # differently. They include the byte cost and execution cost of
-                # the quote for the puzzle.
-                tolerated_diff = QUOTE_BYTES * self.constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
-                if entry.advertised_fee == mempool_item.fee and (
-                    entry.advertised_cost == mempool_item.cost
-                    or entry.advertised_cost == mempool_item.cost + tolerated_diff
-                ):
+                if entry.matches(mempool_item.fee, expected_costs, current_hf2_active):
                     continue
                 self.log.warning(
                     f"Banning peer {peer_id}. Sent us a new tx {spend_name} with mismatch "

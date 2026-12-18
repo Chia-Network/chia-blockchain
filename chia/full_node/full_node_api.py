@@ -75,7 +75,6 @@ from chia.server.server import ChiaServer
 from chia.server.ws_connection import WSChiaConnection
 from chia.types.blockchain_format.coin import Coin, hash_coin_ids
 from chia.types.blockchain_format.proof_of_space import verify_and_get_quality_string
-from chia.types.clvm_cost import QUOTE_BYTES, QUOTE_EXECUTION_COST
 from chia.types.generator_types import BlockGenerator, NewBlockGenerator
 from chia.types.mempool_inclusion_status import MempoolInclusionStatus
 from chia.types.peer_info import PeerInfo
@@ -283,6 +282,8 @@ class FullNodeAPI:
         # Ignore if syncing
         if self.full_node.sync_store.get_sync_mode():
             return None
+        manager = self.full_node.mempool_manager
+        hf2_active_at_receipt = manager.hf2_active_for_peer_costs()
         if not (await self.full_node.synced()):
             return None
 
@@ -294,16 +295,17 @@ class FullNodeAPI:
             await peer.close(CONSENSUS_ERROR_BAN_SECONDS)
             return None
 
-        # If already seen, the cost and fee must match, otherwise ban the peer
-        mempool_item = self.full_node.mempool_manager.get_mempool_item(transaction.transaction_id, include_pending=True)
+        # Compare known items against our locally validated fee and cost.
+        announcement = PeerWithTx(
+            peer_host=peer.peer_info.host,
+            advertised_fee=transaction.fees,
+            advertised_cost=transaction.cost,
+            hf2_active_at_receipt=hf2_active_at_receipt,
+        )
+        mempool_item = manager.get_mempool_item(transaction.transaction_id, include_pending=True)
         if mempool_item is not None:
-            # Older nodes (2.4.3 and earlier) compute the cost slightly
-            # differently. They include the byte cost and execution cost of
-            # the quote for the puzzle.
-            tolerated_diff = QUOTE_BYTES * self.full_node.constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
-            if (transaction.cost != mempool_item.cost and transaction.cost != mempool_item.cost + tolerated_diff) or (
-                transaction.fees != mempool_item.fee
-            ):
+            expected_costs = manager.expected_advertised_costs(mempool_item.cost)
+            if not announcement.matches(mempool_item.fee, expected_costs, manager.hf2_active_for_peer_costs()):
                 self.log.warning(
                     f"Banning peer {peer.peer_node_id} version {peer.version}. Sent us an already seen tx "
                     f"{transaction.transaction_id} with mismatch on cost {transaction.cost} vs validation "
@@ -312,22 +314,13 @@ class FullNodeAPI:
                 await peer.close(CONSENSUS_ERROR_BAN_SECONDS)
             return None
 
-        if self.full_node.mempool_manager.is_fee_enough(transaction.fees, transaction.cost):
+        if manager.is_fee_enough(transaction.fees, transaction.cost):
             # If there's current pending request just add this peer to the set of peers that have this tx
             if transaction.transaction_id in self.full_node.full_node_store.pending_tx_request:
-                current_map = self.full_node.full_node_store.peers_with_tx.get(transaction.transaction_id)
-                if current_map is None:
-                    self.full_node.full_node_store.peers_with_tx[transaction.transaction_id] = {
-                        peer.peer_node_id: PeerWithTx(
-                            peer_host=peer.peer_info.host,
-                            advertised_fee=transaction.fees,
-                            advertised_cost=transaction.cost,
-                        )
-                    }
-                    return None
+                current_map = self.full_node.full_node_store.peers_with_tx.setdefault(transaction.transaction_id, {})
                 prev = current_map.get(peer.peer_node_id)
                 if prev is not None:
-                    if prev.advertised_fee != transaction.fees or prev.advertised_cost != transaction.cost:
+                    if not prev.matches(transaction.fees, (transaction.cost,), announcement.hf2_active_at_receipt):
                         self.log.warning(
                             f"Banning peer {peer.peer_node_id} version {peer.version}. Sent us a new tx "
                             f"{transaction.transaction_id} with mismatch on cost {transaction.cost} vs "
@@ -336,17 +329,11 @@ class FullNodeAPI:
                         )
                         await peer.close(CONSENSUS_ERROR_BAN_SECONDS)
                     return None
-                current_map[peer.peer_node_id] = PeerWithTx(
-                    peer_host=peer.peer_info.host, advertised_fee=transaction.fees, advertised_cost=transaction.cost
-                )
+                current_map[peer.peer_node_id] = announcement
                 return None
 
             self.full_node.full_node_store.pending_tx_request[transaction.transaction_id] = peer.peer_node_id
-            self.full_node.full_node_store.peers_with_tx[transaction.transaction_id] = {
-                peer.peer_node_id: PeerWithTx(
-                    peer_host=peer.peer_info.host, advertised_fee=transaction.fees, advertised_cost=transaction.cost
-                )
-            }
+            self.full_node.full_node_store.peers_with_tx[transaction.transaction_id] = {peer.peer_node_id: announcement}
 
             task_id: bytes32 = bytes32.secret()
             fetch_task = create_referenced_task(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -58,6 +58,13 @@ log = logging.getLogger(__name__)
 # this amount. 0.00001 XCH
 MEMPOOL_MIN_FEE_INCREASE = uint64(10000000)
 DEFAULT_MAX_SPENDS_PER_ITEM = 1000
+
+# While our transaction peak is within this many heights on either side of HF2 activation,
+# tolerate peer cost mismatches because peers may have applied different rules.
+HF2_COST_GRACE_BLOCKS = 6
+# After our transaction peak crosses activation in either direction, tolerate peer cost
+# mismatches for this many seconds. A reorg or a gap between transaction blocks can skip the height window.
+HF2_COST_GRACE_SECONDS = 120
 
 
 @dataclass
@@ -367,9 +374,8 @@ class MempoolManager:
 
         # Keep track of seen spend_bundles
         self.seen_bundle_hashes: dict[bytes32, bytes32] = {}
-        # Keep track of spend bundles currently in pre-validation. This set is
-        # intentionally non-evicting and short-lived to avoid churn in the
-        # long-lived seen cache.
+        # Admission workers own these entries until they commit or discard their
+        # results, including when a new peak rebuilds the pool while they wait.
         self.in_flight_bundle_hashes: set[bytes32] = set()
 
         self.get_coin_records = get_coin_records
@@ -401,6 +407,7 @@ class MempoolManager:
 
         # The mempool will correspond to a certain peak
         self.peak: BlockRecordProtocol | None = None
+        self._hf2_cost_grace_until = 0.0
         self.fee_estimator: FeeEstimatorInterface = create_bitcoin_fee_estimator(self.max_block_clvm_cost)
         mempool_info = MempoolInfo(
             CLVMCost(uint64(self.mempool_max_total_cost)),
@@ -543,14 +550,16 @@ class MempoolManager:
         """Return true if we saw this spendbundle recently"""
         return bundle_hash in self.seen_bundle_hashes
 
-    def add_in_flight(self, bundle_hash: bytes32) -> None:
+    @contextlib.contextmanager
+    def mark_in_flight(self, bundle_hash: bytes32) -> Generator[None, None, None]:
         self.in_flight_bundle_hashes.add(bundle_hash)
+        try:
+            yield
+        finally:
+            self.in_flight_bundle_hashes.discard(bundle_hash)
 
     def in_flight(self, bundle_hash: bytes32) -> bool:
         return bundle_hash in self.in_flight_bundle_hashes
-
-    def remove_in_flight(self, bundle_hash: bytes32) -> None:
-        self.in_flight_bundle_hashes.discard(bundle_hash)
 
     def remove_seen(self, bundle_hash: bytes32) -> None:
         if bundle_hash in self.seen_bundle_hashes:
@@ -647,7 +656,7 @@ class MempoolManager:
     async def add_spend_bundle(
         self,
         new_spend: SpendBundle,
-        conds: SpendBundleConditions,
+        conds: SpendBundleConditions | None,
         spend_name: bytes32,
         first_added_height: uint32,
         get_coin_records: Callable[[Collection[bytes32]], Awaitable[list[CoinRecord]]] | None = None,
@@ -664,7 +673,7 @@ class MempoolManager:
 
         Args:
             new_spend: spend bundle to validate and add
-            conds: SpendBundleConditions resulting from running the clvm in the spend bundle's coin spends
+            conds: prevalidated conditions, or None to rerun CLVM at the current peak
             spend_name: hash of the spend bundle data, passed in as an optimization
 
         Returns:
@@ -678,6 +687,14 @@ class MempoolManager:
         existing_item = self.mempool.get_item_by_id(spend_name)
         if existing_item is not None:
             return SpendBundleAddInfo(existing_item.cost, MempoolInclusionStatus.SUCCESS, [], None)
+
+        if conds is None:
+            try:
+                conds = await self.pre_validate_spendbundle(new_spend, spend_name)
+            except ValidationError as e:
+                return SpendBundleAddInfo(None, MempoolInclusionStatus.FAILED, [], e.code)
+            except ValueError:
+                return SpendBundleAddInfo(None, MempoolInclusionStatus.FAILED, [], Err.INVALID_SPEND_BUNDLE)
 
         if get_coin_records is None:
             get_coin_records = self.get_coin_records
@@ -915,7 +932,7 @@ class MempoolManager:
             conds,
             self.peak.height,
             self.peak.timestamp,
-            nowrap=self.peak.height >= self.constants.HARD_FORK2_HEIGHT,
+            nowrap=self.hard_fork2_active,
         )
         tl_error: Err | None = None
         if tl_error_rust is not None:
@@ -990,6 +1007,29 @@ class MempoolManager:
 
         return item
 
+    @property
+    def hard_fork2_active(self) -> bool:
+        # The next transaction block's signage point must be after this transaction peak's infusion.
+        return self.peak is not None and self.peak.height >= self.constants.HARD_FORK2_HEIGHT
+
+    def hf2_active_for_peer_costs(self) -> bool | None:
+        """Local HF2 state for peer cost comparisons, or None when peers may be on either side."""
+        if self.peak is None:
+            return None
+        fork_height = self.constants.HARD_FORK2_HEIGHT
+        if fork_height > 0 and abs(self.peak.height - fork_height) <= HF2_COST_GRACE_BLOCKS:
+            return None
+        if time.monotonic() < self._hf2_cost_grace_until:
+            return None
+        return self.hard_fork2_active
+
+    def expected_advertised_costs(self, cost: int) -> set[int]:
+        if self.hard_fork2_active:
+            return {cost}
+        # Nodes through 2.4.3 included the byte and execution cost of the wrapping quote.
+        quote_cost = QUOTE_BYTES * self.constants.COST_PER_BYTE + QUOTE_EXECUTION_COST
+        return {cost, cost + quote_cost}
+
     async def new_peak(self, new_peak: BlockRecordProtocol | None, spent_coins: list[bytes32] | None) -> NewPeakInfo:
         """
         Called when a new peak is available, we try to recreate a mempool for the new tip.
@@ -1017,8 +1057,18 @@ class MempoolManager:
         expired = self.mempool.new_tx_block(new_peak.height, new_peak.timestamp)
         mempool_item_removals: list[MempoolRemoveInfo] = [expired]
 
-        use_optimization: bool = self.peak is not None and new_peak.prev_transaction_block_hash == self.peak.header_hash
+        # Cached CLVM conditions and costs are only reusable on the same side of hard fork 2.
+        previous_peak = self.peak
+        was_active = self.hard_fork2_active
         self.peak = new_peak
+        fork_changed = previous_peak is not None and was_active != self.hard_fork2_active
+        if fork_changed:
+            self._hf2_cost_grace_until = time.monotonic() + HF2_COST_GRACE_SECONDS
+        use_optimization = (
+            previous_peak is not None
+            and new_peak.prev_transaction_block_hash == previous_peak.header_hash
+            and not fork_changed
+        )
 
         lineage_cache = LineageInfoCache(self.get_unspent_lineage_info_for_puzzle_hash)
 
@@ -1130,7 +1180,6 @@ class MempoolManager:
             old_pool = self.mempool
             self.mempool = Mempool(old_pool.mempool_info, old_pool.fee_estimator)
             self.seen_bundle_hashes = {}
-            self.in_flight_bundle_hashes = set()
 
             # in order to make this a bit quicker, we look-up all the spends in
             # a single query, rather than one at a time.
@@ -1155,7 +1204,7 @@ class MempoolManager:
             for item in old_pool.all_items():
                 info = await self.add_spend_bundle(
                     item.to_spend_bundle(),
-                    item.conds,
+                    None if fork_changed else item.conds,
                     item.spend_bundle_name,
                     item.height_added_to_mempool,
                     local_get_coin_records,
@@ -1195,13 +1244,14 @@ class MempoolManager:
             for evicted_item in evicted_items:
                 self.fee_estimator.remove_mempool_item(mempool_info=fee_mempool_info, mempool_item=evicted_item)
 
-        potential_txs = self._pending_cache.drain(new_peak.height)
+        # Even items locked until a later height need fresh conditions when the fork changes.
+        potential_txs = self._pending_cache.drain(uint32.MAXIMUM if fork_changed else new_peak.height)
         potential_txs.update(self._conflict_cache.drain())
         txs_added = []
         for item in potential_txs.values():
             info = await self.add_spend_bundle(
                 item.to_spend_bundle(),
-                item.conds,
+                None if fork_changed else item.conds,
                 item.spend_bundle_name,
                 item.height_added_to_mempool,
                 self.get_coin_records,

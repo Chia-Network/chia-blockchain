@@ -188,12 +188,14 @@ class SpendSim:
                         self.block_height = store_data.block_height
                         self.block_records = store_data.block_records
                         self.blocks = store_data.blocks
-                        self.mempool_manager.peak = self.block_records[-1]
                     else:
                         self.timestamp = uint64(1)
                         self.block_height = uint32(0)
                         self.block_records = []
                         self.blocks = []
+
+                if self.block_records:
+                    await self.new_peak(None)
 
                 try:
                     yield self
