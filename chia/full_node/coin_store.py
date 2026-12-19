@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import typing_extensions
 from aiosqlite import Cursor
-from chia_rs import CoinRecord, CoinState
+from chia_rs import CoinRecord, CoinState, SpendBundleConditions
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia.consensus.coin_commitments import EMPTY_MERKLE_SET_ROOT, compute_coin_commitments_root
-from chia.consensus.coin_store_protocol import CoinStoreProtocol, CoinStoreSnapshot
+from chia.consensus.coin_store_protocol import CoinStoreProtocol, CoinStoreSnapshot, NewBlockHintKey
+from chia.full_node.coin_store_warmer import CoinIndexLayout, CoinStoreWarmer
 from chia.types.blockchain_format.coin import Coin
 from chia.types.mempool_item import UnspentLineageInfo
 from chia.util.batches import to_batches
@@ -74,9 +75,15 @@ class CoinStore:
     # does not exist.
     _unspent_lineage_for_ph_idx: str = "coin_puzzle_hash"
     _has_coin_parent_index: bool = False
+    # Reads ahead the pages new_block() writes, if the db_wrapper has warm readers
+    _warmer: CoinStoreWarmer | None = None
 
     @classmethod
     async def create(cls, db_wrapper: DBWrapper2, block_store: BlockStore | None = None) -> CoinStore:
+        """
+        If the db_wrapper has warm readers, the store warms hinted blocks in
+        the background and must be closed before the db_wrapper (see managed())
+        """
         if db_wrapper.db_version != 2:
             raise RuntimeError(f"CoinStore does not support database schema v{db_wrapper.db_version}")
         if block_store is not None:
@@ -120,12 +127,6 @@ class CoinStore:
             log.info("DB: Creating index coin_puzzle_hash")
             await conn.execute("CREATE INDEX IF NOT EXISTS coin_puzzle_hash on coin_record(puzzle_hash)")
 
-            # Check if legacy coin_parent_index index exists
-            async with conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'coin_parent_index'"
-            ) as cursor:
-                self._has_coin_parent_index = await cursor.fetchone() is not None
-
             async with conn.execute("SELECT 1 FROM coin_record LIMIT 1") as cursor:
                 is_new_db = await cursor.fetchone() is None
             if is_new_db:
@@ -142,14 +143,41 @@ class CoinStore:
                         WHERE spent_index = -1
                     """
                 )
-            async with conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'coin_record_ph_ff_unspent_idx'"
-            ) as cursor:
-                has_ff_unspent_idx = await cursor.fetchone() is not None
-            if has_ff_unspent_idx:
-                self._unspent_lineage_for_ph_idx = "coin_record_ph_ff_unspent_idx"
+            layout = await CoinIndexLayout.read(conn)
 
+        self._has_coin_parent_index = layout.coin_parent
+        if layout.ff_unspent:
+            self._unspent_lineage_for_ph_idx = "coin_record_ph_ff_unspent_idx"
+        if db_wrapper.warm_reader_count > 0:
+            self._warmer = CoinStoreWarmer(db_wrapper, layout)
+            log.info("coin store warming enabled: warm_readers=%d %s", db_wrapper.warm_reader_count, layout)
         return self
+
+    @classmethod
+    @asynccontextmanager
+    async def managed(
+        cls, db_wrapper: DBWrapper2, block_store: BlockStore | None = None
+    ) -> AsyncGenerator[CoinStore, None]:
+        """A store that's closed on exit. Exit before the db_wrapper closes"""
+        self = await cls.create(db_wrapper, block_store)
+        try:
+            yield self
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        """Stop warming and wait for in-flight warm queries. Later hints are ignored"""
+        if self._warmer is not None:
+            await self._warmer.close()
+
+    def hint_new_block(self, conds: SpendBundleConditions, key: NewBlockHintKey) -> None:
+        """Starts warming the block's pages in the background. Never raises"""
+        if self._warmer is None:
+            return
+        try:
+            self._warmer.warm(conds, key)
+        except Exception:
+            log.exception("coin store warm hint failed")
 
     async def num_unspent(self) -> int:
         async with self.db_wrapper.reader_no_transaction() as conn:
@@ -218,6 +246,8 @@ class CoinStore:
         async with self.db_wrapper.writer_maybe_transaction() as conn:
             await conn.executemany("INSERT INTO coin_record VALUES(?, ?, ?, ?, ?, ?, ?, ?)", db_values_to_insert)
         await self._set_spent(tx_removals, height)
+        if self._warmer is not None:
+            self._warmer.block_written(height, tx_removals)
 
         end = time.monotonic()
         took_too_long = end - start > 10

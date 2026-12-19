@@ -4,11 +4,15 @@ from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from chia_rs import CoinRecord
+from chia_rs import CoinRecord, SpendBundleConditions
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia.types.blockchain_format.coin import Coin
+
+# A block's (generator_root, generator_refs_root). The same generator and refs
+# always produce the same spends, so equal keys mean equal hints.
+NewBlockHintKey = tuple[bytes32, bytes32]
 
 
 class CoinStoreSnapshot(Protocol):
@@ -61,6 +65,15 @@ class CoinStoreProtocol(Protocol):
         Acquire a consistent read view of the current state. Reads made
         through the returned snapshot all observe the same peak and coin
         set, regardless of concurrent writes
+        """
+        ...
+
+    def hint_new_block(self, conds: SpendBundleConditions, key: NewBlockHintKey) -> None:
+        """
+        Advisory: a block with these spends will probably be passed to
+        `new_block()` soon, so the store may start preparing for it (e.g.
+        reading ahead). Returns promptly, never raises, never awaits and never
+        affects any result. Stores may ignore it, and may drop repeated keys.
         """
         ...
 
