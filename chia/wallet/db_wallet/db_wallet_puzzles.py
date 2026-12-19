@@ -9,7 +9,6 @@ from chia_rs.sized_ints import uint64
 
 from chia.types.blockchain_format.program import INFINITE_COST, Program, run_with_cost, uncurry
 from chia.types.blockchain_format.serialized_program import SerializedProgram
-from chia.types.condition_opcodes import ConditionOpcode
 from chia.wallet.nft_wallet.nft_puzzle_utils import NFT_STATE_LAYER_MOD, MetadataLayer
 from chia.wallet.puzzles.puzzle_drivers import UnknownPuzzle
 from chia.wallet.puzzles.singleton_drivers import SingletonPuzzle
@@ -17,6 +16,7 @@ from chia.wallet.singleton import (
     SINGLETON_LAUNCHER_PUZZLE_HASH,
     SINGLETON_TOP_LAYER_MOD,
 )
+from chia.wallet.util.compute_memos import create_coin_memos
 
 ACS_MU = Program.to(11)  # returns the third argument a.k.a the full solution
 ACS_MU_PH = ACS_MU.get_tree_hash()
@@ -103,12 +103,6 @@ def get_mirror_info(
 ) -> tuple[bytes32, list[bytes]]:
     assert type(parent_puzzle) is type(parent_solution)
     _, conditions = run_with_cost(parent_puzzle, INFINITE_COST, parent_solution)
-    for condition in conditions.as_iter():
-        if (
-            condition.first().as_python() == ConditionOpcode.CREATE_COIN
-            and condition.at("rf").as_python() == create_mirror_puzzle().get_tree_hash()
-        ):
-            memos: list[bytes] = condition.at("rrrf").as_python()
-            launcher_id = bytes32(memos[0])
-            return launcher_id, [url for url in memos[1:]]
+    for _, _, memos in create_coin_memos(conditions, puzzle_hash_filter=MIRROR_PUZZLE_HASH):
+        return bytes32(memos[0]), memos[1:]
     raise ValueError("The provided puzzle and solution do not create a mirror coin")
