@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+from collections.abc import AsyncGenerator
 from enum import IntEnum
 from typing import Any
 
@@ -77,11 +79,15 @@ class NewPeakQueue:
     async def new_peak_wallet(self, new_peak: NewPeakWallet, peer: WSChiaConnection) -> None:
         await self._inner_queue.put(NewPeakItem(NewPeakQueueTypes.NEW_PEAK_WALLET, (new_peak, peer)))
 
-    async def get(self) -> NewPeakItem:
-        item: NewPeakItem = await self._inner_queue.get()
-        if item.item_type != NewPeakQueueTypes.NEW_PEAK_WALLET:
-            self._pending_data_process_items -= 1
-        return item
+    @contextlib.asynccontextmanager
+    async def next_item(self) -> AsyncGenerator[NewPeakItem, None]:
+        item = await self._inner_queue.get()
+        try:
+            yield item
+        finally:
+            if item.item_type != NewPeakQueueTypes.NEW_PEAK_WALLET:
+                assert self._pending_data_process_items > 0
+                self._pending_data_process_items -= 1
 
     def has_pending_data_process_items(self) -> bool:
         return self._pending_data_process_items > 0
