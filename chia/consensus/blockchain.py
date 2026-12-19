@@ -422,9 +422,8 @@ class Blockchain:
         )
         # let the coin store prepare for this block's writes. They're only
         # imminent when the block extends the main chain
-        if extending_main_chain and pre_validation_result.conds is not None and block.transactions_info is not None:
-            ti = block.transactions_info
-            self.coin_store.hint_new_block(pre_validation_result.conds, (ti.generator_root, ti.generator_refs_root))
+        if extending_main_chain:
+            self.coin_store.hint_new_block(pre_validation_result.conds, block.transactions_info)
         error_code = await validate_block_body(
             self.constants,
             self,

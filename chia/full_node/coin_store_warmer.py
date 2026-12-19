@@ -5,9 +5,8 @@ Parallel read-ahead of the coin store pages that `CoinStore.new_block()` touches
 into B-trees keyed by random 32-byte values (`coin_name`, `puzzle_hash`).
 On a large database most of the target leaf pages aren't cached, so the
 writer stalls on one random read at a time. The warmer reads the same leaf
-pages first, spread over a dedicated pool of read-only connections
-(`DBWrapper2.warm_reader()`), so the reads run at a high queue depth and
-the writer finds them in the OS page cache.
+pages first, spread over its own pool of read-only connections, so the reads
+run at a high queue depth and the writer finds them in the OS page cache.
 
 Every probe does a constant amount of work per key, no matter how many rows
 share a puzzle hash: it seeks to the exact entry (or insertion point) that
@@ -15,9 +14,9 @@ share a puzzle hash: it seeks to the exact entry (or insertion point) that
 aggregate row, so the sqlite thread doesn't take the GIL per row.
 
 Warming is only a cache hint, started by `CoinStore.hint_new_block()`. It
-never writes, never affects validation, and is never cancelled mid-query:
-stopping a warm only stops dispatching more chunks, and the in-flight chunk (a
-few dozen keys) finishes on its own.
+never writes and never affects validation. Stopping a warm (`close()`) stops
+dispatching more chunks, waits for the in-flight chunk (a few dozen keys) to
+finish on its own, and ignores later hints.
 
 Not warmed: the table B-tree and coin_confirmed_index (new rows append at
 the right edge, which is already cached), the reward coins (only a few per
@@ -28,13 +27,16 @@ add_block() returns, in peak post-processing).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import logging
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncGenerator, Callable
+from pathlib import Path
+from typing import TextIO
 
 import anyio
 import typing_extensions
@@ -43,9 +45,16 @@ from chia_rs import SpendBundleConditions
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia.consensus.coin_store_protocol import NewBlockHintKey
+from chia.full_node.coin_store import (
+    _COIN_NAME_INDEX,
+    _FF_UNSPENT_INDEX,
+    _PARENT_INDEX,
+    _PUZZLE_HASH_INDEX,
+    _SPENT_INDEX,
+    CoinIndexLayout,
+)
 from chia.types.blockchain_format.coin import Coin
-from chia.util.db_wrapper import DBWrapper2
+from chia.util.db_wrapper import manage_connection
 from chia.util.task_referencer import create_referenced_task
 
 log = logging.getLogger(__name__)
@@ -64,12 +73,6 @@ MAX_RUNNING_WARMS = 3
 # Block warms with at least this many keys (dust-storm sized) are logged at
 # INFO, the rest at DEBUG, so syncing doesn't log a line per block.
 LOG_INFO_MIN_KEYS = 1000
-
-_COIN_NAME_INDEX = "sqlite_autoindex_coin_record_1"
-_PUZZLE_HASH_INDEX = "coin_puzzle_hash"
-_FF_UNSPENT_INDEX = "coin_record_ph_ff_unspent_idx"
-_PARENT_INDEX = "coin_parent_index"
-_SPENT_INDEX = "coin_spent_index"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -117,32 +120,6 @@ class CoinWarmKeys:
             ff_puzzle_hashes=sorted(ff_puzzle_hashes),
             parent_ids=sorted(parent_ids),
             removal_ids=sorted(removal_ids),
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class CoinIndexLayout:
-    """The coin_record indexes, as they exist in this database"""
-
-    # coin_record_ph_ff_unspent_idx only exists in databases created since it was added
-    ff_unspent: bool
-    # the legacy coin_parent_index (dropped from newer databases)
-    coin_parent: bool
-    # legacy databases have a full coin_spent_index. Newer ones make it
-    # partial (spent_index > 0), so it holds no entries for unspent coins
-    full_spent: bool
-
-    @classmethod
-    async def read(cls, conn: Connection) -> CoinIndexLayout:
-        rows = await conn.execute_fetchall(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'coin_record'"
-        )
-        # automatic (constraint) indexes have no sql and are never partial
-        partial = {row[0]: row[1] is not None and " where " in " ".join(row[1].lower().split()) for row in rows}
-        return cls(
-            ff_unspent=_FF_UNSPENT_INDEX in partial,
-            coin_parent=_PARENT_INDEX in partial,
-            full_spent=partial.get(_SPENT_INDEX) is False,
         )
 
 
@@ -223,16 +200,18 @@ def warm_probes(layout: CoinIndexLayout, keys: CoinWarmKeys, chunk_size: int = W
     return probes
 
 
+_WARM_CACHE_SIZE_KIB = 512
+
+
 @dataclasses.dataclass(eq=False)
 class _WarmJob:
-    key: NewBlockHintKey
-    # the block's first spend. new_block() finds the block's warm by it
-    first_removal: bytes32
+    key: tuple[bytes32, bytes32]
+    # the block's spent coin ids. new_block() finds the block's warm by them
+    removal_ids: frozenset[bytes32]
+    probes: list[_Probe]
+    next_probe: int = 0
     started: float = dataclasses.field(default_factory=time.monotonic)
     finished: float | None = None
-    task: asyncio.Task[None] | None = None
-    # set to stop dispatching chunks. In-flight chunks are never cancelled
-    stopped: bool = False
     failed: bool = False
     names: int = 0
     puzzle_hashes: int = 0
@@ -247,16 +226,6 @@ class _WarmJob:
     def complete(self) -> bool:
         return self.done and not self.failed and 0 < self.chunks_total == self.chunks_done
 
-    @property
-    def reusable(self) -> bool:
-        # still running, or finished every chunk
-        return self.complete or not (self.done or self.stopped)
-
-    def stop(self) -> None:
-        # a finished warm stays reusable
-        if not self.done:
-            self.stopped = True
-
     def elapsed(self) -> float:
         return (time.monotonic() if self.finished is None else self.finished) - self.started
 
@@ -265,123 +234,198 @@ class _WarmJob:
 @dataclasses.dataclass
 class CoinStoreWarmer:
     """
-    Warms the coin store pages of hinted blocks in the background, using the
-    db_wrapper's warm readers. Owned by `CoinStore`, which closes it before
-    the db_wrapper closes those readers.
+    Warms the coin store pages of hinted blocks in the background, using its
+    own read-only connections. Owned by `CoinStore`, which closes it (stopping
+    its workers) before those connections are closed.
     """
 
-    db_wrapper: DBWrapper2
     layout: CoinIndexLayout
+    _connections: list[Connection]
     chunk_size: int = WARM_CHUNK_SIZE
     recent_ttl: float = RECENT_WARMS_TTL
     max_recent: int = MAX_RECENT_WARMS
     max_running: int = MAX_RUNNING_WARMS
-    _recent: OrderedDict[NewBlockHintKey, _WarmJob] = dataclasses.field(default_factory=OrderedDict)
-    # oldest first
-    _in_flight: list[_WarmJob] = dataclasses.field(default_factory=list)
+    # insertion/recency ordered, oldest first
+    _recent: OrderedDict[tuple[bytes32, bytes32], _WarmJob] = dataclasses.field(default_factory=OrderedDict)
+    _workers: list[asyncio.Task[None]] = dataclasses.field(default_factory=list)
+    _work_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     _closed: bool = False
 
-    def warm(self, conds: SpendBundleConditions, key: NewBlockHintKey) -> None:
-        """Start warming for a block, unless it's already warm or being warmed"""
+    @classmethod
+    @contextlib.asynccontextmanager
+    async def managed(
+        cls,
+        db_path: Path,
+        readers: int,
+        layout: CoinIndexLayout,
+        *,
+        log_file: TextIO | None = None,
+        log_path: Path | None = None,
+        chunk_size: int = WARM_CHUNK_SIZE,
+        recent_ttl: float = RECENT_WARMS_TTL,
+        max_recent: int = MAX_RECENT_WARMS,
+        max_running: int = MAX_RUNNING_WARMS,
+    ) -> AsyncGenerator[CoinStoreWarmer, None]:
+        """Open `readers` read-only connections, run their workers, and close both on exit"""
+        if readers < 1:
+            raise ValueError("CoinStoreWarmer needs at least one reader")
+        if log_file is not None and log_path is not None:
+            raise ValueError("pass either log_file or log_path, not both")
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        async with contextlib.AsyncExitStack() as stack:
+            if log_path is not None:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_file = stack.enter_context(log_path.open("a", encoding="utf-8"))
+            connections: list[Connection] = []
+            for index in range(readers):
+                connection = await stack.enter_async_context(
+                    manage_connection(uri, uri=True, log_file=log_file, name=f"warm-{index}")
+                )
+                await (await connection.execute("PRAGMA query_only = ON")).close()
+                await (await connection.execute(f"PRAGMA cache_size = -{_WARM_CACHE_SIZE_KIB}")).close()
+                await (await connection.execute("PRAGMA temp_store = MEMORY")).close()
+                connections.append(connection)
+            warmer = cls(
+                layout=layout,
+                _connections=connections,
+                chunk_size=chunk_size,
+                recent_ttl=recent_ttl,
+                max_recent=max_recent,
+                max_running=max_running,
+            )
+            warmer._start()
+            try:
+                yield warmer
+            finally:
+                await warmer.close()
+
+    def _start(self) -> None:
+        self._workers = [
+            create_referenced_task(self._worker(connection), name="coin_store_warm") for connection in self._connections
+        ]
+
+    def _prune(self, now: float) -> None:
+        while len(self._recent) > 0 and now - next(iter(self._recent.values())).started > self.recent_ttl:
+            self._recent.popitem(last=False)
+
+    def warm(self, conds: SpendBundleConditions, key: tuple[bytes32, bytes32]) -> None:
+        """Start warming for a block, unless its key is already recent"""
         if self._closed or len(conds.spends) == 0:
             return
         now = time.monotonic()
-        while len(self._recent) > 0 and now - next(iter(self._recent.values())).started > self.recent_ttl:
-            self._recent.popitem(last=False)
-        job = self._recent.get(key)
-        if job is not None and job.reusable:
+        self._prune(now)
+        if key in self._recent:
             return
-        running = [other for other in self._in_flight if not other.stopped]
-        for stale in running[: max(0, len(running) - self.max_running + 1)]:
-            stale.stop()
-        job = _WarmJob(key, bytes32(conds.spends[0].coin_id))
-        job.task = create_referenced_task(self._run(job, conds), name="coin_store_warm")
-        self._in_flight.append(job)
+        keys = CoinWarmKeys.from_conds(conds)
+        probes = warm_probes(self.layout, keys, self.chunk_size)
+        job = _WarmJob(
+            key=key,
+            removal_ids=frozenset(keys.removal_ids),
+            probes=probes,
+            started=now,
+            names=len(keys.addition_ids) + len(keys.removal_ids),
+            puzzle_hashes=len(keys.addition_puzzle_hashes),
+            chunks_total=len(probes),
+        )
         self._recent[key] = job
-        self._recent.move_to_end(key)
         while len(self._recent) > self.max_recent:
             self._recent.popitem(last=False)
+        if len(probes) == 0:
+            job.finished = now
+            self._log_finished(job)
+        self._work_event.set()
 
-    def block_written(self, height: uint32, removals: list[bytes32]) -> None:
-        """
-        `new_block()` wrote a block with these removals. Stops its warm, and
-        those of competing blocks that spend the same coin.
-        """
-        if len(self._recent) == 0 or len(removals) == 0:
-            return
-        removed = set(removals)
-        for job in [job for job in self._recent.values() if job.first_removal in removed]:
-            del self._recent[job.key]
-            job.stop()
-            large = job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
-            log.log(
-                logging.INFO if large or job.failed else logging.DEBUG,
-                "coin store warm: height=%d complete=%s warm_s=%.3f names=%d phs=%d chunks=%d/%d%s",
-                height,
-                job.complete,
-                job.elapsed(),
-                job.names,
-                job.puzzle_hashes,
-                job.chunks_done,
-                job.chunks_total,
-                " failed=True" if job.failed else "",
-            )
+    def note_new_block(self, height: uint32, removals: list[bytes32]) -> None:
+        """Record whether the block being written had a warm that had already finished"""
+        now = time.monotonic()
+        self._prune(now)
+        removed = frozenset(removals)
+        job: _WarmJob | None = None
+        if len(removed) > 0:
+            for candidate in reversed(self._recent.values()):
+                if candidate.removal_ids == removed:
+                    job = candidate
+                    break
+        large = job is not None and job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
+        log.log(
+            logging.INFO if large else logging.DEBUG,
+            "coin store warm at new_block: height=%d hinted=%s complete=%s warm_s=%.3f names=%d phs=%d chunks=%d/%d",
+            height,
+            job is not None,
+            job.complete if job is not None else False,
+            job.elapsed() if job is not None else 0.0,
+            job.names if job is not None else 0,
+            job.puzzle_hashes if job is not None else 0,
+            job.chunks_done if job is not None else 0,
+            job.chunks_total if job is not None else 0,
+        )
 
     async def close(self) -> None:
         """Stop all warms and wait for their in-flight chunks to finish. Later hints are ignored"""
         self._closed = True
-        for job in self._in_flight:
-            job.stop()
-        tasks = [job.task for job in self._in_flight if job.task is not None]
-        if len(tasks) > 0:
+        self._work_event.set()
+        workers = self._workers
+        self._workers = []
+        if len(workers) > 0:
             with anyio.CancelScope(shield=True):
-                await asyncio.wait(tasks)
+                await asyncio.gather(*workers)
         self._recent.clear()
 
-    async def _run(self, job: _WarmJob, conds: SpendBundleConditions) -> None:
-        try:
-            if job.stopped:
-                return
-            keys = CoinWarmKeys.from_conds(conds)
-            probes = warm_probes(self.layout, keys, self.chunk_size)
-            job.names = len(keys.addition_ids) + len(keys.removal_ids)
-            job.puzzle_hashes = len(keys.addition_puzzle_hashes)
-            job.chunks_total = len(probes)
-            # workers share one iterator, so each chunk runs exactly once
-            chunks = iter(probes)
-            workers = min(self.db_wrapper.warm_reader_count, len(probes))
-            # wait for every worker, even if one fails, so none outlives the job
-            results = await asyncio.gather(*(self._worker(job, chunks) for _ in range(workers)), return_exceptions=True)
-            errors = [result for result in results if isinstance(result, BaseException)]
-            if len(errors) > 0:
-                raise errors[0]
-        except Exception:
-            job.failed = True
-            log.exception("coin store warm failed")
-        finally:
-            job.finished = time.monotonic()
-            self._in_flight.remove(job)
+    def _next_job(self) -> _WarmJob | None:
+        if self.max_running < 1 or len(self._recent) == 0:
+            return None
+        newest = list(self._recent.values())[-self.max_running :]
+        for job in reversed(newest):
+            if job.next_probe < job.chunks_total:
+                return job
+        return None
 
-    async def _worker(self, job: _WarmJob, chunks: Iterator[_Probe]) -> None:
-        try:
-            await self._run_chunks(job, chunks)
-        except BaseException:
-            # let the other workers stop at their next chunk
-            job.stop()
-            raise
+    def _log_finished(self, job: _WarmJob) -> None:
+        large = job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
+        log.log(
+            logging.INFO if large else logging.DEBUG,
+            "coin store warm finished: complete=%s warm_s=%.3f names=%d phs=%d chunks=%d/%d%s",
+            job.complete,
+            job.elapsed(),
+            job.names,
+            job.puzzle_hashes,
+            job.chunks_done,
+            job.chunks_total,
+            " failed=True" if job.failed else "",
+        )
 
-    async def _run_chunks(self, job: _WarmJob, chunks: Iterator[_Probe]) -> None:
-        for sql, params in chunks:
-            async with self.db_wrapper.warm_reader() as conn:
-                # checked once we have the connection, since we may have waited for it
-                if job.stopped:
-                    return
-                try:
-                    await conn.execute_fetchall(sql, params)
-                except sqlite3.Error as e:
-                    if not job.failed:
-                        log.warning("coin store warm query failed, stopping this warm: %s", e)
-                    job.failed = True
-                    job.stop()
-                    return
+    def _drop(self, job: _WarmJob) -> None:
+        if self._recent.get(job.key) is job:
+            del self._recent[job.key]
+            self._work_event.set()
+
+    async def _worker(self, connection: Connection) -> None:
+        while not self._closed:
+            self._work_event.clear()
+            job = self._next_job()
+            if job is None:
+                await self._work_event.wait()
+                continue
+            sql, params = job.probes[job.next_probe]
+            job.next_probe += 1
+            try:
+                await connection.execute_fetchall(sql, params)
+            except sqlite3.Error as error:
+                if not job.failed:
+                    log.warning("coin store warm query failed, dropping this warm: %s", error)
+                job.failed = True
+                if job.finished is None:
+                    job.finished = time.monotonic()
+                self._drop(job)
+                continue
+            except Exception:
+                log.exception("coin store warm failed")
+                job.failed = True
+                if job.finished is None:
+                    job.finished = time.monotonic()
+                self._drop(job)
+                continue
             job.chunks_done += 1
+            if not job.failed and job.finished is None and job.chunks_done == job.chunks_total:
+                job.finished = time.monotonic()
+                self._log_finished(job)

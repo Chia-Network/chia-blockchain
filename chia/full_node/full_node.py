@@ -2743,10 +2743,8 @@ class FullNode:
         )
 
         self.full_node_store.add_unfinished_block(height, block, validate_result)
-        if conds is not None and block.transactions_info is not None:
-            # the full block usually arrives seconds later, so the coin store can prepare for it now
-            ti = block.transactions_info
-            self.coin_store.hint_new_block(conds, (ti.generator_root, ti.generator_refs_root))
+        # the full block usually arrives seconds later, so the coin store can prepare for it now
+        self.coin_store.hint_new_block(conds, block.transactions_info)
         pre_validation_log = (
             f"pre_validation time {pre_validation_time:0.4f}, " if pre_validation_time is not None else ""
         )

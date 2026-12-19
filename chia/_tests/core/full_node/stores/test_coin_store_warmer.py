@@ -1,36 +1,36 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import inspect
 import logging
 import sqlite3
-import textwrap
 import time
 from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 
 import pytest
-from chia_rs import SpendBundleConditions, SpendConditions
+from chia_rs import G2Element, SpendBundleConditions, SpendConditions, TransactionsInfo
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
 from chia._tests.blockchain.blockchain_test_utils import _validate_and_add_block
 from chia._tests.util.time_out_assert import time_out_assert
+from chia.consensus import blockchain as blockchain_module
+from chia.consensus.block_body_validation import ForkInfo
 from chia.consensus.block_height_map import BlockHeightMap
 from chia.consensus.blockchain import Blockchain
-from chia.consensus.coin_store_protocol import CoinStoreProtocol, NewBlockHintKey
+from chia.consensus.coin_store_protocol import CoinStoreProtocol
 from chia.full_node.block_store import BlockStore
-from chia.full_node.coin_store import CoinStore
+from chia.full_node.coin_store import CoinIndexLayout, CoinStore
 from chia.full_node.coin_store_warmer import (
     LOG_INFO_MIN_KEYS,
-    CoinIndexLayout,
     CoinStoreWarmer,
     CoinWarmKeys,
     _WarmJob,
     warm_probes,
 )
+from chia.full_node.sqlite_stores import sqlite_node_stores
 from chia.simulator.block_tools import BlockTools
 from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.coin import Coin
@@ -40,6 +40,8 @@ from chia.util.inline_executor import InlineExecutor
 from chia.util.task_referencer import create_referenced_task
 
 HEAVY_ROWS = 50_000
+
+HintKey = tuple[bytes32, bytes32]
 
 LEGACY_SCHEMA = """
 CREATE TABLE coin_record(coin_name blob PRIMARY KEY, confirmed_index bigint, spent_index bigint, coinbase int,
@@ -184,11 +186,13 @@ def _vm_steps(conn: sqlite3.Connection, sql: str, params: list[bytes32]) -> int:
 
 
 @contextlib.asynccontextmanager
-async def _file_db(tmp_path: Path, warm_readers: int = 4) -> AsyncGenerator[DBWrapper2, None]:
-    async with DBWrapper2.managed(
-        database=tmp_path / "blockchain.sqlite", db_version=2, reader_count=4, warm_reader_count=warm_readers
-    ) as db_wrapper:
+async def _file_db(tmp_path: Path) -> AsyncGenerator[DBWrapper2, None]:
+    async with DBWrapper2.managed(database=tmp_path / "blockchain.sqlite", db_version=2, reader_count=4) as db_wrapper:
         yield db_wrapper
+
+
+def _layout(legacy: bool = False) -> CoinIndexLayout:
+    return CoinIndexLayout(ff_unspent=True, coin_parent=legacy, full_spent=legacy)
 
 
 @contextlib.asynccontextmanager
@@ -196,26 +200,32 @@ async def _warm_store(
     tmp_path: Path, warm_readers: int = 4, *, legacy: bool = False
 ) -> AsyncGenerator[tuple[CoinStore, CoinStoreWarmer], None]:
     """A CoinStore over a heavy database, and its warmer"""
-    _create_heavy_db(tmp_path / "blockchain.sqlite", legacy=legacy)
-    async with _file_db(tmp_path, warm_readers) as db_wrapper:
-        async with CoinStore.managed(db_wrapper) as coin_store:
-            assert coin_store._warmer is not None
-            yield coin_store, coin_store._warmer
+    db_path = tmp_path / "blockchain.sqlite"
+    _create_heavy_db(db_path, legacy=legacy)
+    async with _file_db(tmp_path) as db_wrapper:
+        async with CoinStoreWarmer.managed(db_path, warm_readers, _layout(legacy)) as warmer:
+            async with CoinStore.managed(db_wrapper, warmer=warmer) as coin_store:
+                yield coin_store, warmer
 
 
-def _key(seed: str) -> NewBlockHintKey:
+def _key(seed: str) -> HintKey:
     return _h(f"generator-{seed}"), bytes32.zeros
 
 
-def _job(warmer: CoinStoreWarmer, key: NewBlockHintKey) -> _WarmJob:
-    job = warmer._recent[key]
-    assert job.task is not None
-    return job
+def _transactions_info(key: HintKey) -> TransactionsInfo:
+    return TransactionsInfo(key[0], key[1], G2Element(), uint64(0), uint64(0), [])
 
 
-async def _finish(job: _WarmJob) -> None:
-    assert job.task is not None
-    await asyncio.wait([job.task])
+def _hint(coin_store: CoinStore, conds: SpendBundleConditions | None, seed: str) -> None:
+    coin_store.hint_new_block(conds, _transactions_info(_key(seed)))
+
+
+def _job(warmer: CoinStoreWarmer, key: HintKey) -> _WarmJob:
+    return warmer._recent[key]
+
+
+async def _wait_done(job: _WarmJob) -> None:
+    await time_out_assert(10, lambda: job.done)
 
 
 def _spend_conds(coin_ids: list[bytes32]) -> SpendBundleConditions:
@@ -225,22 +235,20 @@ def _spend_conds(coin_ids: list[bytes32]) -> SpendBundleConditions:
     )
 
 
-def _reward_coins() -> list[Coin]:
-    return [Coin(_h("reward-parent", i), _h("reward-ph"), uint64(1)) for i in range(2)]
+def _reward_coins(seed: str = "") -> list[Coin]:
+    return [Coin(_h(f"reward-parent-{seed}", i), _h("reward-ph"), uint64(1)) for i in range(2)]
 
 
-async def _set_warm_reader_delay(db_wrapper: DBWrapper2, seconds_per_step: float) -> None:
+async def _set_warm_delay(warmer: CoinStoreWarmer, seconds_per_step: float) -> None:
     """Make every warm query step sleep on its sqlite thread, like reads from a cold disk"""
 
     def delay() -> int:
         time.sleep(seconds_per_step)
         return 0
 
-    connections = [await db_wrapper._warm_connections.get() for _ in range(db_wrapper.warm_reader_count)]
-    for conn in connections:
+    for connection in warmer._connections:
         # a no-op handler every 2**30 steps when there's no delay
-        await conn.set_progress_handler(delay, 1 if seconds_per_step > 0 else 2**30)
-        db_wrapper._warm_connections.put_nowait(conn)
+        await connection.set_progress_handler(delay, 1 if seconds_per_step > 0 else 2**30)
 
 
 def test_warm_keys_from_conds() -> None:
@@ -341,15 +349,14 @@ def test_probes_do_constant_work_per_key(tmp_path: Path, legacy: bool) -> None:
 async def test_layout_of_new_and_legacy_databases(tmp_path: Path) -> None:
     async with _file_db(tmp_path) as db_wrapper:
         async with CoinStore.managed(db_wrapper) as coin_store:
-            assert coin_store._warmer is not None
-            assert coin_store._warmer.layout == CoinIndexLayout(ff_unspent=True, coin_parent=False, full_spent=False)
+            assert coin_store.layout == CoinIndexLayout(ff_unspent=True, coin_parent=False, full_spent=False)
             assert coin_store._unspent_lineage_for_ph_idx == "coin_record_ph_ff_unspent_idx"
             assert not coin_store._has_coin_parent_index
 
     legacy_path = tmp_path / "legacy"
     legacy_path.mkdir()
-    async with _warm_store(legacy_path, legacy=True) as (_, warmer):
-        assert warmer.layout == CoinIndexLayout(ff_unspent=True, coin_parent=True, full_spent=True)
+    async with _warm_store(legacy_path, legacy=True) as (coin_store, warmer):
+        assert coin_store.layout == warmer.layout == CoinIndexLayout(ff_unspent=True, coin_parent=True, full_spent=True)
 
     # a legacy database with coins never gets the ff unspent index
     old_path = tmp_path / "old"
@@ -360,10 +367,40 @@ async def test_layout_of_new_and_legacy_databases(tmp_path: Path) -> None:
         conn.commit()
     async with _file_db(old_path) as db_wrapper:
         async with CoinStore.managed(db_wrapper) as coin_store:
-            assert coin_store._warmer is not None
-            assert coin_store._warmer.layout == CoinIndexLayout(ff_unspent=False, coin_parent=True, full_spent=True)
+            assert coin_store.layout == CoinIndexLayout(ff_unspent=False, coin_parent=True, full_spent=True)
             assert coin_store._unspent_lineage_for_ph_idx == "coin_puzzle_hash"
             assert coin_store._has_coin_parent_index
+
+
+COIN_RECORD_INDEXES = {
+    # the coin_name primary key autoindex, used by the coin-name probe
+    "sqlite_autoindex_coin_record_1",
+    # deliberately not warmed: new rows append at its right edge, already cached
+    "coin_confirmed_index",
+    "coin_spent_index",
+    "coin_puzzle_hash",
+    "coin_parent_index",
+    "coin_record_ph_ff_unspent_idx",
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_all_coin_record_indexes_are_known(tmp_path: Path, legacy: bool) -> None:
+    db_path = tmp_path / "blockchain.sqlite"
+    if legacy:
+        _create_heavy_db(db_path, legacy=True)
+    else:
+        async with _file_db(tmp_path) as db_wrapper:
+            async with CoinStore.managed(db_wrapper) as coin_store:
+                assert coin_store.layout == CoinIndexLayout(ff_unspent=True, coin_parent=False, full_spent=False)
+    with _sync_connection(db_path) as conn:
+        indexes = {row[1]: bool(row[4]) for row in conn.execute("PRAGMA index_list('coin_record')")}
+    # any index on coin_record must be covered by warm_probes() or listed here
+    assert set(indexes) <= COIN_RECORD_INDEXES
+    assert "coin_confirmed_index" in indexes
+    assert "sqlite_autoindex_coin_record_1" in indexes
+    assert indexes["coin_spent_index"] is not legacy
 
 
 @pytest.mark.anyio
@@ -373,9 +410,9 @@ async def test_hint_warms_every_probe(tmp_path: Path, legacy: bool) -> None:
         warmer.chunk_size = 8
         conds = _dust_conds("block", spends=6, outputs=40)
         keys = CoinWarmKeys.from_conds(conds)
-        coin_store.hint_new_block(conds, _key("block"))
+        _hint(coin_store, conds, "block")
         job = _job(warmer, _key("block"))
-        await _finish(job)
+        await _wait_done(job)
         assert job.complete
         assert job.chunks_total == len(warm_probes(warmer.layout, keys, 8)) > 10
         assert job.names == len(keys.addition_ids) + len(keys.removal_ids)
@@ -401,24 +438,25 @@ async def test_warm_never_uses_db_readers(tmp_path: Path, monkeypatch: pytest.Mo
                 await release.wait()
 
         holders = [create_referenced_task(hold_reader()) for _ in range(db_wrapper._num_read_connections)]
-        await asyncio.wait_for(all_held.wait(), timeout=10)
-        assert db_wrapper._read_connections.empty()
+        try:
+            await asyncio.wait_for(all_held.wait(), timeout=10)
+            assert db_wrapper._read_connections.empty()
 
-        def no_readers() -> None:
-            raise AssertionError("warming must not use the reader pool")
+            def no_readers() -> None:
+                raise AssertionError("warming must not use the reader pool")
 
-        monkeypatch.setattr(db_wrapper, "reader", no_readers)
-        monkeypatch.setattr(db_wrapper, "reader_no_transaction", no_readers)
+            monkeypatch.setattr(db_wrapper, "reader", no_readers)
+            monkeypatch.setattr(db_wrapper, "reader_no_transaction", no_readers)
 
-        coin_store.hint_new_block(_dust_conds("isolated"), _key("isolated"))
-        job = _job(warmer, _key("isolated"))
-        await _finish(job)
-        assert job.complete
-        assert job.chunks_done > 1
-
-        monkeypatch.undo()
-        release.set()
-        await asyncio.gather(*holders)
+            _hint(coin_store, _dust_conds("isolated"), "isolated")
+            job = _job(warmer, _key("isolated"))
+            await _wait_done(job)
+            assert job.complete
+            assert job.chunks_done > 1
+        finally:
+            monkeypatch.undo()
+            release.set()
+            await asyncio.gather(*holders)
 
 
 @pytest.mark.anyio
@@ -429,30 +467,35 @@ async def test_hint_new_block_is_synchronous_and_never_raises(
     assert not inspect.iscoroutinefunction(CoinStore.hint_new_block)
     async with _warm_store(tmp_path) as (coin_store, warmer):
 
-        def broken_warm(conds: SpendBundleConditions, key: NewBlockHintKey) -> None:
+        def broken_warm(conds: SpendBundleConditions, key: HintKey) -> None:
             raise RuntimeError("broken warmer")
 
         monkeypatch.setattr(warmer, "warm", broken_warm)
         with caplog.at_level(logging.ERROR, logger="chia.full_node.coin_store"):
-            assert coin_store.hint_new_block(_dust_conds("broken"), _key("broken")) is None  # type: ignore[func-returns-value]
+            assert coin_store.hint_new_block(_dust_conds("broken"), _transactions_info(_key("broken"))) is None  # type: ignore[func-returns-value]
         assert "coin store warm hint failed" in caplog.text
         assert "broken warmer" in caplog.text
-        assert len(warmer._in_flight) == 0
+        assert len(warmer._recent) == 0
+
+        # missing spends or transactions_info are ignored without raising
+        conds = _dust_conds("missing")
+        coin_store.hint_new_block(None, _transactions_info(_key("missing")))
+        coin_store.hint_new_block(conds, None)
+        assert len(warmer._recent) == 0
 
 
 @pytest.mark.anyio
 async def test_hint_new_block_is_a_no_op_without_warm_readers(tmp_path: Path) -> None:
     async with contextlib.AsyncExitStack() as stack:
         in_memory = await stack.enter_async_context(
-            DBWrapper2.managed(database=generate_in_memory_db_uri(), uri=True, db_version=2, warm_reader_count=12)
+            DBWrapper2.managed(database=generate_in_memory_db_uri(), uri=True, db_version=2)
         )
-        zero = await stack.enter_async_context(_file_db(tmp_path, warm_readers=0))
+        zero = await stack.enter_async_context(_file_db(tmp_path))
         for db_wrapper in (in_memory, zero):
-            assert db_wrapper.warm_reader_count == 0
             coin_store = await CoinStore.create(db_wrapper)
             assert coin_store._warmer is None
             tasks = asyncio.all_tasks()
-            coin_store.hint_new_block(_dust_conds("disabled"), _key("disabled"))
+            _hint(coin_store, _dust_conds("disabled"), "disabled")
             await coin_store.new_block(uint32(1), uint64(0), _reward_coins(), [], [])
             assert asyncio.all_tasks() == tasks
             await coin_store.close()
@@ -460,32 +503,27 @@ async def test_hint_new_block_is_a_no_op_without_warm_readers(tmp_path: Path) ->
 
 @pytest.mark.anyio
 async def test_hints_after_close_or_with_closed_db_never_raise(tmp_path: Path) -> None:
-    _create_heavy_db(tmp_path / "blockchain.sqlite", legacy=False)
-    db_wrapper = await DBWrapper2.create(
-        database=tmp_path / "blockchain.sqlite", db_version=2, reader_count=1, warm_reader_count=2
-    )
-    coin_store = await CoinStore.create(db_wrapper)
-    warmer = coin_store._warmer
-    assert warmer is not None
-    # the wrong shutdown order: the warm readers close first
-    await db_wrapper.close()
-    coin_store.hint_new_block(_dust_conds("closed-db"), _key("closed-db"))
-    job = _job(warmer, _key("closed-db"))
-    await _finish(job)
-    assert not job.complete
-    assert not job.reusable
+    db_path = tmp_path / "blockchain.sqlite"
+    _create_heavy_db(db_path, legacy=False)
+    db_wrapper = await DBWrapper2.create(database=db_path, db_version=2, reader_count=1)
+    async with CoinStoreWarmer.managed(db_path, 2, _layout()) as warmer:
+        coin_store = await CoinStore.create(db_wrapper, warmer=warmer)
+        # the wrong shutdown order: the db wrapper closes while the warm connections stay open
+        await db_wrapper.close()
+        _hint(coin_store, _dust_conds("closed-db"), "closed-db")
+        job = _job(warmer, _key("closed-db"))
+        await _wait_done(job)
+        assert job.complete
 
-    await coin_store.close()
-    coin_store.hint_new_block(_dust_conds("after-close"), _key("after-close"))
-    assert len(warmer._recent) == 0
-    assert len(warmer._in_flight) == 0
+        await coin_store.close()
+        _hint(coin_store, _dust_conds("after-close"), "after-close")
+        assert len(warmer._recent) == 0
 
 
 @pytest.mark.anyio
 async def test_nothing_to_warm(tmp_path: Path) -> None:
     async with _warm_store(tmp_path) as (coin_store, warmer):
-        coin_store.hint_new_block(_make_conds([]), _key("empty"))
-        assert len(warmer._in_flight) == 0
+        _hint(coin_store, _make_conds([]), "empty")
         assert len(warmer._recent) == 0
 
 
@@ -493,81 +531,90 @@ async def test_nothing_to_warm(tmp_path: Path) -> None:
 async def test_repeated_key_reuses_the_warm(tmp_path: Path) -> None:
     async with _warm_store(tmp_path, warm_readers=2) as (coin_store, warmer):
         warmer.chunk_size = 1
-        await _set_warm_reader_delay(coin_store.db_wrapper, 0.001)
+        await _set_warm_delay(warmer, 0.001)
         conds = _dust_conds("reused")
         # the unfinished block, its duplicate gossip, then the full block while the warm is in flight
-        coin_store.hint_new_block(conds, _key("reused"))
+        _hint(coin_store, conds, "reused")
         job = _job(warmer, _key("reused"))
-        coin_store.hint_new_block(conds, _key("reused"))
-        coin_store.hint_new_block(conds, _key("reused"))
-        assert warmer._in_flight == [job]
-        assert job.reusable
+        _hint(coin_store, conds, "reused")
+        _hint(coin_store, conds, "reused")
+        assert list(warmer._recent.values()) == [job]
+        assert not job.done
 
-        await _set_warm_reader_delay(coin_store.db_wrapper, 0)
-        await _finish(job)
+        await _set_warm_delay(warmer, 0)
+        await _wait_done(job)
         assert job.complete
         # and after it finished
-        coin_store.hint_new_block(conds, _key("reused"))
-        assert len(warmer._in_flight) == 0
-        assert _job(warmer, _key("reused")) is job
+        _hint(coin_store, conds, "reused")
+        assert list(warmer._recent.values()) == [job]
 
         # a different generator is warmed separately
-        coin_store.hint_new_block(conds, _key("other"))
+        _hint(coin_store, conds, "other")
         other = _job(warmer, _key("other"))
         assert other is not job
-        await _finish(other)
+        await _wait_done(other)
+        assert other.complete
 
 
 @pytest.mark.anyio
-async def test_new_block_stops_its_warm_and_competing_warms(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+async def test_new_block_logs_prewrite_completeness(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     heavy = [_h("heavy-coin", i) for i in range(30)]
     async with _warm_store(tmp_path, warm_readers=2) as (coin_store, warmer):
         warmer.chunk_size = 1
-        await _set_warm_reader_delay(coin_store.db_wrapper, 0.001)
-        block = _spend_conds(heavy[0:4])
-        # a competing block at the same height spends the same first coin
-        competing = _spend_conds([heavy[0], *heavy[10:20]])
-        unrelated = _spend_conds(heavy[20:30])
-        for seed, conds in [("block", block), ("competing", competing), ("unrelated", unrelated)]:
-            coin_store.hint_new_block(conds, _key(seed))
-        job = _job(warmer, _key("block"))
-        competing_job = _job(warmer, _key("competing"))
-        unrelated_job = _job(warmer, _key("unrelated"))
-        await time_out_assert(10, lambda: job.chunks_done > 0)
+        complete_conds = _spend_conds(heavy[0:4])
+        _hint(coin_store, complete_conds, "complete")
+        complete_job = _job(warmer, _key("complete"))
+        await _wait_done(complete_job)
+        assert complete_job.complete
+
+        pending_removals = heavy[10:14]
+        pending_conds = _make_conds(
+            [
+                (
+                    coin_id,
+                    HEAVY_PH,
+                    1000,
+                    [(HEAVY_PH if o % 5 == 0 else _h("pending-out", i * 50 + o), 1) for o in range(50)]
+                    + [(HEAVY_PH, 1000)],
+                )
+                for i, coin_id in enumerate(pending_removals)
+            ]
+        )
+        await _set_warm_delay(warmer, 0.001)
+        _hint(coin_store, pending_conds, "pending")
+        pending_job = _job(warmer, _key("pending"))
+        await time_out_assert(10, lambda: pending_job.chunks_done > 0)
 
         with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
-            await coin_store.new_block(uint32(1), uint64(0), _reward_coins(), [], heavy[0:4])
-        assert job.stopped and competing_job.stopped
-        assert not unrelated_job.stopped
-        assert list(warmer._recent) == [_key("unrelated")]
-        assert "coin store warm: height=1 complete=False" in caplog.text
+            await coin_store.new_block(uint32(1), uint64(0), _reward_coins("one"), [], heavy[0:4])
+            assert "coin store warm at new_block: height=1 hinted=True complete=True" in caplog.text
+            await coin_store.new_block(uint32(2), uint64(0), _reward_coins("two"), [], pending_removals)
+        assert "coin store warm at new_block: height=2 hinted=True complete=False" in caplog.text
+        # writing does not stop or retire either warm
+        assert _job(warmer, _key("complete")) is complete_job
+        assert _job(warmer, _key("pending")) is pending_job
+
+        await _set_warm_delay(warmer, 0)
+        await _wait_done(pending_job)
+        assert pending_job.complete
         for record in await coin_store.get_coin_records(heavy[0:4]):
             assert record.spent_block_index == 1
 
-        # stopping only stops dispatch: the in-flight chunks finish, uncancelled
-        await _finish(job)
-        assert job.task is not None and not job.task.cancelled()
-        assert not job.failed
-        assert 0 < job.chunks_done < job.chunks_total
-        # so a later hint for the same block warms again
-        coin_store.hint_new_block(block, _key("block"))
-        assert _job(warmer, _key("block")) is not job
-
 
 @pytest.mark.anyio
-async def test_new_hints_stop_the_oldest_running_warms(tmp_path: Path) -> None:
-    async with _warm_store(tmp_path, warm_readers=2) as (coin_store, warmer):
-        warmer.chunk_size = 1
-        await _set_warm_reader_delay(coin_store.db_wrapper, 0.001)
+async def test_only_newest_three_warms_are_served(tmp_path: Path) -> None:
+    async with _warm_store(tmp_path) as (coin_store, warmer):
         seeds = [f"run{i}" for i in range(warmer.max_running + 2)]
         for seed in seeds:
-            coin_store.hint_new_block(_dust_conds(seed), _key(seed))
+            _hint(coin_store, _dust_conds(seed, spends=1, outputs=2), seed)
         jobs = [_job(warmer, _key(seed)) for seed in seeds]
-        assert [job.stopped for job in jobs] == [True, True] + [False] * warmer.max_running
-        # a stopped warm isn't reused
-        coin_store.hint_new_block(_dust_conds(seeds[0]), _key(seeds[0]))
-        assert _job(warmer, _key(seeds[0])) is not jobs[0]
-        assert sum(1 for job in warmer._in_flight if not job.stopped) == warmer.max_running
+        for job in jobs[-warmer.max_running :]:
+            await _wait_done(job)
+            assert job.complete
+        for job in jobs[: -warmer.max_running]:
+            assert not job.done
+            assert job.chunks_done == 0
+            assert job.next_probe == 0
 
 
 @pytest.mark.anyio
@@ -576,95 +623,132 @@ async def test_recent_warms_expire(tmp_path: Path) -> None:
         warmer.max_recent = 3
         conds = _dust_conds("expire", spends=1, outputs=2)
         for i in range(5):
-            coin_store.hint_new_block(conds, _key(f"r{i}"))
-            await _finish(_job(warmer, _key(f"r{i}")))
+            _hint(coin_store, conds, f"r{i}")
+            await _wait_done(_job(warmer, _key(f"r{i}")))
         assert list(warmer._recent) == [_key(f"r{i}") for i in range(2, 5)]
 
         # past the TTL a warm isn't reused
         old = _job(warmer, _key("r4"))
         for job in warmer._recent.values():
             job.started -= warmer.recent_ttl + 1
-        coin_store.hint_new_block(conds, _key("r4"))
+        _hint(coin_store, conds, "r4")
         assert list(warmer._recent) == [_key("r4")]
         assert _job(warmer, _key("r4")) is not old
-        await _finish(_job(warmer, _key("r4")))
+        await _wait_done(_job(warmer, _key("r4")))
 
 
 @pytest.mark.anyio
-async def test_failed_warm_is_logged_and_not_reused(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+async def test_failed_warm_is_logged_and_retried(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     async with _warm_store(tmp_path) as (coin_store, warmer):
+        correct_layout = warmer.layout
         # this database has no coin_parent_index, so its probe fails
         warmer.layout = CoinIndexLayout(ff_unspent=True, coin_parent=True, full_spent=False)
         with caplog.at_level(logging.WARNING, logger="chia.full_node.coin_store_warmer"):
-            coin_store.hint_new_block(_dust_conds("failing"), _key("failing"))
+            _hint(coin_store, _dust_conds("failing"), "failing")
             job = _job(warmer, _key("failing"))
-            await _finish(job)
+            await _wait_done(job)
         assert job.failed
-        assert not job.reusable
+        assert not job.complete
+        assert _key("failing") not in warmer._recent
         assert "coin store warm query failed" in caplog.text
-        coin_store.hint_new_block(_dust_conds("failing"), _key("failing"))
+
+        # dropping the failed key lets a later hint retry it
+        warmer.layout = correct_layout
+        _hint(coin_store, _dust_conds("failing"), "failing")
         again = _job(warmer, _key("failing"))
         assert again is not job
-        await _finish(again)
-        assert coin_store.db_wrapper._warm_connections.qsize() == coin_store.db_wrapper.warm_reader_count
+        await _wait_done(again)
+        assert again.complete
+        assert all(connection._running for connection in warmer._connections)
 
 
 @pytest.mark.anyio
-async def test_managed_drains_warms_before_the_db_wrapper_closes(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    _create_heavy_db(tmp_path / "blockchain.sqlite", legacy=False)
+async def test_managed_drains_warms_before_connections_close(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    db_path = tmp_path / "blockchain.sqlite"
+    _create_heavy_db(db_path, legacy=False)
     with caplog.at_level(logging.DEBUG):
-        async with _file_db(tmp_path, warm_readers=3) as db_wrapper:
-            warm_connections = [db_wrapper._warm_connections.get_nowait() for _ in range(3)]
-            for conn in warm_connections:
-                db_wrapper._warm_connections.put_nowait(conn)
-            await _set_warm_reader_delay(db_wrapper, 0.001)
-            async with CoinStore.managed(db_wrapper) as coin_store:
-                warmer = coin_store._warmer
-                assert warmer is not None
-                warmer.chunk_size = 1
-                coin_store.hint_new_block(_dust_conds("closing"), _key("closing"))
-                job = _job(warmer, _key("closing"))
-                await time_out_assert(10, lambda: job.chunks_done > 0)
-            # every warm finished before the db_wrapper started closing its connections
-            assert job.done and job.task is not None and job.task.done() and not job.task.cancelled()
-            assert not job.failed
-            assert job.chunks_done < job.chunks_total
-            assert len(warmer._in_flight) == 0
-            assert db_wrapper._warm_connections.qsize() == 3
-    assert db_wrapper.warm_reader_count == 0
-    for conn in warm_connections:
-        assert not conn._running
-        assert conn._connection is None
+        async with _file_db(tmp_path) as db_wrapper:
+            async with CoinStoreWarmer.managed(db_path, 3, _layout()) as warmer:
+                connections = warmer._connections
+                await _set_warm_delay(warmer, 0.001)
+                async with CoinStore.managed(db_wrapper, warmer=warmer) as coin_store:
+                    warmer.chunk_size = 1
+                    _hint(coin_store, _dust_conds("closing"), "closing")
+                    job = _job(warmer, _key("closing"))
+                    await time_out_assert(10, lambda: job.chunks_done > 0)
+                # CoinStore.close() stopped the workers and waited for in-flight probes
+                assert not job.failed
+                assert job.chunks_done < job.chunks_total
+                assert len(warmer._recent) == 0
+            for connection in connections:
+                assert not connection._running
+                assert connection._connection is None
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert not any(task.get_name() == "coin_store_warm" for task in asyncio.all_tasks())
 
 
-def test_add_block_has_no_await_between_include_spends_and_try() -> None:
-    """
-    Once add_block() commits a block's spends into fork_info, only the try
-    block can roll them back, so nothing in between may be a suspension point
-    (where a cancellation would leave fork_info with a block that isn't in the DB)
-    """
-    source = textwrap.dedent(inspect.getsource(Blockchain.add_block))
-    (function,) = ast.parse(source).body
-    assert isinstance(function, ast.AsyncFunctionDef)
-    body = function.body
-    include_spends = [
-        i
-        for i, statement in enumerate(body)
-        if isinstance(statement, ast.Expr) and "fork_info.include_spends(" in ast.unparse(statement)
-    ]
-    assert len(include_spends) == 1
-    try_index = next(i for i in range(include_spends[0], len(body)) if isinstance(body[i], ast.Try))
-    between = body[include_spends[0] : try_index]
-    suspending = (ast.Await, ast.AsyncWith, ast.AsyncFor)
-    assert [ast.unparse(n) for s in between for n in ast.walk(s) if isinstance(n, suspending)] == []
-    # and the hint before body validation is a plain call
-    hint = [s for s in body if "hint_new_block" in ast.unparse(s)]
-    assert len(hint) == 1
-    assert not any(isinstance(n, suspending) for n in ast.walk(hint[0]))
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+async def test_cancel_add_block_after_hint_keeps_state_consistent(
+    tmp_path: Path, bt: BlockTools, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wallet = WalletTool(bt.constants)
+    reward_ph = wallet.get_new_puzzlehash()
+    blocks = bt.get_consecutive_blocks(
+        6, farmer_reward_puzzle_hash=reward_ph, pool_reward_puzzle_hash=reward_ph, guarantee_transaction_block=True
+    )
+    coin = next(c for c in blocks[-2].get_included_reward_coins() if c.puzzle_hash == reward_ph)
+    spend_bundle = wallet.generate_signed_transaction(uint64(1000), wallet.get_new_puzzlehash(), coin)
+    blocks = bt.get_consecutive_blocks(1, blocks, guarantee_transaction_block=True, transaction_data=spend_bundle)
+    last = blocks[-1]
+    assert last.transactions_info is not None
+    key = (last.transactions_info.generator_root, last.transactions_info.generator_refs_root)
+
+    async with _file_db(tmp_path) as db_wrapper:
+        block_store = await BlockStore.create(db_wrapper)
+        layout = await CoinStore.ensure_schema(db_wrapper)
+        async with CoinStoreWarmer.managed(tmp_path / "blockchain.sqlite", 2, layout) as warmer:
+            async with CoinStore.managed(
+                db_wrapper, block_store=block_store, warmer=warmer, layout=layout
+            ) as coin_store:
+                height_map = await BlockHeightMap.create(tmp_path, db_wrapper)
+                chain = await Blockchain.create(coin_store, block_store, height_map, bt.constants, InlineExecutor())
+                for block in blocks[:-1]:
+                    await _validate_and_add_block(chain, block)
+                assert chain.get_peak_height() == last.height - 1
+
+                body_started = asyncio.Event()
+                never = asyncio.Event()
+
+                async def wait_in_body(*args: object, **kwargs: object) -> None:
+                    body_started.set()
+                    await never.wait()
+
+                monkeypatch.setattr(blockchain_module, "validate_block_body", wait_in_body)
+                fork_info = ForkInfo(last.height - 1, last.height - 1, last.prev_header_hash)
+                task = create_referenced_task(_validate_and_add_block(chain, last, fork_info=fork_info))
+                await asyncio.wait_for(body_started.wait(), timeout=10)
+                # the hint ran just before body validation
+                assert key in warmer._recent
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                # cancellation left the chain, coin store and fork state untouched
+                assert chain.get_peak_height() == last.height - 1
+                record = await coin_store.get_coin_record(coin.name())
+                assert record is not None and not record.spent
+                assert fork_info.peak_height == last.height - 1
+                assert fork_info.block_hashes == []
+                assert fork_info.additions_since_fork == {}
+                assert fork_info.removals_since_fork == {}
+
+                monkeypatch.undo()
+                await _validate_and_add_block(chain, last, fork_info=fork_info)
+                assert chain.get_peak_height() == last.height
+                record = await coin_store.get_coin_record(coin.name())
+                assert record is not None and record.spent
+                chain.shut_down()
 
 
 @pytest.mark.limit_consensus_modes(reason="save time")
@@ -678,36 +762,129 @@ async def test_blockchain_hints_new_blocks(tmp_path: Path, bt: BlockTools, caplo
     coin = next(c for c in blocks[-2].get_included_reward_coins() if c.puzzle_hash == reward_ph)
     spend_bundle = wallet.generate_signed_transaction(uint64(1000), wallet.get_new_puzzlehash(), coin)
     blocks = bt.get_consecutive_blocks(1, blocks, guarantee_transaction_block=True, transaction_data=spend_bundle)
+    last = blocks[-1]
+    assert last.transactions_info is not None
+    key = (last.transactions_info.generator_root, last.transactions_info.generator_refs_root)
     async with _file_db(tmp_path) as db_wrapper:
         block_store = await BlockStore.create(db_wrapper)
-        async with CoinStore.managed(db_wrapper, block_store=block_store) as coin_store:
-            height_map = await BlockHeightMap.create(tmp_path, db_wrapper)
-            chain = await Blockchain.create(coin_store, block_store, height_map, bt.constants, InlineExecutor())
-            with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
-                for block in blocks:
-                    await _validate_and_add_block(chain, block)
-            chain.shut_down()
-            peak = chain.get_peak()
-            assert peak is not None and peak.height == len(blocks) - 1
-            # only the block with spends had anything to warm, and writing it retired its warm
-            warm_lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("coin store warm:")]
-            assert len(warm_lines) == 1
-            assert f"height={blocks[-1].height} complete=" in warm_lines[0]
-            assert coin_store._warmer is not None and len(coin_store._warmer._recent) == 0
-            record = await coin_store.get_coin_record(coin.name())
-            assert record is not None and record.spent
+        layout = await CoinStore.ensure_schema(db_wrapper)
+        async with CoinStoreWarmer.managed(tmp_path / "blockchain.sqlite", 4, layout) as warmer:
+            async with CoinStore.managed(
+                db_wrapper, block_store=block_store, warmer=warmer, layout=layout
+            ) as coin_store:
+                height_map = await BlockHeightMap.create(tmp_path, db_wrapper)
+                chain = await Blockchain.create(coin_store, block_store, height_map, bt.constants, InlineExecutor())
+                with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
+                    for block in blocks:
+                        await _validate_and_add_block(chain, block)
+                    await time_out_assert(10, lambda: warmer._recent[key].done)
+                chain.shut_down()
+                peak = chain.get_peak()
+                assert peak is not None and peak.height == len(blocks) - 1
+                # writing the block logged whether its warm had already finished
+                prewrite = [
+                    r.getMessage()
+                    for r in caplog.records
+                    if r.getMessage().startswith("coin store warm at new_block: height=")
+                    and f"height={last.height} " in r.getMessage()
+                ]
+                assert len(prewrite) == 1
+                assert "hinted=True" in prewrite[0]
+                # only the block with spends had anything to warm, and its warm logged finishing
+                finished = [
+                    r.getMessage() for r in caplog.records if r.getMessage().startswith("coin store warm finished:")
+                ]
+                assert len(finished) == 1
+                assert "complete=True" in finished[0]
+                assert warmer._recent[key].complete
+                record = await coin_store.get_coin_record(coin.name())
+                assert record is not None and record.spent
 
 
 @pytest.mark.anyio
-async def test_block_written_log_levels(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+async def test_warm_finished_log_levels(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     async with _warm_store(tmp_path) as (coin_store, warmer):
         with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
             for seed, outputs, level in [("small", 10, logging.DEBUG), ("dust", LOG_INFO_MIN_KEYS, logging.INFO)]:
                 caplog.clear()
                 conds = _dust_conds(seed, spends=1, outputs=outputs)
-                coin_store.hint_new_block(conds, _key(seed))
-                await _finish(_job(warmer, _key(seed)))
-                warmer.block_written(uint32(7), [bytes32(conds.spends[0].coin_id)])
-                (record,) = [r for r in caplog.records if r.getMessage().startswith("coin store warm:")]
+                _hint(coin_store, conds, seed)
+                job = _job(warmer, _key(seed))
+                await _wait_done(job)
+                (record,) = [r for r in caplog.records if r.getMessage().startswith("coin store warm finished:")]
                 assert record.levelno == level
-                assert "height=7 complete=True" in record.getMessage()
+                assert "complete=True" in record.getMessage()
+                assert f"chunks={job.chunks_total}/{job.chunks_total}" in record.getMessage()
+
+
+@pytest.mark.anyio
+async def test_new_block_log_levels(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async with _warm_store(tmp_path) as (coin_store, warmer):
+        small_removal = _h("small-spend")
+        small_conds = _make_conds([(small_removal, HEAVY_PH, 1000, [(HEAVY_PH, 1000)])])
+        large_removal = _h("large-spend")
+        large_conds = _make_conds(
+            [
+                (
+                    large_removal,
+                    HEAVY_PH,
+                    1000,
+                    [(HEAVY_PH if o % 5 == 0 else _h("large-out", o), 1) for o in range(700)] + [(HEAVY_PH, 1000)],
+                )
+            ]
+        )
+        _hint(coin_store, small_conds, "small")
+        _hint(coin_store, large_conds, "large")
+        small_job = _job(warmer, _key("small"))
+        large_job = _job(warmer, _key("large"))
+        await _wait_done(small_job)
+        await _wait_done(large_job)
+        assert small_job.names + small_job.puzzle_hashes < LOG_INFO_MIN_KEYS
+        assert large_job.names + large_job.puzzle_hashes >= LOG_INFO_MIN_KEYS
+        with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
+            warmer.note_new_block(uint32(1), [small_removal])
+            warmer.note_new_block(uint32(2), [large_removal])
+            warmer.note_new_block(uint32(3), [_h("unmatched")])
+        records = [r for r in caplog.records if r.getMessage().startswith("coin store warm at new_block:")]
+        assert [r.levelno for r in records] == [logging.DEBUG, logging.INFO, logging.DEBUG]
+        assert "height=1 hinted=True" in records[0].getMessage()
+        assert "height=2 hinted=True" in records[1].getMessage()
+        assert "height=3 hinted=False" in records[2].getMessage()
+
+
+@pytest.mark.anyio
+async def test_managed_opens_and_logs_to_log_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "blockchain.sqlite"
+    _create_heavy_db(db_path, legacy=False)
+    log_path = tmp_path / "logs" / "sql.log"
+    async with _file_db(tmp_path) as db_wrapper:
+        async with CoinStoreWarmer.managed(db_path, 2, _layout(), log_path=log_path) as warmer:
+            async with CoinStore.managed(db_wrapper, warmer=warmer) as coin_store:
+                _hint(coin_store, _dust_conds("logged"), "logged")
+                await _wait_done(_job(warmer, _key("logged")))
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "warm-0" in log_text
+    assert "SELECT count(*) FROM coin_record" in log_text
+
+
+@pytest.mark.anyio
+async def test_sqlite_node_stores_logs_warm_queries(tmp_path: Path) -> None:
+    (tmp_path / "log").mkdir()
+    config = {
+        "database_path": str(tmp_path / "blockchain.sqlite"),
+        "selected_network": "testnet11",
+        "log_sqlite_cmds": True,
+        "db_readers": 1,
+        "db_warm_readers": 2,
+    }
+    async with sqlite_node_stores(config, tmp_path)() as stores:
+        coin_store = stores.coin_store
+        assert isinstance(coin_store, CoinStore)
+        assert coin_store._warmer is not None
+        _hint(coin_store, _dust_conds("sqlite-log"), "sqlite-log")
+        job = _job(coin_store._warmer, _key("sqlite-log"))
+        await _wait_done(job)
+        assert job.complete
+    log_text = (tmp_path / "log" / "sql.log").read_text(encoding="utf-8")
+    assert "warm-0" in log_text
+    assert "SELECT count(*) FROM coin_record" in log_text

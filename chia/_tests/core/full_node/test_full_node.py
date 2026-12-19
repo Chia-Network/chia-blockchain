@@ -1048,16 +1048,15 @@ async def test_unfinished_block_prewarms_coin_store(
         unf.replace(foliage=unf.foliage.replace(foliage_block_data_signature=G2Element())), None
     )
     assert list(warmer._recent.values()) == [job]
-    assert job.task is not None
-    await asyncio.wait([job.task])
+    await time_out_assert(10, lambda: job.done)
     assert job.complete
 
-    # the full block's hint reuses the warm, and writing the block retires it
+    # the full block's hint reuses the warm, and writing the block logs it was already complete
     with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
         await full_node_1.full_node.add_block(block, peer)
     assert full_node_1.full_node.blockchain.get_peak_height() == block.height
-    assert len(warmer._recent) == 0
-    assert f"coin store warm: height={block.height} complete=True" in caplog.text
+    assert warmer._recent[key] is job
+    assert f"coin store warm at new_block: height={block.height} hinted=True complete=True" in caplog.text
 
 
 @pytest.mark.anyio
