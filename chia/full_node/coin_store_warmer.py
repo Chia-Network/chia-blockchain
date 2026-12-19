@@ -38,7 +38,6 @@ from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import TextIO
 
-import anyio
 import typing_extensions
 from aiosqlite import Connection
 from chia_rs import SpendBundleConditions
@@ -67,8 +66,9 @@ WARM_CHUNK_SIZE = 64
 # full block that follows them, reuse the warm instead of repeating it.
 RECENT_WARMS_TTL = 120.0
 MAX_RECENT_WARMS = 64
-# Warms running at once. A new hint stops the oldest beyond this, since the
-# newest block is the one most likely to be written next.
+# Only the newest MAX_RUNNING_WARMS unfinished warms are scheduled. Older
+# unfinished warms are left unscheduled (not stopped), and a repeat hint of an
+# unfinished one moves it back into the newest window.
 MAX_RUNNING_WARMS = 3
 # Block warms with at least this many keys (dust-storm sized) are logged at
 # INFO, the rest at DEBUG, so syncing doesn't log a line per block.
@@ -245,7 +245,8 @@ class CoinStoreWarmer:
     recent_ttl: float = RECENT_WARMS_TTL
     max_recent: int = MAX_RECENT_WARMS
     max_running: int = MAX_RUNNING_WARMS
-    # insertion/recency ordered, oldest first
+    # ordered by recency (insertion or the last repeat hint of an unfinished
+    # job), oldest first. TTL expiry is by `started`, regardless of order.
     _recent: OrderedDict[tuple[bytes32, bytes32], _WarmJob] = dataclasses.field(default_factory=OrderedDict)
     _workers: list[asyncio.Task[None]] = dataclasses.field(default_factory=list)
     _work_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
@@ -305,8 +306,9 @@ class CoinStoreWarmer:
         ]
 
     def _prune(self, now: float) -> None:
-        while len(self._recent) > 0 and now - next(iter(self._recent.values())).started > self.recent_ttl:
-            self._recent.popitem(last=False)
+        for key, job in list(self._recent.items()):
+            if now - job.started > self.recent_ttl:
+                del self._recent[key]
 
     def warm(self, conds: SpendBundleConditions, key: tuple[bytes32, bytes32]) -> None:
         """Start warming for a block, unless its key is already recent"""
@@ -315,6 +317,10 @@ class CoinStoreWarmer:
         now = time.monotonic()
         self._prune(now)
         if key in self._recent:
+            job = self._recent[key]
+            if not job.done and job.next_probe < job.chunks_total:
+                self._recent.move_to_end(key)
+                self._work_event.set()
             return
         keys = CoinWarmKeys.from_conds(conds)
         probes = warm_probes(self.layout, keys, self.chunk_size)
@@ -332,6 +338,7 @@ class CoinStoreWarmer:
             self._recent.popitem(last=False)
         if len(probes) == 0:
             job.finished = now
+            job.probes = []
             self._log_finished(job)
         self._work_event.set()
 
@@ -366,19 +373,32 @@ class CoinStoreWarmer:
         self._work_event.set()
         workers = self._workers
         self._workers = []
+        cancelled = False
         if len(workers) > 0:
-            with anyio.CancelScope(shield=True):
-                await asyncio.gather(*workers)
+            waiter = asyncio.gather(*workers, return_exceptions=True)
+            while not waiter.done():
+                try:
+                    await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    cancelled = True
+            for result in waiter.result():
+                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                    log.error(
+                        "coin store warm worker failed",
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
         self._recent.clear()
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _next_job(self) -> _WarmJob | None:
         if self.max_running < 1 or len(self._recent) == 0:
             return None
-        newest = list(self._recent.values())[-self.max_running :]
-        for job in reversed(newest):
-            if job.next_probe < job.chunks_total:
-                return job
-        return None
+        unfinished = [job for job in self._recent.values() if job.next_probe < job.chunks_total]
+        newest = unfinished[-self.max_running :]
+        if len(newest) == 0:
+            return None
+        return newest[-1]
 
     def _log_finished(self, job: _WarmJob) -> None:
         large = job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
@@ -399,33 +419,42 @@ class CoinStoreWarmer:
             del self._recent[job.key]
             self._work_event.set()
 
+    def _fail(self, job: _WarmJob, error: BaseException) -> None:
+        if isinstance(error, sqlite3.Error):
+            if not job.failed:
+                log.warning("coin store warm query failed, dropping this warm: %s", error)
+        else:
+            log.error("coin store warm failed", exc_info=(type(error), error, error.__traceback__))
+        job.failed = True
+        if job.finished is None:
+            job.finished = time.monotonic()
+        self._drop(job)
+
     async def _worker(self, connection: Connection) -> None:
         while not self._closed:
             self._work_event.clear()
-            job = self._next_job()
-            if job is None:
-                await self._work_event.wait()
-                continue
-            sql, params = job.probes[job.next_probe]
-            job.next_probe += 1
             try:
-                await connection.execute_fetchall(sql, params)
-            except sqlite3.Error as error:
-                if not job.failed:
-                    log.warning("coin store warm query failed, dropping this warm: %s", error)
-                job.failed = True
-                if job.finished is None:
+                job = self._next_job()
+                if job is None:
+                    await self._work_event.wait()
+                    continue
+                sql, params = job.probes[job.next_probe]
+                job.next_probe += 1
+                try:
+                    await connection.execute_fetchall(sql, params)
+                except sqlite3.Error as error:
+                    self._fail(job, error)
+                    continue
+                except Exception as error:
+                    self._fail(job, error)
+                    continue
+                job.chunks_done += 1
+                if not job.failed and job.finished is None and job.chunks_done == job.chunks_total:
                     job.finished = time.monotonic()
-                self._drop(job)
-                continue
+                    job.probes = []
+                    self._log_finished(job)
             except Exception:
-                log.exception("coin store warm failed")
-                job.failed = True
-                if job.finished is None:
-                    job.finished = time.monotonic()
-                self._drop(job)
-                continue
-            job.chunks_done += 1
-            if not job.failed and job.finished is None and job.chunks_done == job.chunks_total:
-                job.finished = time.monotonic()
-                self._log_finished(job)
+                # don't let an unexpected error kill this worker, and don't
+                # spin if it is persistent
+                log.exception("coin store warm worker error")
+                await asyncio.sleep(0.1)

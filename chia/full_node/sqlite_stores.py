@@ -21,10 +21,9 @@ from chia.util.path import path_from_root
 log = logging.getLogger(__name__)
 
 
-def _is_plain_database_file(db_path: Path) -> bool:
+def _is_plain_database_file(db_path: str) -> bool:
     """False for in-memory and URI databases, which have no file to read ahead"""
-    path = str(db_path)
-    return path not in {"", ":memory:"} and not path.startswith("file:")
+    return db_path not in {"", ":memory:"} and not db_path.startswith("file:")
 
 
 async def _journal_mode_is_wal(db_path: Path) -> bool:
@@ -40,6 +39,7 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
     coin writes in Blockchain.add_block commit in one transaction.
     """
     db_path_replaced: str = config["database_path"].replace("CHALLENGE", config["selected_network"])
+    plain_database_file = _is_plain_database_file(db_path_replaced)
     db_path = path_from_root(root_path, db_path_replaced)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -93,10 +93,18 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
             async with contextlib.AsyncExitStack() as store_stack:
                 warmer: CoinStoreWarmer | None = None
                 warm_readers = config.get("db_warm_readers", 12)
-                if warm_readers > 0 and _is_plain_database_file(db_path) and await _journal_mode_is_wal(db_path):
-                    warmer = await store_stack.enter_async_context(
-                        CoinStoreWarmer.managed(db_path, warm_readers, layout, log_path=sql_log_path)
-                    )
+                if warm_readers > 0 and plain_database_file:
+                    try:
+                        if await _journal_mode_is_wal(db_path):
+                            # The warmer opens its own append handle on log/sql.log
+                            # alongside DBWrapper2's, so lines from the two may
+                            # interleave (fine for a debug log).
+                            warmer = await store_stack.enter_async_context(
+                                CoinStoreWarmer.managed(db_path, warm_readers, layout, log_path=sql_log_path)
+                            )
+                    except (sqlite3.Error, OSError) as error:
+                        log.warning("coin store warming disabled, continuing without it: %s", error)
+                        warmer = None
                 async with CoinStore.managed(
                     db_wrapper, block_store=block_store, warmer=warmer, layout=layout
                 ) as coin_store:
