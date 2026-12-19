@@ -103,7 +103,6 @@ def get_mirror_info(
 ) -> tuple[bytes32, list[bytes]]:
     assert type(parent_puzzle) is type(parent_solution)
     _, conditions = run_with_cost(parent_puzzle, INFINITE_COST, parent_solution)
-    for puzzle_hash, _, memos in create_coin_memos(conditions):
-        if puzzle_hash == MIRROR_PUZZLE_HASH:
-            return bytes32(memos[0]), memos[1:]
+    for _, _, memos in create_coin_memos(conditions, puzzle_hash_filter=MIRROR_PUZZLE_HASH):
+        return bytes32(memos[0]), memos[1:]
     raise ValueError("The provided puzzle and solution do not create a mirror coin")

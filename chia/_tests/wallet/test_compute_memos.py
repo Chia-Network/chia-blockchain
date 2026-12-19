@@ -253,3 +253,18 @@ def test_get_mirror_info() -> None:
 def test_get_mirror_info_does_not_expand_shared_dag() -> None:
     puzzle = mirror_puzzle(make_list(quote(HINT), quote(b"https://a"), dag(30)))
     assert get_mirror_info(puzzle, Program.to(None)) == (HINT, [b"https://a"])
+
+
+@pytest.mark.parametrize("depth", [24, 30])
+def test_get_mirror_info_skips_earlier_coin_memos(depth: int) -> None:
+    # the earlier coin's memos (a shared DAG, then more than the budget in hints) must not be read to find the mirror
+    hints = repeat(MAX_MEMO_BYTES_PER_SPEND // len(HINT), quote(HINT))
+    big = make_list(quote(51), quote(PH), quote(1), make_list(quote(HINT), dag(depth), tail=hints))
+    mirror = make_list(quote(51), quote(MIRROR_PUZZLE_HASH), quote(1), quote([HINT, b"https://a"]))
+    _, result = run_with_cost(make_list(big, mirror), INFINITE_COST, Program.to(None))
+    assert [ph for ph, _, _ in create_coin_memos(result)] == []
+    assert list(create_coin_memos(result, puzzle_hash_filter=MIRROR_PUZZLE_HASH)) == [
+        (MIRROR_PUZZLE_HASH, uint64(1), [HINT, b"https://a"])
+    ]
+    assert list(create_coin_memos(result, puzzle_hash_filter=HINT)) == []
+    assert get_mirror_info(make_list(big, mirror), Program.to(None)) == (HINT, [b"https://a"])

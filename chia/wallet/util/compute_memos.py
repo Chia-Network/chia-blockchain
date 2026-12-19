@@ -27,10 +27,13 @@ def _items(node: CLVMStorage) -> Iterator[CLVMStorage]:
         node = pair[1]
 
 
-def create_coin_memos(conditions: CLVMStorage) -> Iterator[tuple[bytes32, uint64, list[bytes]]]:
+def create_coin_memos(
+    conditions: CLVMStorage, puzzle_hash_filter: bytes32 | None = None
+) -> Iterator[tuple[bytes32, uint64, list[bytes]]]:
     """
     Yield (puzzle_hash, amount, memos) for each CREATE_COIN in `conditions` whose memos are a non-empty nil-terminated
-    list. Nested memos are skipped. Arguments after the memos are ignored, as consensus ignores them.
+    list. Nested memos are skipped. Arguments after the memos are ignored, as consensus ignores them. If
+    `puzzle_hash_filter` is given, other CREATE_COINs are skipped before their memos are read or charged.
     """
     budget = MAX_MEMO_BYTES_PER_SPEND
     for condition in _items(conditions):
@@ -41,7 +44,10 @@ def create_coin_memos(conditions: CLVMStorage) -> Iterator[tuple[bytes32, uint64
             return
         if opcode != ConditionOpcode.CREATE_COIN or len(args) < 4:
             continue
-        puzzle_hash, amount = bytes32(Program(args[1]).as_atom()), uint64(Program(args[2]).as_int())
+        puzzle_hash = bytes32(Program(args[1]).as_atom())
+        if puzzle_hash_filter is not None and puzzle_hash != puzzle_hash_filter:
+            continue
+        amount = uint64(Program(args[2]).as_int())
         if args[3].pair is None:
             continue
         memos: list[bytes] = []
