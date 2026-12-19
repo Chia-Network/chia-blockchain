@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from itertools import islice
+
 from chia_rs import CoinSpend
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
@@ -11,67 +14,59 @@ from chia.types.condition_opcodes import ConditionOpcode
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 
 # Puzzle output is walked node by node and never expanded into a tree: CLVM shares subtrees, so a cheap output can be
-# a DAG whose tree form is exponentially large. Reading an atom copies it, and a cheap list can reference one large
-# atom many times, so the memos kept per spend are capped. Each memo costs its length plus one; a memo list that would
-# exceed the cap is treated as malformed. Memos stored literally in a block generator always fit.
+# a DAG whose tree form is exponentially large. Shared nodes can still be visited, and their atoms copied, many times,
+# so each spend has a read budget: every condition opcode and every memo item costs one, plus its length if it is an
+# atom, and a memo list terminator costs its length. Once the budget is spent, only the CREATE_COINs already read are
+# returned. Outputs quoted literally in a block generator always fit: each unit charged has a serialized byte behind it.
 MAX_MEMO_BYTES_PER_SPEND = 1_000_000
 
 
-def _create_coin_args(condition: Program) -> tuple[Program, Program, CLVMStorage] | None:
-    """
-    Return (puzzle_hash, amount, memos) if `condition` is a nil-terminated CREATE_COIN with at least three arguments.
-    """
-    pair = condition.pair
-    if pair is None or pair[0].atom != ConditionOpcode.CREATE_COIN:
-        return None
-    args: list[CLVMStorage] = []
-    node = pair[1]
+def _items(node: CLVMStorage) -> Iterator[CLVMStorage]:
     while (pair := node.pair) is not None:
-        if len(args) < 3:
-            args.append(pair[0])
+        yield pair[0]
         node = pair[1]
-    if len(args) < 3 or node.atom != b"":
-        return None
-    return Program(args[0]), Program(args[1]), args[2]
 
 
-def _memo_atoms(memos: CLVMStorage, budget: int) -> list[bytes] | None:
+def create_coin_memos(conditions: CLVMStorage) -> Iterator[tuple[bytes32, uint64, list[bytes]]]:
     """
-    Return the atoms of `memos` if it is a non-empty nil-terminated list whose atoms fit in `budget`. Nested items are
-    skipped without being expanded.
+    Yield (puzzle_hash, amount, memos) for each CREATE_COIN in `conditions` whose memos are a non-empty nil-terminated
+    list. Nested memos are skipped. Arguments after the memos are ignored, as consensus ignores them.
     """
-    atoms: list[bytes] = []
-    node = memos
-    while (pair := node.pair) is not None:
-        atom = pair[0].atom
-        if atom is not None:
-            budget -= len(atom) + 1
+    budget = MAX_MEMO_BYTES_PER_SPEND
+    for condition in _items(conditions):
+        args = list(islice(_items(condition), 4))
+        opcode = args[0].atom if args else None
+        budget -= 1 if opcode is None else len(opcode) + 1
+        if budget < 0:
+            return
+        if opcode != ConditionOpcode.CREATE_COIN or len(args) < 4:
+            continue
+        puzzle_hash, amount = bytes32(Program(args[1]).as_atom()), uint64(Program(args[2]).as_int())
+        if args[3].pair is None:
+            continue
+        memos: list[bytes] = []
+        node = args[3]
+        while (pair := node.pair) is not None:
+            atom = pair[0].atom
+            budget -= 1 if atom is None else len(atom) + 1
             if budget < 0:
-                return None
-            atoms.append(atom)
-        node = pair[1]
-    if node is memos or node.atom != b"":
-        return None
-    return atoms
+                return
+            if atom is not None:
+                memos.append(atom)
+            node = pair[1]
+        # only a nil terminator is yielded, and it costs nothing, so an overspent budget is caught by the next charge
+        terminator = Program(node).as_atom()
+        budget -= len(terminator)
+        if terminator == b"":
+            yield puzzle_hash, amount, memos
 
 
 def compute_memos_for_spend(coin_spend: CoinSpend) -> dict[bytes32, list[bytes]]:
     _, result = run_with_cost(coin_spend.puzzle_reveal, INFINITE_COST, coin_spend.solution)
-    memos: dict[bytes32, list[bytes]] = {}
-    budget = MAX_MEMO_BYTES_PER_SPEND
-    for condition in result.as_iter():
-        args = _create_coin_args(condition)
-        if args is None:
-            continue
-        puzzle_hash, amount, memo_list = args
-        coin_added = Coin(coin_spend.coin.name(), bytes32(puzzle_hash.as_atom()), uint64(amount.as_int()))
-        coin_memos = _memo_atoms(memo_list, budget)
-        if coin_memos is None:
-            # If it's not a list, it's not the correct format
-            continue
-        budget -= sum(len(memo) + 1 for memo in coin_memos)
-        memos[coin_added.name()] = coin_memos
-    return memos
+    parent_id = coin_spend.coin.name()
+    return {
+        Coin(parent_id, puzzle_hash, amount).name(): memos for puzzle_hash, amount, memos in create_coin_memos(result)
+    }
 
 
 def compute_memos(bundle: WalletSpendBundle) -> dict[bytes32, list[bytes]]:

@@ -1,17 +1,25 @@
 from __future__ import annotations
 
-from typing import Any
+import dataclasses
+from typing import Any, cast
 
 import pytest
 from chia_rs import CoinSpend, G2Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
+from clvm.CLVMObject import CLVMStorage
 
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import INFINITE_COST, Program, run_with_cost
+from chia.types.blockchain_format.serialized_program import SerializedProgram
 from chia.types.coin_spend import make_spend
-from chia.util.casts import int_from_bytes
-from chia.wallet.util.compute_memos import MAX_MEMO_BYTES_PER_SPEND, compute_memos, compute_memos_for_spend
+from chia.wallet.db_wallet.db_wallet_puzzles import MIRROR_PUZZLE_HASH, get_mirror_info
+from chia.wallet.util.compute_memos import (
+    MAX_MEMO_BYTES_PER_SPEND,
+    compute_memos,
+    compute_memos_for_spend,
+    create_coin_memos,
+)
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 
 PARENT = Coin(bytes32.zeros, bytes32.zeros, uint64(1))
@@ -44,26 +52,13 @@ def spend_returning(conditions: Any) -> CoinSpend:
     return make_spend(PARENT, Program.to(1), Program.to(conditions))
 
 
-def legacy_compute_memos_for_spend(coin_spend: CoinSpend) -> dict[bytes32, list[bytes]]:
-    """The previous implementation, which expands the whole output with `as_python()`."""
-    _, result = run_with_cost(coin_spend.puzzle_reveal, INFINITE_COST, coin_spend.solution)
-    memos: dict[bytes32, list[bytes]] = {}
-    for condition in result.as_python():
-        if condition[0] == b"\x33" and len(condition) >= 4:
-            coin_added = Coin(coin_spend.coin.name(), bytes32(condition[1]), uint64(int_from_bytes(condition[2])))
-            if type(condition[3]) is not list:
-                continue
-            memos[coin_added.name()] = [mem for mem in condition[3] if isinstance(mem, bytes)]
-    return memos
-
-
 def quote(value: Any) -> Program:
     return Program.to((1, value))
 
 
-def make_list(*items: Program) -> Program:
-    """An expression evaluating to the list of the values of `items`."""
-    expression = quote(None)
+def make_list(*items: Program, tail: Program = quote(None)) -> Program:
+    """An expression evaluating to the list of the values of `items`, terminated by the value of `tail`."""
+    expression = tail
     for item in reversed(items):
         expression = Program.to([4, item, expression])
     return expression
@@ -75,6 +70,22 @@ def dag(depth: int) -> Program:
     for _ in range(depth):
         expression = Program.to([2, quote([4, 1, 1]), expression])
     return expression
+
+
+def shared(value: Program, body: Program) -> Program:
+    """An expression evaluating `body` with `2` bound to the value of `value`, so every `2` is the same node."""
+    return Program.to([2, quote(body), make_list(value)])
+
+
+# With env (REPEAT count list item): (if count (REPEAT (- count 1) (c item list) item) list)
+REPEAT = Program.to(
+    [2, [3, 5, quote([2, 2, [4, 2, [4, [17, 5, quote(1)], [4, [4, 23, 11], [4, 23, quote(None)]]]]]), quote(11)], 1]
+)
+
+
+def repeat(count: int, item: Program, tail: Program = quote(None)) -> Program:
+    """An expression evaluating to `count` references to the value of `item`, terminated by the value of `tail`."""
+    return Program.to([2, quote(REPEAT), make_list(quote(REPEAT), quote(count), tail, item)])
 
 
 def spend_computing(*conditions: Program) -> CoinSpend:
@@ -97,7 +108,7 @@ def create_coin(memos: Program, *extra_args: Program) -> Program:
         ([[51, PH, 1, [HINT, [b"a", b"b"], b"c"]]], {child(): [HINT, b"c"]}),
         ([[51, PH, 1, [[HINT]]]], {child(): []}),
         ([[51, PH, 1, [HINT], b"extra", [1, 2]]], {child(): [HINT]}),
-        ([(51, (PH, (1, ([HINT], b"tail"))))], {}),
+        ([(51, (PH, (1, ([HINT], b"tail"))))], {child(): [HINT]}),
         ([[b"\x00\x33", PH, 1, [HINT]]], {}),
         ([[1, b"remark", [HINT]], [60, b"msg"], [51, PH, 1, [HINT]]], {child(): [HINT]}),
         ([[51, PH, 1, [HINT]], [51, PH, 2, [b"two"]]], {child(): [HINT], child(amount=2): [b"two"]}),
@@ -106,19 +117,14 @@ def create_coin(memos: Program, *extra_args: Program) -> Program:
         ([], {}),
     ],
 )
-def test_matches_legacy(conditions: Any, expected: dict[bytes32, list[bytes]]) -> None:
-    coin_spend = spend_returning(conditions)
-    assert compute_memos_for_spend(coin_spend) == expected
-    assert legacy_compute_memos_for_spend(coin_spend) == expected
+def test_compute_memos_for_spend(conditions: Any, expected: dict[bytes32, list[bytes]]) -> None:
+    assert compute_memos_for_spend(spend_returning(conditions)) == expected
 
 
 @pytest.mark.parametrize("conditions", [[[51, b"short", 1, [HINT]]], [[51, PH, -1, [HINT]]], [[51, [PH], 1, [HINT]]]])
 def test_invalid_create_coin_raises(conditions: Any) -> None:
-    coin_spend = spend_returning(conditions)
-    with pytest.raises((ValueError, TypeError)):
-        legacy_compute_memos_for_spend(coin_spend)
     with pytest.raises(ValueError):
-        compute_memos_for_spend(coin_spend)
+        compute_memos_for_spend(spend_returning(conditions))
 
 
 def test_compute_memos_concatenates_across_spends() -> None:
@@ -145,7 +151,7 @@ def test_shared_dag_is_not_expanded(depth: int) -> None:
         compute_memos_for_spend(spend_computing(make_list(quote(51), dag(depth), quote(1), quote([HINT]))))
 
 
-def test_shared_atom_memos_are_capped() -> None:
+def test_spent_budget_keeps_earlier_coins() -> None:
     atom = b"\xab" * (MAX_MEMO_BYTES_PER_SPEND // 10)
 
     def spend_with_coins(*copies: int) -> CoinSpend:
@@ -157,7 +163,93 @@ def test_shared_atom_memos_are_capped() -> None:
 
     assert compute_memos_for_spend(spend_with_coins(9)) == {child(amount=0): [atom] * 9}
     assert compute_memos_for_spend(spend_with_coins(10)) == {}
-    assert compute_memos_for_spend(spend_with_coins(5, 5, 4)) == {
-        child(amount=0): [atom] * 5,
-        child(amount=2): [atom] * 4,
-    }
+    assert compute_memos_for_spend(spend_with_coins(5, 5, 4)) == {child(amount=0): [atom] * 5}
+
+
+@pytest.mark.parametrize("item, memos", [(quote(None), [b""] * 10), (quote([HINT]), [])])
+def test_every_memo_read_is_charged(monkeypatch: pytest.MonkeyPatch, item: Program, memos: list[bytes]) -> None:
+    # each coin costs 2 for its opcode and 1 per memo, so the third coin runs out at its fifth memo
+    monkeypatch.setattr("chia.wallet.util.compute_memos.MAX_MEMO_BYTES_PER_SPEND", 30)
+    coins = [make_list(quote(51), quote(PH), quote(i), Program.to(2)) for i in range(4)]
+    coin_spend = make_spend(PARENT, shared(repeat(10, item), make_list(*coins)), Program.to(None))
+    assert compute_memos_for_spend(coin_spend) == {child(amount=0): memos, child(amount=1): memos}
+
+
+@dataclasses.dataclass(frozen=True)
+class CountingNode:
+    """A view of `node` that adds one to `reads[0]` per node read, plus the length of every atom copied."""
+
+    node: CLVMStorage
+    reads: list[int]
+
+    @property
+    def atom(self) -> bytes | None:
+        atom = self.node.atom
+        self.reads[0] += 1 if atom is None else len(atom) + 1
+        return atom
+
+    @property
+    def pair(self) -> tuple[CountingNode, CountingNode] | None:
+        self.reads[0] += 1
+        pair = self.node.pair
+        return None if pair is None else (CountingNode(pair[0], self.reads), CountingNode(pair[1], self.reads))
+
+
+def create_coins(count: int, memos: Program) -> Program:
+    return make_list(*[make_list(quote(51), quote(PH), quote(i), memos) for i in range(count)])
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(shared(repeat(10_000, quote(None)), create_coins(400, Program.to(2))), id="nil-memos"),
+        pytest.param(shared(repeat(10_000, quote([HINT])), create_coins(40, Program.to(2))), id="pair-memos"),
+        pytest.param(
+            shared(
+                repeat(10_000, quote(None)),
+                make_list(
+                    *[make_list(quote(51), quote(PH), quote(i), quote([HINT]), tail=Program.to(2)) for i in range(40)]
+                ),
+            ),
+            id="trailing-args",
+        ),
+        pytest.param(
+            repeat(10_000, make_list(quote(b"\xab" * 100), quote(1)), tail=create_coins(1, quote([HINT]))),
+            id="opcode-atom",
+        ),
+        pytest.param(
+            shared(quote(b"\xab" * 1_000), create_coins(40, make_list(quote(HINT), tail=Program.to(2)))),
+            id="memo-terminator",
+        ),
+    ],
+)
+def test_reads_are_bounded_by_budget(monkeypatch: pytest.MonkeyPatch, output: Program) -> None:
+    budget = 1_000
+    monkeypatch.setattr("chia.wallet.util.compute_memos.MAX_MEMO_BYTES_PER_SPEND", budget)
+    _, result = run_with_cost(output, INFINITE_COST, Program.to(None))
+    reads = [0]
+    for _ in create_coin_memos(cast(CLVMStorage, CountingNode(result, reads))):
+        pass
+    assert reads[0] < 10 * budget
+
+
+def mirror_puzzle(memos: Program) -> Program:
+    """A puzzle creating an ordinary coin, then a mirror coin with `memos`."""
+    return make_list(create_coin(quote([HINT])), make_list(quote(51), quote(MIRROR_PUZZLE_HASH), quote(1), memos))
+
+
+def test_get_mirror_info() -> None:
+    puzzle, solution = mirror_puzzle(quote([HINT, b"https://a", b"https://b"])), Program.to(None)
+    expected = (HINT, [b"https://a", b"https://b"])
+    assert get_mirror_info(puzzle, solution) == expected
+    assert (
+        get_mirror_info(SerializedProgram.from_bytes(bytes(puzzle)), SerializedProgram.from_bytes(bytes(solution)))
+        == expected
+    )
+    with pytest.raises(ValueError, match="do not create a mirror coin"):
+        get_mirror_info(make_list(create_coin(quote([HINT]))), solution)
+
+
+def test_get_mirror_info_does_not_expand_shared_dag() -> None:
+    puzzle = mirror_puzzle(make_list(quote(HINT), quote(b"https://a"), dag(30)))
+    assert get_mirror_info(puzzle, Program.to(None)) == (HINT, [b"https://a"])
