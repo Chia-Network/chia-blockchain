@@ -376,6 +376,15 @@ full_node:
   # the unfinished block before it) arrives. Set to 0 to disable.
   db_warm_readers: 12
 
+  # SQLite page cache size in KiB for the blockchain DB writer connection
+  # (131072 = 128 MiB). Keeps reader connections at SQLite's default cache size.
+  # Set to 0 to use SQLite's default.
+  db_writer_cache_size_kib: 131072
+
+  # Run passive WAL checkpoints on a dedicated background connection instead of
+  # inline on the writer thread during block commits.
+  db_wal_background_checkpoint: True
+
   # Run multiple nodes with different databases by changing the database_path
   database_path: db/blockchain_v2_CHALLENGE.sqlite
   peers_file_path: db/peers.dat

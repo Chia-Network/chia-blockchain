@@ -6,14 +6,16 @@ import functools
 import logging
 import secrets
 import sqlite3
-from collections.abc import AsyncGenerator, Generator, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Generator, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO, final
+from typing import Any, TextIO, TypeVar, final
 
 import aiosqlite
 import anyio
+
+from chia.util.wal_checkpointer import DEFAULT_WAL_AUTOCHECKPOINT, WalCheckpointer
 
 if aiosqlite.sqlite_version_info < (3, 32, 0):
     SQLITE_MAX_VARIABLE_NUMBER = 900
@@ -103,6 +105,13 @@ def generate_in_memory_db_uri() -> str:
     return f"file:db_{secrets.token_hex(16)}?mode=memory&cache=shared"
 
 
+def is_plain_database_file(database: str | Path, *, uri: bool = False) -> bool:
+    if uri:
+        return False
+    db_str = str(database)
+    return db_str not in {"", ":memory:"} and not db_str.startswith("file:")
+
+
 async def execute_fetchone(
     c: aiosqlite.Connection, sql: str, parameters: Iterable[Any] | None = None
 ) -> sqlite3.Row | None:
@@ -142,6 +151,43 @@ async def manage_connection(
     finally:
         with anyio.CancelScope(shield=True):
             await connection.close()
+
+
+def _validate_writer_cache_size_kib(value: object) -> None:
+    if value is None:
+        return
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return
+    raise ValueError("writer_cache_size_kib must be a positive integer")
+
+
+async def _configure_writer_connection(
+    write_connection: aiosqlite.Connection,
+    *,
+    journal_mode: str,
+    synchronous: str | None,
+    foreign_keys: bool,
+    row_factory: type[aiosqlite.Row] | None,
+    writer_cache_size_kib: int | None,
+) -> str:
+    _validate_writer_cache_size_kib(writer_cache_size_kib)
+
+    async with write_connection.execute(f"PRAGMA journal_mode={journal_mode}") as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        raise sqlite3.OperationalError("PRAGMA journal_mode returned no row")
+    actual_journal_mode = str(row[0]).lower()
+
+    if synchronous is not None:
+        await (await write_connection.execute(f"PRAGMA synchronous={synchronous}")).close()
+
+    await (await write_connection.execute(f"PRAGMA foreign_keys={'ON' if foreign_keys else 'OFF'}")).close()
+
+    if writer_cache_size_kib is not None:
+        await (await write_connection.execute(f"PRAGMA cache_size = -{writer_cache_size_kib}")).close()
+
+    write_connection.row_factory = row_factory
+    return actual_journal_mode
 
 
 def sql_trace_callback(req: str, file: TextIO, name: str | None = None) -> None:
@@ -199,6 +245,57 @@ def _suppress_task_cancellation() -> Generator[None, None, None]:
                 task.cancel()
 
 
+_T = TypeVar("_T")
+
+
+async def _await_shielded(awaitable: Awaitable[_T]) -> tuple[asyncio.Future[_T], bool]:
+    """Await an operation without letting the current task's cancellation cancel it.
+
+    Returns the completed future and whether the current task was cancelled
+    while waiting. Callers decide how to surface the future's outcome.
+    """
+    future = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is None or current.cancelling() > 0:
+                cancelled = True
+        except Exception:
+            if future.done():
+                break
+            raise
+    return future, cancelled
+
+
+async def _maybe_start_wal_checkpointer(
+    *,
+    database: str | Path,
+    uri: bool,
+    write_connection: aiosqlite.Connection,
+    log_file: TextIO | None,
+    actual_journal_mode: str,
+    wal_background_checkpoint: bool,
+) -> WalCheckpointer | None:
+    if not (wal_background_checkpoint and actual_journal_mode == "wal" and is_plain_database_file(database, uri=uri)):
+        return None
+    checkpointer: WalCheckpointer | None = None
+    try:
+        checkpointer = await WalCheckpointer.create(database, log_file=log_file)
+        await (await write_connection.execute("PRAGMA wal_autocheckpoint = 0")).close()
+    except (sqlite3.Error, OSError) as error:
+        if checkpointer is not None:
+            await checkpointer.close()
+        log.warning(
+            "background WAL checkpointing unavailable, continuing with SQLite wal_autocheckpoint: %s",
+            error,
+        )
+        return None
+    return checkpointer
+
+
 @final
 @dataclass
 class DBWrapper2:
@@ -212,6 +309,8 @@ class DBWrapper2:
     _in_use: dict[asyncio.Task[object], aiosqlite.Connection] = field(default_factory=dict)
     _current_writer: asyncio.Task[object] | None = None
     _savepoint_name: int = 0
+    _wal_checkpointer: WalCheckpointer | None = None
+    _wal_autocheckpoint_restored: bool = False
 
     async def add_connection(self, c: aiosqlite.Connection) -> None:
         # this guarantees that reader connections can only be used for reading
@@ -234,6 +333,8 @@ class DBWrapper2:
         synchronous: str | None = None,
         foreign_keys: bool | None = None,
         row_factory: type[aiosqlite.Row] | None = None,
+        writer_cache_size_kib: int | None = None,
+        wal_background_checkpoint: bool = False,
     ) -> AsyncGenerator[DBWrapper2, None]:
         if foreign_keys is None:
             foreign_keys = False
@@ -248,13 +349,14 @@ class DBWrapper2:
             write_connection = await async_exit_stack.enter_async_context(
                 manage_connection(database=database, uri=uri, log_file=log_file, name="writer"),
             )
-            await (await write_connection.execute(f"pragma journal_mode={journal_mode}")).close()
-            if synchronous is not None:
-                await (await write_connection.execute(f"pragma synchronous={synchronous}")).close()
-
-            await (await write_connection.execute(f"pragma foreign_keys={'ON' if foreign_keys else 'OFF'}")).close()
-
-            write_connection.row_factory = row_factory
+            actual_journal_mode = await _configure_writer_connection(
+                write_connection,
+                journal_mode=journal_mode,
+                synchronous=synchronous,
+                foreign_keys=foreign_keys,
+                row_factory=row_factory,
+                writer_cache_size_kib=writer_cache_size_kib,
+            )
 
             self = cls(_write_connection=write_connection, db_version=db_version, _log_file=log_file)
 
@@ -269,6 +371,18 @@ class DBWrapper2:
                 )
                 read_connection.row_factory = row_factory
                 await self.add_connection(c=read_connection)
+
+            checkpointer = await _maybe_start_wal_checkpointer(
+                database=database,
+                uri=uri,
+                write_connection=write_connection,
+                log_file=log_file,
+                actual_journal_mode=actual_journal_mode,
+                wal_background_checkpoint=wal_background_checkpoint,
+            )
+            if checkpointer is not None:
+                async_exit_stack.push_async_callback(checkpointer.close)
+                self._wal_checkpointer = checkpointer
 
             try:
                 yield self
@@ -291,6 +405,8 @@ class DBWrapper2:
         synchronous: str | None = None,
         foreign_keys: bool = False,
         row_factory: type[aiosqlite.Row] | None = None,
+        writer_cache_size_kib: int | None = None,
+        wal_background_checkpoint: bool = False,
     ) -> DBWrapper2:
         # WARNING: please use .managed() instead
         if log_path is None:
@@ -299,38 +415,107 @@ class DBWrapper2:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_file = log_path.open("a", encoding="utf-8")
         write_connection = await _create_connection(database=database, uri=uri, log_file=log_file, name="writer")
-        await (await write_connection.execute(f"pragma journal_mode={journal_mode}")).close()
-        if synchronous is not None:
-            await (await write_connection.execute(f"pragma synchronous={synchronous}")).close()
+        self: DBWrapper2 | None = None
+        try:
+            actual_journal_mode = await _configure_writer_connection(
+                write_connection,
+                journal_mode=journal_mode,
+                synchronous=synchronous,
+                foreign_keys=foreign_keys,
+                row_factory=row_factory,
+                writer_cache_size_kib=writer_cache_size_kib,
+            )
 
-        await (await write_connection.execute(f"pragma foreign_keys={'ON' if foreign_keys else 'OFF'}")).close()
+            self = cls(_write_connection=write_connection, db_version=db_version, _log_file=log_file)
 
-        write_connection.row_factory = row_factory
+            for index in range(reader_count):
+                read_connection = await _create_connection(
+                    database=database,
+                    uri=uri,
+                    log_file=log_file,
+                    name=f"reader-{index}",
+                )
+                read_connection.row_factory = row_factory
+                await self.add_connection(c=read_connection)
 
-        self = cls(_write_connection=write_connection, db_version=db_version, _log_file=log_file)
-
-        for index in range(reader_count):
-            read_connection = await _create_connection(
+            checkpointer = await _maybe_start_wal_checkpointer(
                 database=database,
                 uri=uri,
+                write_connection=write_connection,
                 log_file=log_file,
-                name=f"reader-{index}",
+                actual_journal_mode=actual_journal_mode,
+                wal_background_checkpoint=wal_background_checkpoint,
             )
-            read_connection.row_factory = row_factory
-            await self.add_connection(c=read_connection)
-
+            if checkpointer is not None:
+                self._wal_checkpointer = checkpointer
+        except BaseException:
+            if self is not None:
+                await self.close()
+            else:
+                with _suppress_task_cancellation(), contextlib.suppress(sqlite3.Error, OSError):
+                    await write_connection.close()
+                if log_file is not None:
+                    log_file.close()
+            raise
+        assert self is not None
         return self
 
     async def close(self) -> None:
         # WARNING: please use .managed() instead
-        try:
-            while self._num_read_connections > 0:
-                await (await self._read_connections.get()).close()
-                self._num_read_connections -= 1
-            await self._write_connection.close()
-        finally:
-            if self._log_file is not None:
-                self._log_file.close()
+        cancelled = False
+
+        async def close_quietly(awaitable: Awaitable[object]) -> None:
+            nonlocal cancelled
+            try:
+                future, was_cancelled = await _await_shielded(awaitable)
+                if future.cancelled():
+                    raise asyncio.CancelledError
+                future.result()
+            except (sqlite3.Error, OSError) as error:
+                log.warning("failed to close SQLite resource: %s", error)
+            else:
+                if was_cancelled:
+                    cancelled = True
+
+        with _suppress_task_cancellation():
+            try:
+                checkpointer = self._wal_checkpointer
+                if checkpointer is not None:
+                    await close_quietly(checkpointer.close())
+                while self._num_read_connections > 0:
+                    reader_future, was_cancelled = await _await_shielded(self._read_connections.get())
+                    if was_cancelled:
+                        cancelled = True
+                    reader = reader_future.result()
+                    self._num_read_connections -= 1
+                    await close_quietly(reader.close())
+            finally:
+                try:
+                    await close_quietly(self._write_connection.close())
+                finally:
+                    if self._log_file is not None:
+                        self._log_file.close()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _ensure_wal_fallback(self) -> None:
+        if (
+            self._wal_checkpointer is not None
+            and not self._wal_autocheckpoint_restored
+            and self._wal_checkpointer.needs_fallback()
+        ):
+            await (
+                await self._write_connection.execute(f"PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT}")
+            ).close()
+            self._wal_autocheckpoint_restored = True
+            log.warning(
+                "background WAL checkpointing degraded; restored synchronous wal_autocheckpoint = %d",
+                DEFAULT_WAL_AUTOCHECKPOINT,
+            )
+
+    def _notify_wal_commit(self) -> None:
+        if self._wal_checkpointer is not None and not self._wal_autocheckpoint_restored:
+            self._wal_checkpointer.notify_commit()
 
     def _next_savepoint(self) -> str:
         name = f"s{self._savepoint_name}"
@@ -420,6 +605,7 @@ class DBWrapper2:
             return
 
         async with self._lock:
+            await self._ensure_wal_fallback()
             async with contextlib.AsyncExitStack() as exit_stack:
                 if foreign_key_enforcement_enabled is not None:
                     await exit_stack.enter_async_context(
@@ -435,6 +621,7 @@ class DBWrapper2:
                             await self._check_foreign_keys()
                     finally:
                         self._current_writer = None
+                self._notify_wal_commit()
 
     @contextlib.asynccontextmanager
     async def _set_foreign_key_enforcement(self, enabled: bool) -> AsyncGenerator[None, None]:
@@ -482,12 +669,14 @@ class DBWrapper2:
             return
 
         async with self._lock:
+            await self._ensure_wal_fallback()
             async with self._savepoint_ctx():
                 self._current_writer = task
                 try:
                     yield self._write_connection
                 finally:
                     self._current_writer = None
+            self._notify_wal_commit()
 
     @contextlib.asynccontextmanager
     async def reader(self) -> AsyncGenerator[aiosqlite.Connection, None]:
