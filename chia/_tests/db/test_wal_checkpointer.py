@@ -1,0 +1,740 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import sqlite3
+from collections.abc import AsyncGenerator, Iterable
+from pathlib import Path
+from typing import Any, TextIO, cast
+
+import aiosqlite
+import anyio
+import pytest
+
+import chia.util.db_wrapper as db_wrapper_module
+from chia._tests.util.time_out_assert import time_out_assert
+from chia.full_node.coin_store import CoinStore
+from chia.full_node.sqlite_stores import sqlite_node_stores
+from chia.util.db_wrapper import DBWrapper2, generate_in_memory_db_uri, is_plain_database_file
+from chia.util.task_referencer import create_referenced_task
+from chia.util.wal_checkpointer import BACKGROUND_WAL_AUTOCHECKPOINT, WalCheckpointer
+
+
+async def _pragma_row(connection: aiosqlite.Connection, pragma: str) -> tuple[Any, ...]:
+    async with connection.execute(f"PRAGMA {pragma}") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+async def _pragma_int(connection: aiosqlite.Connection, pragma: str) -> int:
+    row = await _pragma_row(connection, pragma)
+    return int(row[0])
+
+
+async def _pragma_str(connection: aiosqlite.Connection, pragma: str) -> str:
+    row = await _pragma_row(connection, pragma)
+    return str(row[0]).lower()
+
+
+async def _fresh_default_int(pragma: str) -> int:
+    async with aiosqlite.connect(":memory:") as connection:
+        return await _pragma_int(connection, pragma)
+
+
+async def _assert_connection_closed(connection: aiosqlite.Connection) -> None:
+    with pytest.raises((sqlite3.Error, ValueError, RuntimeError)):
+        async with connection.execute("SELECT 1"):
+            pass
+
+
+async def _insert_payload(db_wrapper: DBWrapper2, rows: int, *, create_table: bool = False) -> None:
+    async with db_wrapper.writer() as writer:
+        if create_table:
+            await writer.execute("CREATE TABLE IF NOT EXISTS payload(value BLOB)")
+        for _ in range(rows):
+            await writer.execute("INSERT INTO payload VALUES (?)", (b"x" * 1024,))
+
+
+class _PausedResult:
+    def __init__(self, inner: Any, started: asyncio.Event, release: asyncio.Event) -> None:
+        self._inner = inner
+        self._started = started
+        self._release = release
+        self._cursor: Any = None
+
+    async def _resolve(self) -> Any:
+        self._started.set()
+        await self._release.wait()
+        self._cursor = await self._inner
+        return self._cursor
+
+    def __await__(self) -> Any:
+        return self._resolve().__await__()
+
+    async def __aenter__(self) -> Any:
+        return await self._resolve()
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        if self._cursor is not None:
+            await self._cursor.close()
+        return False
+
+
+class _PausedConnection:
+    def __init__(self, inner: aiosqlite.Connection) -> None:
+        self._inner = inner
+        self._paused = True
+        self.checkpoint_started = asyncio.Event()
+        self.checkpoint_release = asyncio.Event()
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        if self._paused and sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            self._paused = False
+            return _PausedResult(
+                self._inner.execute(sql, parameters),
+                self.checkpoint_started,
+                self.checkpoint_release,
+            )
+        return self._inner.execute(sql, parameters)
+
+
+class _FlakyConnection:
+    def __init__(self, inner: aiosqlite.Connection, failures: int) -> None:
+        self._inner = inner
+        self._remaining_failures = failures
+        self.checkpoint_attempts = 0
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            self.checkpoint_attempts += 1
+            if self._remaining_failures > 0:
+                self._remaining_failures -= 1
+                raise sqlite3.OperationalError("transient checkpoint failure")
+        return self._inner.execute(sql, parameters)
+
+
+class _CountingResult:
+    def __init__(self, inner: Any, owner: _CountingConnection) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    async def __aenter__(self) -> Any:
+        return await self._inner.__aenter__()
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        try:
+            await self._inner.__aexit__(exc_type, exc, tb)
+        finally:
+            self._owner.completed_checkpoints += 1
+
+
+class _CountingConnection:
+    def __init__(self, inner: aiosqlite.Connection) -> None:
+        self._inner = inner
+        self.completed_checkpoints = 0
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        result = self._inner.execute(sql, parameters)
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            return _CountingResult(result, self)
+        return result
+
+
+def _record_wal_checkpoint_connections(monkeypatch: pytest.MonkeyPatch) -> list[aiosqlite.Connection]:
+    recorded: list[aiosqlite.Connection] = []
+    original_manage_connection = db_wrapper_module.manage_connection
+
+    @contextlib.asynccontextmanager
+    async def recording_manage_connection(
+        database: str | Path,
+        uri: bool = False,
+        log_file: TextIO | None = None,
+        name: str | None = None,
+    ) -> AsyncGenerator[aiosqlite.Connection, None]:
+        async with original_manage_connection(database=database, uri=uri, log_file=log_file, name=name) as connection:
+            if name == "wal-checkpoint":
+                recorded.append(connection)
+            yield connection
+
+    monkeypatch.setattr(db_wrapper_module, "manage_connection", recording_manage_connection)
+    return recorded
+
+
+class _BlockingCursor:
+    async def close(self) -> None:
+        pass
+
+
+class _BlockingAwaitable:
+    def __init__(self, event: asyncio.Event) -> None:
+        self._event = event
+
+    def __await__(self) -> Any:
+        async def wait() -> _BlockingCursor:
+            await self._event.wait()
+            return _BlockingCursor()
+
+        return wait().__await__()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cache_kib", [4096, 131072])
+async def test_writer_cache_size_only_affects_writer(tmp_path: Path, cache_kib: int) -> None:
+    default_cache_size = await _fresh_default_int("cache_size")
+    db_path = tmp_path / f"cache-{cache_kib}.sqlite"
+    async with DBWrapper2.managed(db_path, writer_cache_size_kib=cache_kib) as db_wrapper:
+        assert await _pragma_int(db_wrapper._write_connection, "cache_size") == -cache_kib
+        async with db_wrapper.reader_no_transaction() as reader:
+            assert await _pragma_int(reader, "cache_size") == default_cache_size
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+    ],
+)
+async def test_writer_cache_size_validation(tmp_path: Path, invalid: int) -> None:
+    db_path = tmp_path / f"invalid-cache-{invalid}.sqlite"
+    with pytest.raises(ValueError, match="writer_cache_size_kib must be a positive integer"):
+        async with DBWrapper2.managed(db_path, writer_cache_size_kib=invalid):
+            pass
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("background", [True, False])
+async def test_writer_wal_autocheckpoint_backstop(tmp_path: Path, background: bool) -> None:
+    default_autocheckpoint = await _fresh_default_int("wal_autocheckpoint")
+    expected = BACKGROUND_WAL_AUTOCHECKPOINT if background else default_autocheckpoint
+
+    managed_path = tmp_path / f"managed-{background}.sqlite"
+    async with DBWrapper2.managed(managed_path, wal_background_checkpoint=background) as db_wrapper:
+        assert (db_wrapper._wal_checkpointer is not None) == background
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == expected
+
+
+@pytest.mark.anyio
+async def test_checkpoint_connection_inherits_synchronous(tmp_path: Path) -> None:
+    db_path = tmp_path / "synchronous.sqlite"
+    async with DBWrapper2.managed(db_path, synchronous="OFF", wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        assert await _pragma_int(db_wrapper._write_connection, "synchronous") == 0
+        assert await _pragma_int(checkpointer._connection, "synchronous") == 0
+
+
+@pytest.mark.anyio
+async def test_background_passive_checkpoint_advances_wal(tmp_path: Path) -> None:
+    db_path = tmp_path / "checkpoint.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        size_before_writes = db_path.stat().st_size
+        await _insert_payload(db_wrapper, 256, create_table=True)
+        assert Path(f"{db_path}-wal").stat().st_size > 0
+        await time_out_assert(5, lambda: db_path.stat().st_size > size_before_writes)
+        assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_pinned_reader_snapshot_then_catch_up(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "pinned.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        checkpointer._warn_wal_frames = 1
+        checkpointer._warn_interval = 3600.0
+        checkpointer._periodic_interval = 0.01
+        counting = _CountingConnection(checkpointer._connection)
+        checkpointer._connection = cast(aiosqlite.Connection, counting)
+
+        await _insert_payload(db_wrapper, 1, create_table=True)
+
+        async with db_wrapper.reader() as reader:
+            async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+                assert await cursor.fetchone() is not None
+
+            with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
+                await _insert_payload(db_wrapper, 256)
+                await time_out_assert(5, lambda: "background WAL checkpoint backlog" in caplog.text)
+                passes_at_warning = counting.completed_checkpoints
+                await _insert_payload(db_wrapper, 1)
+                await time_out_assert(5, lambda: counting.completed_checkpoints >= passes_at_warning + 3)
+                assert caplog.text.count("background WAL checkpoint backlog") == 1
+
+            size_while_pinned = db_path.stat().st_size
+            assert not checkpointer._task.done()
+
+        checkpointer.notify_commit()
+        await time_out_assert(5, lambda: db_path.stat().st_size > size_while_pinned)
+        assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_transient_checkpoint_error_keeps_running(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "transient-error.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        flaky = _FlakyConnection(checkpointer._connection, failures=1)
+        checkpointer._connection = cast(aiosqlite.Connection, flaky)
+        checkpointer._periodic_interval = 0.01
+
+        with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
+            await _insert_payload(db_wrapper, 64, create_table=True)
+            await time_out_assert(5, lambda: "background WAL checkpoint failed" in caplog.text)
+            assert flaky.checkpoint_attempts >= 1
+            assert not checkpointer._task.done()
+
+            size_before_checkpoint = db_path.stat().st_size
+            await _insert_payload(db_wrapper, 64)
+            await time_out_assert(5, lambda: db_path.stat().st_size > size_before_checkpoint)
+            assert flaky.checkpoint_attempts >= 2
+            assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_startup_cancellation_closes_checkpointer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "startup-cancel.sqlite"
+    startup_reached = asyncio.Event()
+    release_startup = asyncio.Event()
+    original_execute = aiosqlite.Connection.execute
+
+    def patched_execute(
+        self: aiosqlite.Connection,
+        sql: str,
+        parameters: Iterable[Any] | None = None,
+    ) -> Any:
+        if sql.startswith("PRAGMA wal_autocheckpoint"):
+            startup_reached.set()
+            return _BlockingAwaitable(release_startup)
+        return original_execute(self, sql, parameters)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", patched_execute)
+    recorded_connections = _record_wal_checkpoint_connections(monkeypatch)
+
+    created: list[WalCheckpointer] = []
+    original_init = WalCheckpointer.__init__
+
+    def recording_init(self: WalCheckpointer, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(WalCheckpointer, "__init__", recording_init)
+
+    async def open_db() -> None:
+        async with DBWrapper2.managed(db_path, wal_background_checkpoint=True):
+            pass
+
+    task = create_referenced_task(open_db())
+    await asyncio.wait_for(startup_reached.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(recorded_connections) == 1
+    await _assert_connection_closed(recorded_connections[0])
+    for checkpointer in created:
+        assert checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_anyio_cancel_scope_startup_cancellation_closes_checkpointer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "anyio-startup-cancel.sqlite"
+    startup_reached = asyncio.Event()
+    release_startup = asyncio.Event()
+    original_execute = aiosqlite.Connection.execute
+
+    def patched_execute(
+        self: aiosqlite.Connection,
+        sql: str,
+        parameters: Iterable[Any] | None = None,
+    ) -> Any:
+        if sql.startswith("PRAGMA wal_autocheckpoint"):
+            startup_reached.set()
+            return _BlockingAwaitable(release_startup)
+        return original_execute(self, sql, parameters)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", patched_execute)
+    recorded_connections = _record_wal_checkpoint_connections(monkeypatch)
+
+    created: list[WalCheckpointer] = []
+    original_init = WalCheckpointer.__init__
+
+    def recording_init(self: WalCheckpointer, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(WalCheckpointer, "__init__", recording_init)
+
+    async def open_db() -> None:
+        async with DBWrapper2.managed(db_path, wal_background_checkpoint=True):
+            pass
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(open_db)
+            await asyncio.wait_for(startup_reached.wait(), timeout=5)
+            scope.cancel()
+            release_startup.set()
+
+    assert scope.cancelled_caught
+    assert len(recorded_connections) == 1
+    await _assert_connection_closed(recorded_connections[0])
+    for checkpointer in created:
+        assert checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_close_cancellation_while_reader_checked_out(tmp_path: Path) -> None:
+    db_path = tmp_path / "close-cancel-reader.sqlite"
+    db_wrapper = await DBWrapper2.create(db_path, reader_count=1)
+    try:
+        async with db_wrapper.reader_no_transaction():
+            close_task = create_referenced_task(db_wrapper.close())
+            await asyncio.sleep(0)
+            assert not close_task.done()
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(close_task, timeout=2)
+    finally:
+        await db_wrapper.close()
+    await _assert_connection_closed(db_wrapper._write_connection)
+
+
+@pytest.mark.anyio
+async def test_managed_clean_shutdown_closes_checkpointer(tmp_path: Path) -> None:
+    db_path = tmp_path / "managed-close.sqlite"
+    checkpointer: WalCheckpointer | None = None
+    checkpoint_connection: aiosqlite.Connection | None = None
+    reader_connection: aiosqlite.Connection | None = None
+    writer_connection: aiosqlite.Connection | None = None
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        checkpoint_connection = checkpointer._connection
+        writer_connection = db_wrapper._write_connection
+        assert not checkpointer._task.done()
+        await _insert_payload(db_wrapper, 1, create_table=True)
+        async with db_wrapper.reader_no_transaction() as reader:
+            reader_connection = reader
+
+    assert checkpointer._task.done()
+    assert checkpoint_connection is not None
+    assert reader_connection is not None
+    assert writer_connection is not None
+    await _assert_connection_closed(checkpoint_connection)
+    await _assert_connection_closed(reader_connection)
+    await _assert_connection_closed(writer_connection)
+
+
+@pytest.mark.anyio
+async def test_managed_cancellation_closes_checkpointer(tmp_path: Path) -> None:
+    db_path = tmp_path / "managed-cancel.sqlite"
+    entered = asyncio.Event()
+    checkpointer: WalCheckpointer | None = None
+    reader_connection: aiosqlite.Connection | None = None
+    writer_connection: aiosqlite.Connection | None = None
+
+    async def use_db() -> None:
+        nonlocal checkpointer, reader_connection, writer_connection
+        async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+            checkpointer = db_wrapper._wal_checkpointer
+            assert checkpointer is not None
+            writer_connection = db_wrapper._write_connection
+            await _insert_payload(db_wrapper, 1, create_table=True)
+            async with db_wrapper.reader_no_transaction() as reader:
+                reader_connection = reader
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = create_referenced_task(use_db())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    assert checkpointer is not None
+    checkpoint_connection = checkpointer._connection
+    checkpoint_task = checkpointer._task
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert checkpoint_task.done()
+    assert reader_connection is not None
+    assert writer_connection is not None
+    await _assert_connection_closed(checkpoint_connection)
+    await _assert_connection_closed(reader_connection)
+    await _assert_connection_closed(writer_connection)
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_close_cancellation_stops_task(tmp_path: Path) -> None:
+    db_path = tmp_path / "close-cancel.sqlite"
+    connection = await aiosqlite.connect(db_path)
+    await (await connection.execute("PRAGMA journal_mode=WAL")).close()
+    try:
+        checkpointer = WalCheckpointer(connection, periodic_interval=60.0)
+        paused = _PausedConnection(connection)
+        checkpointer._connection = cast(aiosqlite.Connection, paused)
+        checkpointer.notify_commit()
+        await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
+        close_task = create_referenced_task(checkpointer.close())
+        await time_out_assert(5, lambda: checkpointer._closed)
+        assert not close_task.done()
+        close_task.cancel()
+        paused.checkpoint_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, timeout=5)
+        assert checkpointer._task.done()
+        assert await _pragma_int(connection, "synchronous") >= 0
+    finally:
+        await connection.close()
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_close_cancellation_inside_cancel_scope(tmp_path: Path) -> None:
+    db_path = tmp_path / "close-cancel-scope.sqlite"
+    connection = await aiosqlite.connect(db_path)
+    await (await connection.execute("PRAGMA journal_mode=WAL")).close()
+    checkpointer = WalCheckpointer(connection, periodic_interval=60.0)
+    paused = _PausedConnection(connection)
+    checkpointer._connection = cast(aiosqlite.Connection, paused)
+
+    async def release_checkpoint() -> None:
+        await asyncio.sleep(0.05)
+        paused.checkpoint_release.set()
+
+    releaser = create_referenced_task(release_checkpoint())
+    try:
+        checkpointer.notify_commit()
+        await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await checkpointer.close()
+        assert scope.cancelled_caught
+        assert checkpointer._task.done()
+        assert checkpointer._closed
+    finally:
+        paused.checkpoint_release.set()
+        await releaser
+        await connection.close()
+        if not checkpointer._closed:
+            await checkpointer.close()
+
+
+@pytest.mark.anyio
+async def test_managed_raw_cancel_during_shutdown_drains_reader(tmp_path: Path) -> None:
+    db_path = tmp_path / "managed-raw-cancel-reader.sqlite"
+    wrapper: DBWrapper2 | None = None
+    checkpointer: WalCheckpointer | None = None
+    paused: _PausedConnection | None = None
+    checkpoint_connection: aiosqlite.Connection | None = None
+    reader_connection: aiosqlite.Connection | None = None
+    writer_connection: aiosqlite.Connection | None = None
+    ready = asyncio.Event()
+    allow_exit = asyncio.Event()
+    release_reader = asyncio.Event()
+    reader_acquired = asyncio.Event()
+
+    async def use_db() -> None:
+        nonlocal wrapper, checkpointer, paused, checkpoint_connection, reader_connection, writer_connection
+        async with DBWrapper2.managed(db_path, reader_count=1, wal_background_checkpoint=True) as db_wrapper:
+            wrapper = db_wrapper
+            checkpointer = db_wrapper._wal_checkpointer
+            assert checkpointer is not None
+            checkpoint_connection = checkpointer._connection
+            writer_connection = db_wrapper._write_connection
+            paused = _PausedConnection(checkpoint_connection)
+            checkpointer._connection = cast(aiosqlite.Connection, paused)
+            await _insert_payload(db_wrapper, 4, create_table=True)
+            ready.set()
+            await allow_exit.wait()
+
+    async def hold_reader() -> None:
+        nonlocal reader_connection
+        assert wrapper is not None
+        async with wrapper.reader_no_transaction() as reader:
+            reader_connection = reader
+            reader_acquired.set()
+            await release_reader.wait()
+
+    managed_task = create_referenced_task(use_db())
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        assert wrapper is not None
+        assert checkpointer is not None
+        assert paused is not None
+        reader_task = create_referenced_task(hold_reader())
+        try:
+            await asyncio.wait_for(reader_acquired.wait(), timeout=5)
+            assert reader_connection is not None
+            checkpointer.notify_commit()
+            await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
+            allow_exit.set()
+            await time_out_assert(5, lambda: checkpointer._closed)
+            managed_task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            paused.checkpoint_release.set()
+            await asyncio.wait({managed_task}, timeout=0.2)
+            assert not managed_task.done(), "managed task finished before the reader was drained"
+            async with reader_connection.execute("SELECT 1") as cursor:
+                assert await cursor.fetchone() == (1,)
+        finally:
+            release_reader.set()
+            await reader_task
+        with pytest.raises(asyncio.CancelledError):
+            await managed_task
+        assert checkpointer._task.done()
+        assert checkpoint_connection is not None
+        assert reader_connection is not None
+        assert writer_connection is not None
+        await _assert_connection_closed(checkpoint_connection)
+        await _assert_connection_closed(reader_connection)
+        await _assert_connection_closed(writer_connection)
+    finally:
+        allow_exit.set()
+        release_reader.set()
+        if paused is not None:
+            paused.checkpoint_release.set()
+        if not managed_task.done():
+            managed_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await managed_task
+
+
+@pytest.mark.anyio
+async def test_repeated_checkpoint_failures_rate_limit_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "failure-rate-limit.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        flaky = _FlakyConnection(checkpointer._connection, failures=5)
+        checkpointer._connection = cast(aiosqlite.Connection, flaky)
+        checkpointer._periodic_interval = 0.01
+        with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
+            await _insert_payload(db_wrapper, 64, create_table=True)
+            await time_out_assert(5, lambda: flaky.checkpoint_attempts >= 5)
+            assert flaky.checkpoint_attempts >= 5
+            assert caplog.text.count("background WAL checkpoint failed") == 1
+            assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_in_memory_disables_background_checkpoint() -> None:
+    assert is_plain_database_file(Path("db.sqlite"))
+    assert not is_plain_database_file(":memory:")
+    assert not is_plain_database_file("")
+    assert not is_plain_database_file("file:test?mode=memory")
+    assert not is_plain_database_file(Path("db.sqlite"), uri=True)
+
+    default_autocheckpoint = await _fresh_default_int("wal_autocheckpoint")
+    async with DBWrapper2.managed(":memory:", reader_count=0, wal_background_checkpoint=True) as db_wrapper:
+        assert db_wrapper._wal_checkpointer is None
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == default_autocheckpoint
+
+    async with DBWrapper2.managed(
+        generate_in_memory_db_uri(),
+        uri=True,
+        reader_count=0,
+        wal_background_checkpoint=True,
+    ) as db_wrapper:
+        assert db_wrapper._wal_checkpointer is None
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == default_autocheckpoint
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("journal_mode", ["DELETE", "TRUNCATE"])
+async def test_non_wal_journal_modes_disable_background_checkpoint(
+    tmp_path: Path,
+    journal_mode: str,
+) -> None:
+    default_autocheckpoint = await _fresh_default_int("wal_autocheckpoint")
+    db_path = tmp_path / f"{journal_mode.lower()}.sqlite"
+    async with DBWrapper2.managed(
+        db_path,
+        reader_count=1,
+        journal_mode=journal_mode,
+        wal_background_checkpoint=True,
+    ) as db_wrapper:
+        assert db_wrapper._wal_checkpointer is None
+        assert await _pragma_str(db_wrapper._write_connection, "journal_mode") == journal_mode.lower()
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == default_autocheckpoint
+
+
+@pytest.mark.anyio
+async def test_sqlite_node_stores_integration(tmp_path: Path) -> None:
+    default_cache_size = await _fresh_default_int("cache_size")
+    default_autocheckpoint = await _fresh_default_int("wal_autocheckpoint")
+    config: dict[str, Any] = {
+        "database_path": str(tmp_path / "blockchain.sqlite"),
+        "selected_network": "testnet11",
+        "db_readers": 1,
+        "db_warm_readers": 0,
+    }
+    async with sqlite_node_stores(config, tmp_path)() as stores:
+        coin_store = stores.coin_store
+        assert isinstance(coin_store, CoinStore)
+        db_wrapper = coin_store.db_wrapper
+        assert await _pragma_int(db_wrapper._write_connection, "cache_size") == -131072
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == BACKGROUND_WAL_AUTOCHECKPOINT
+        assert db_wrapper._wal_checkpointer is not None
+        async with db_wrapper.reader_no_transaction() as reader:
+            assert await _pragma_int(reader, "cache_size") == default_cache_size
+
+    disabled_config: dict[str, Any] = {
+        **config,
+        "database_path": str(tmp_path / "disabled.sqlite"),
+        "db_writer_cache_size_kib": 0,
+        "db_wal_background_checkpoint": False,
+    }
+    async with sqlite_node_stores(disabled_config, tmp_path)() as stores:
+        coin_store = stores.coin_store
+        assert isinstance(coin_store, CoinStore)
+        db_wrapper = coin_store.db_wrapper
+        assert await _pragma_int(db_wrapper._write_connection, "cache_size") == default_cache_size
+        assert await _pragma_int(db_wrapper._write_connection, "wal_autocheckpoint") == default_autocheckpoint
+        assert db_wrapper._wal_checkpointer is None
+        async with db_wrapper.reader_no_transaction() as reader:
+            assert await _pragma_int(reader, "cache_size") == default_cache_size
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(True, id="true"),
+        pytest.param("invalid", id="string"),
+    ],
+)
+async def test_sqlite_node_stores_invalid_writer_cache_size(tmp_path: Path, invalid: Any) -> None:
+    config: dict[str, Any] = {
+        "database_path": str(tmp_path / "invalid.sqlite"),
+        "selected_network": "testnet11",
+        "db_readers": 1,
+        "db_warm_readers": 0,
+        "db_writer_cache_size_kib": invalid,
+    }
+    with pytest.raises(ValueError, match="writer_cache_size_kib must be a positive integer"):
+        async with sqlite_node_stores(config, tmp_path)():
+            pass

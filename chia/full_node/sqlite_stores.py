@@ -15,15 +15,10 @@ from chia.full_node.hint_store import HintStore
 from chia.full_node.store_protocols import NodeStores, OpenNodeStores
 from chia.util.db_synchronous import db_synchronous_on
 from chia.util.db_version import lookup_db_version, set_db_version_async
-from chia.util.db_wrapper import DBWrapper2, manage_connection
+from chia.util.db_wrapper import DBWrapper2, is_plain_database_file, manage_connection
 from chia.util.path import path_from_root
 
 log = logging.getLogger(__name__)
-
-
-def _is_plain_database_file(db_path: str) -> bool:
-    """False for in-memory and URI databases, which have no file to read ahead"""
-    return db_path not in {"", ":memory:"} and not db_path.startswith("file:")
 
 
 async def _journal_mode_is_wal(db_path: Path) -> bool:
@@ -39,7 +34,7 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
     coin writes in Blockchain.add_block commit in one transaction.
     """
     db_path_replaced: str = config["database_path"].replace("CHALLENGE", config["selected_network"])
-    plain_database_file = _is_plain_database_file(db_path_replaced)
+    plain_database_file = is_plain_database_file(db_path_replaced)
     db_path = path_from_root(root_path, db_path_replaced)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -62,12 +57,20 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
         db_sync = db_synchronous_on(config.get("db_sync", "auto"))
         log.info(f"opening blockchain DB: synchronous={db_sync}")
 
+        writer_cache_size_kib = config.get("db_writer_cache_size_kib", 131072)
+        # 0 keeps SQLite's default page cache on the writer.
+        if type(writer_cache_size_kib) is int and writer_cache_size_kib == 0:
+            writer_cache_size_kib = None
+        wal_background_checkpoint = bool(config.get("db_wal_background_checkpoint", True)) and plain_database_file
+
         async with DBWrapper2.managed(
             db_path,
             db_version=db_version,
             reader_count=config.get("db_readers", 4),
             log_path=sql_log_path,
             synchronous=db_sync,
+            writer_cache_size_kib=writer_cache_size_kib,
+            wal_background_checkpoint=wal_background_checkpoint,
         ) as db_wrapper:
             if db_wrapper.db_version != 2:
                 async with db_wrapper.reader_no_transaction() as conn:
