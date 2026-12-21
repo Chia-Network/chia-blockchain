@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import random
+import re
 import sqlite3
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -23,8 +25,9 @@ from chia.consensus.blockchain import Blockchain
 from chia.consensus.coin_store_protocol import CoinStoreProtocol
 from chia.full_node import coin_store_warmer, sqlite_stores
 from chia.full_node.block_store import BlockStore
-from chia.full_node.coin_store import CoinIndexLayout, CoinStore
+from chia.full_node.coin_store import _COIN_NAME_INDEX, _PUZZLE_HASH_INDEX, CoinIndexLayout, CoinStore
 from chia.full_node.coin_store_warmer import (
+    _SIBLING_LEAF_OFFSET,
     LOG_INFO_MIN_KEYS,
     CoinStoreWarmer,
     CoinWarmKeys,
@@ -289,7 +292,11 @@ def test_probe_query_plans(tmp_path: Path, legacy: bool) -> None:
     )
     expected = {
         "SEARCH coin_record USING COVERING INDEX sqlite_autoindex_coin_record_1 (coin_name=?)",
+        "SEARCH coin_record USING COVERING INDEX sqlite_autoindex_coin_record_1 (coin_name<?)",
+        "SEARCH coin_record USING COVERING INDEX sqlite_autoindex_coin_record_1 (coin_name>?)",
         "SEARCH coin_record USING COVERING INDEX coin_puzzle_hash (puzzle_hash=?)",
+        "SEARCH coin_record USING COVERING INDEX coin_puzzle_hash (puzzle_hash<?)",
+        "SEARCH coin_record USING COVERING INDEX coin_puzzle_hash (puzzle_hash>?)",
         "SEARCH coin_record USING COVERING INDEX coin_record_ph_ff_unspent_idx (puzzle_hash=? AND spent_index=?)",
         "SEARCH c USING INDEX sqlite_autoindex_coin_record_1 (coin_name=?)",
         "SEARCH f USING COVERING INDEX coin_record_ph_ff_unspent_idx (puzzle_hash=? AND spent_index=? AND rowid=?)",
@@ -301,15 +308,22 @@ def test_probe_query_plans(tmp_path: Path, legacy: bool) -> None:
         }
     searches: set[str] = set()
     with _sync_connection(path) as conn:
-        for sql, params in warm_probes(layout, keys):
+        probes, _ = warm_probes(layout, keys)
+        for sql, params in probes:
             plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
             for line in plan:
                 # the only scans are over the constant key lists
                 assert not line.startswith("SCAN") or line in {"SCAN k", "SCAN CONSTANT ROW"} or "CONSTANT ROWS" in line
+                assert "TEMP B-TREE" not in line
                 if line.startswith("SEARCH"):
                     searches.add(line)
             opcodes = [row[1] for row in conn.execute(f"EXPLAIN {sql}", params)]
-            if "ORDER BY rowid DESC LIMIT 1" in sql:
+            if f"OFFSET {_SIBLING_LEAF_OFFSET}" in sql:
+                assert "SeekLE" in opcodes
+                assert "SeekGT" in opcodes
+                assert "Prev" in opcodes
+                assert "Next" in opcodes
+            elif "ORDER BY rowid DESC LIMIT 1" in sql:
                 # one SeekLE to the last entry of the key, then LIMIT 1
                 assert "SeekLE" in opcodes
                 assert "DecrJumpZero" in opcodes
@@ -329,9 +343,9 @@ def test_probes_do_constant_work_per_key(tmp_path: Path, legacy: bool) -> None:
     layout = CoinIndexLayout(ff_unspent=True, coin_parent=legacy, full_spent=legacy)
     light = CoinWarmKeys([_h("new-coin")], [_h("light-ph")], [_h("light-ph")], [_h("light-parent")], [_h("light-coin")])
     heavy = CoinWarmKeys([_h("new-coin")], [HEAVY_PH], [HEAVY_PH], [HEAVY_PARENT], [heavy_names[HEAVY_ROWS // 2]])
-    light_probes = warm_probes(layout, light)
-    heavy_probes = warm_probes(layout, heavy)
-    assert len(light_probes) == len(heavy_probes) == (5 if legacy else 4)
+    light_probes, _ = warm_probes(layout, light)
+    heavy_probes, _ = warm_probes(layout, heavy)
+    assert len(light_probes) == len(heavy_probes) == (7 if legacy else 6)
     with _sync_connection(path) as conn:
         for (sql, light_params), (heavy_sql, heavy_params) in zip(light_probes, heavy_probes):
             assert sql == heavy_sql
@@ -339,11 +353,269 @@ def test_probes_do_constant_work_per_key(tmp_path: Path, legacy: bool) -> None:
             heavy_steps = _vm_steps(conn, sql, heavy_params)
             # a seek or two either way. Scanning the heavy key would take
             # more than HEAVY_ROWS steps (see the control below)
-            assert light_steps < 100, sql
-            assert heavy_steps < 100, sql
+            if f"OFFSET {_SIBLING_LEAF_OFFSET}" in sql:
+                assert light_steps < 1000, sql
+                assert heavy_steps < 1000, sql
+                assert abs(heavy_steps - light_steps) < 100, sql
+            else:
+                assert light_steps < 100, sql
+                assert heavy_steps < 100, sql
         # control: the step count does expose a scan of the heavy history
         naive = "SELECT count(*) FROM coin_record INDEXED BY coin_puzzle_hash WHERE puzzle_hash IN (?)"
         assert _vm_steps(conn, naive, [HEAVY_PH]) > HEAVY_ROWS
+
+
+def _create_probe_db(path: Path, count: int) -> list[bytes32]:
+    keys = [bytes32(i.to_bytes(32, "big")) for i in range(1, count + 1)]
+    with _sync_connection(path) as conn:
+        conn.executescript(LEGACY_SCHEMA)
+        conn.executemany(
+            "INSERT INTO coin_record VALUES(?, 0, -1, 0, ?, ?, ?, 0)",
+            ((key, key, key, uint64(1000).stream_to_bytes()) for key in keys),
+        )
+        conn.commit()
+    return keys
+
+
+def _sibling_probe_results(conn: sqlite3.Connection, key: bytes32) -> list[list[tuple[int, int]]]:
+    layout = CoinIndexLayout(ff_unspent=False, coin_parent=False, full_spent=False)
+    keys = CoinWarmKeys(
+        addition_ids=[key],
+        addition_puzzle_hashes=[key],
+        ff_puzzle_hashes=[],
+        parent_ids=[],
+        removal_ids=[],
+    )
+    probes, _ = warm_probes(layout, keys)
+    sibling = [probe for probe in probes if "OFFSET" in probe[0]]
+    assert len(sibling) == 2
+    return [conn.execute(sql, params).fetchall() for sql, params in sibling]
+
+
+def test_sibling_leaf_probe_edges(tmp_path: Path) -> None:
+    path = tmp_path / "sibling.sqlite"
+    keys = _create_probe_db(path, 600)
+    with _sync_connection(path) as conn:
+        middle = keys[len(keys) // 2]
+        assert _sibling_probe_results(conn, middle) == [[(1, 1)], [(1, 1)]]
+        assert _sibling_probe_results(conn, bytes32.zeros) == [[(0, 1)], [(0, 1)]]
+        assert _sibling_probe_results(conn, bytes32(b"\xff" * 32)) == [[(1, 0)], [(1, 0)]]
+
+    empty_path = tmp_path / "empty.sqlite"
+    _create_probe_db(empty_path, 0)
+    with _sync_connection(empty_path) as conn:
+        assert _sibling_probe_results(conn, bytes32.zeros) == [[(0, 0)], [(0, 0)]]
+
+    small_path = tmp_path / "small.sqlite"
+    _create_probe_db(small_path, _SIBLING_LEAF_OFFSET - 1)
+    with _sync_connection(small_path) as conn:
+        assert _sibling_probe_results(conn, bytes32.zeros) == [[(0, 0)], [(0, 0)]]
+
+
+SIBLING_ROWS = 30_000
+SIBLING_FIRST_ROWID = 300_000_000
+
+
+def _create_sibling_db(path: Path) -> None:
+    """Random 32-byte keys with 4-byte rowids, vacuumed so leaves are near full"""
+    rng = random.Random(0)
+    with _sync_connection(path) as conn:
+        conn.executescript(LEGACY_SCHEMA)
+        conn.executemany(
+            "INSERT INTO coin_record(rowid, coin_name, confirmed_index, spent_index, coinbase, "
+            "puzzle_hash, coin_parent, amount, timestamp) VALUES (?, ?, 0, -1, 0, ?, ?, ?, 0)",
+            (
+                (
+                    SIBLING_FIRST_ROWID + index,
+                    rng.randbytes(32),
+                    rng.randbytes(32),
+                    rng.randbytes(32),
+                    uint64(1000).stream_to_bytes(),
+                )
+                for index in range(SIBLING_ROWS)
+            ),
+        )
+        conn.commit()
+        # rewrite the file so the main database holds every page and the
+        # indexes are packed
+        conn.execute("VACUUM")
+        conn.commit()
+
+
+def _page_size(path: Path) -> int:
+    with open(path, "rb") as file:
+        header = file.read(100)
+    size = int.from_bytes(header[16:18], "big")
+    return 65536 if size == 1 else size
+
+
+def _varint(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    for index in range(9):
+        byte = data[offset + index]
+        if index == 8:
+            return (value << 8) | byte, offset + 9
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            return value, offset + index + 1
+    raise AssertionError("unterminated varint")
+
+
+def _serial_type_size(serial_type: int) -> int:
+    if serial_type in {0, 8, 9}:
+        return 0
+    if 1 <= serial_type <= 6:
+        return (1, 2, 3, 4, 6, 8)[serial_type - 1]
+    assert serial_type >= 12
+    return (serial_type - 12) // 2 if serial_type % 2 == 0 else (serial_type - 13) // 2
+
+
+def _decode_serial(serial_type: int, raw: bytes) -> bytes | int:
+    if serial_type == 0:
+        return b""
+    if serial_type == 8:
+        return 0
+    if serial_type == 9:
+        return 1
+    if 1 <= serial_type <= 6:
+        return int.from_bytes(raw, "big", signed=True)
+    return raw
+
+
+def _parse_index_leaf_cell(page: bytes, cell_offset: int) -> tuple[bytes, int]:
+    payload_length, offset = _varint(page, cell_offset)
+    payload = page[offset : offset + payload_length]
+    header_length, offset = _varint(payload, 0)
+    serial_types = []
+    while offset < header_length:
+        serial_type, offset = _varint(payload, offset)
+        serial_types.append(serial_type)
+    body = header_length
+    values: list[bytes | int] = []
+    for serial_type in serial_types:
+        size = _serial_type_size(serial_type)
+        values.append(_decode_serial(serial_type, payload[body : body + size]))
+        body += size
+    key = values[0]
+    rowid = values[-1]
+    assert isinstance(key, bytes)
+    assert isinstance(rowid, int)
+    return key, rowid
+
+
+def _read_page(path: Path, page_size: int, page_number: int) -> bytes:
+    with open(path, "rb") as file:
+        file.seek((page_number - 1) * page_size)
+        return file.read(page_size)
+
+
+def _index_leaves(path: Path, page_size: int, root: int) -> list[list[tuple[bytes, int]]]:
+    """Walk an index B-tree in key order and return each leaf's (key, rowid) cells"""
+    leaves: list[list[tuple[bytes, int]]] = []
+
+    def walk(page_number: int) -> None:
+        page = _read_page(path, page_size, page_number)
+        # page 1 carries the 100-byte database header before the B-tree header
+        header = 100 if page_number == 1 else 0
+        page_type = page[header]
+        cell_count = int.from_bytes(page[header + 3 : header + 5], "big")
+        if page_type == 0x0A:  # leaf index page
+            array = header + 8
+            cells = []
+            for cell in range(cell_count):
+                pointer = int.from_bytes(page[array + 2 * cell : array + 2 * cell + 2], "big")
+                cells.append(_parse_index_leaf_cell(page, pointer))
+            leaves.append(cells)
+        elif page_type == 0x02:  # interior index page
+            array = header + 12
+            children = []
+            for cell in range(cell_count):
+                pointer = int.from_bytes(page[array + 2 * cell : array + 2 * cell + 2], "big")
+                children.append(int.from_bytes(page[pointer : pointer + 4], "big"))
+            children.append(int.from_bytes(page[header + 8 : header + 12], "big"))
+            for child in children:
+                walk(child)
+        else:
+            raise AssertionError(f"unexpected B-tree page type {page_type:#x}")
+
+    walk(root)
+    return leaves
+
+
+@pytest.mark.parametrize(("index", "column"), [(_COIN_NAME_INDEX, "coin_name"), (_PUZZLE_HASH_INDEX, "puzzle_hash")])
+def test_sibling_leaf_probes_cross_leaf_boundaries(tmp_path: Path, index: str, column: str) -> None:
+    path = tmp_path / "sibling.sqlite"
+    _create_sibling_db(path)
+
+    layout = CoinIndexLayout(ff_unspent=False, coin_parent=False, full_spent=False)
+    keys = CoinWarmKeys([bytes32.zeros], [bytes32.zeros], [], [], [])
+    probes, _ = warm_probes(layout, keys)
+    (sibling_sql,) = [sql for sql, _ in probes if "OFFSET" in sql and column in sql]
+    offsets = {int(value) for value in re.findall(r"OFFSET (\d+)", sibling_sql)}
+    assert len(offsets) == 1
+    offset = offsets.pop()
+
+    with _sync_connection(path) as conn:
+        root_row = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = ?", (index,)
+        ).fetchone()
+        assert root_row is not None
+        leaves = _index_leaves(path, _page_size(path), root_row[0])
+        assert len(leaves) > 2
+        # probe keys identify exact cells only when the indexed keys are unique
+        index_keys = [key for leaf in leaves for key, _ in leaf]
+        assert len(index_keys) == len(set(index_keys))
+        max_cells = max(len(leaf) for leaf in leaves)
+        # the production offset must be able to skip a full leaf
+        assert _SIBLING_LEAF_OFFSET >= max_cells
+        full_leaves = [
+            leaf_index
+            for leaf_index, leaf in enumerate(leaves)
+            if 0 < leaf_index < len(leaves) - 1 and len(leaf) == max_cells
+        ]
+        assert full_leaves
+        # pick a full leaf near the middle so there are entries on both sides
+        target_index = min(full_leaves, key=lambda leaf_index: abs(leaf_index - len(leaves) // 2))
+        target = leaves[target_index]
+        rowid_to_leaf = {rowid: leaf_index for leaf_index, leaf in enumerate(leaves) for _, rowid in leaf}
+        backward_sql = (
+            f"SELECT rowid FROM coin_record INDEXED BY {index} "
+            f"WHERE {column} <= ? ORDER BY {column} DESC, rowid DESC LIMIT 1 OFFSET {offset}"
+        )
+        forward_sql = (
+            f"SELECT rowid FROM coin_record INDEXED BY {index} "
+            f"WHERE {column} > ? ORDER BY {column} ASC, rowid ASC LIMIT 1 OFFSET {offset}"
+        )
+
+        def scan(sql: str, key: bytes) -> int:
+            row = conn.execute(sql, (key,)).fetchone()
+            assert row is not None and row[0] is not None
+            return int(row[0])
+
+        # stepping back from the first cell crosses into an earlier leaf
+        assert rowid_to_leaf[scan(backward_sql, target[0][0])] < target_index
+        # stepping forward from the last cell crosses into a later leaf
+        assert rowid_to_leaf[scan(forward_sql, target[-1][0])] > target_index
+        # from either end, the scans reach both adjacent leaves, so the offset
+        # must be large enough to skip a full leaf in either direction
+        assert rowid_to_leaf[scan(forward_sql, target[0][0])] > target_index
+        assert rowid_to_leaf[scan(backward_sql, target[-1][0])] < target_index
+
+
+def test_sibling_warming_only_applies_to_coin_name_and_puzzle_hash_additions() -> None:
+    layout = CoinIndexLayout(ff_unspent=True, coin_parent=True, full_spent=True)
+    keys = CoinWarmKeys(
+        addition_ids=[_h("addition-id")],
+        addition_puzzle_hashes=[_h("addition-ph")],
+        ff_puzzle_hashes=[_h("ff-ph")],
+        parent_ids=[_h("parent")],
+        removal_ids=[_h("removal")],
+    )
+    probes, pass1_chunks = warm_probes(layout, keys)
+    assert len(probes) == 7
+    assert pass1_chunks == 5
+    sibling = f"OFFSET {_SIBLING_LEAF_OFFSET}"
+    assert [sibling in sql for sql, _ in probes] == [False] * pass1_chunks + [True, True]
 
 
 @pytest.mark.anyio
@@ -416,7 +688,7 @@ async def test_hint_warms_every_probe(tmp_path: Path, legacy: bool) -> None:
         await _wait_done(job)
         assert job.complete
         assert job.probes == []
-        assert job.chunks_total == len(warm_probes(warmer.layout, keys, 8)) > 10
+        assert job.chunks_total == len(warm_probes(warmer.layout, keys, 8)[0]) > 10
         assert job.names == len(keys.addition_ids) + len(keys.removal_ids)
         assert job.puzzle_hashes == len(keys.addition_puzzle_hashes)
 
@@ -603,6 +875,246 @@ async def test_new_block_logs_prewrite_completeness(tmp_path: Path, caplog: pyte
             assert record.spent_block_index == 1
 
 
+def _record_warm_queries(warmer: CoinStoreWarmer, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[bytes32]]]:
+    executed: list[tuple[str, list[bytes32]]] = []
+    for connection in warmer._connections:
+        original = connection.execute_fetchall
+
+        async def record(
+            sql: str,
+            params: list[bytes32],
+            _original: Callable[[str, list[bytes32]], Awaitable[object]] = original,
+        ) -> object:
+            executed.append((sql, list(params)))
+            return await _original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", record)
+    return executed
+
+
+def _belongs(params: list[bytes32], keys: CoinWarmKeys) -> bool:
+    pool = {
+        *keys.addition_ids,
+        *keys.addition_puzzle_hashes,
+        *keys.ff_puzzle_hashes,
+        *keys.parent_ids,
+        *keys.removal_ids,
+    }
+    return len(params) > 0 and all(param in pool for param in params)
+
+
+def _unique_spend_conds(seed: str, spends: int = 3, outputs: int = 10) -> SpendBundleConditions:
+    """Spends with keys unique to this seed, so jobs can be told apart by params"""
+    return _make_conds(
+        [
+            (
+                _h(f"{seed}-spend", s),
+                _h(f"{seed}-spend-ph", s),
+                1000,
+                [(_h(f"{seed}-out", s * outputs + o), 1) for o in range(outputs)],
+            )
+            for s in range(spends)
+        ]
+    )
+
+
+@pytest.mark.anyio
+async def test_pass_one_probes_run_before_sibling_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _warm_store(tmp_path) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        executed = _record_warm_queries(warmer, monkeypatch)
+        _hint(coin_store, _dust_conds("order", spends=3, outputs=20), "order")
+        job = _job(warmer, _key("order"))
+        await _wait_done(job)
+        assert job.complete
+        pass1 = [index for index, (sql, _) in enumerate(executed) if "OFFSET" not in sql]
+        sibling = [index for index, (sql, _) in enumerate(executed) if "OFFSET" in sql]
+        assert sibling
+        assert max(pass1) < min(sibling)
+
+
+@pytest.mark.anyio
+async def test_new_block_during_pass_one_drops_sibling_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    heavy = [_h("heavy-coin", i) for i in range(30)]
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        conds = _spend_conds(heavy[10:14])
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        executed: list[tuple[str, list[bytes32]]] = []
+        pass1_started = 0
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(sql: str, params: list[bytes32]) -> object:
+            nonlocal pass1_started
+            executed.append((sql, list(params)))
+            if "OFFSET" not in sql:
+                pass1_started += 1
+                if pass1_started == 2:
+                    blocked.set()
+                    await release.wait()
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", gated)
+        _hint(coin_store, conds, "drop-pass1")
+        job = _job(warmer, _key("drop-pass1"))
+        await asyncio.wait_for(blocked.wait(), timeout=10)
+        assert 0 < job.chunks_done < job.pass1_chunks
+
+        warmer.note_new_block(uint32(1), CoinWarmKeys.from_conds(conds).removal_ids)
+        release.set()
+        await _wait_done(job)
+
+        assert job.complete
+        assert job.chunks_total == job.chunks_done == job.pass1_chunks
+        assert not any("OFFSET" in sql for sql, _ in executed)
+
+
+@pytest.mark.anyio
+async def test_new_block_during_pass_two_drops_unstarted_sibling_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy = [_h("heavy-coin", i) for i in range(30)]
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        conds = _spend_conds(heavy[10:14])
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        executed: list[tuple[str, list[bytes32]]] = []
+        sibling_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(sql: str, params: list[bytes32]) -> object:
+            executed.append((sql, list(params)))
+            if "OFFSET" in sql:
+                sibling_started.set()
+                await release.wait()
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", gated)
+        _hint(coin_store, conds, "drop-pass2")
+        job = _job(warmer, _key("drop-pass2"))
+        await asyncio.wait_for(sibling_started.wait(), timeout=10)
+        assert job.chunks_done == job.pass1_chunks
+        total_siblings = len(job.probes) - job.pass1_chunks
+        assert total_siblings > 1
+
+        warmer.note_new_block(uint32(1), CoinWarmKeys.from_conds(conds).removal_ids)
+        release.set()
+        await _wait_done(job)
+
+        assert job.complete
+        assert len([sql for sql, _ in executed if "OFFSET" in sql]) == 1 < total_siblings
+        assert job.chunks_total == job.chunks_done == job.pass1_chunks + 1
+
+
+@pytest.mark.anyio
+async def test_note_new_block_trims_sibling_probes_of_every_matching_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        # two different hint keys warm the same spent coins
+        conds = _unique_spend_conds("shared")
+        removals = CoinWarmKeys.from_conds(conds).removal_ids
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(sql: str, params: list[bytes32]) -> object:
+            started.set()
+            await release.wait()
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", gated)
+        _hint(coin_store, conds, "shared-a")
+        _hint(coin_store, conds, "shared-b")
+        first = _job(warmer, _key("shared-a"))
+        second = _job(warmer, _key("shared-b"))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert first.chunks_total > first.pass1_chunks
+        assert second.chunks_total > second.pass1_chunks
+
+        warmer.note_new_block(uint32(1), removals)
+        release.set()
+        await _wait_done(first)
+        await _wait_done(second)
+
+        assert first.complete and second.complete
+        assert first.chunks_total == first.pass1_chunks
+        assert second.chunks_total == second.pass1_chunks
+
+
+@pytest.mark.anyio
+async def test_newer_pass_one_probes_run_before_older_sibling_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        older_conds = _unique_spend_conds("older")
+        newer_conds = _unique_spend_conds("newer")
+        older_keys = CoinWarmKeys.from_conds(older_conds)
+        newer_keys = CoinWarmKeys.from_conds(newer_conds)
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        executed: list[tuple[str, list[bytes32]]] = []
+        sibling_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(sql: str, params: list[bytes32]) -> object:
+            executed.append((sql, list(params)))
+            if "OFFSET" in sql and _belongs(params, older_keys):
+                sibling_started.set()
+                await release.wait()
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", gated)
+        _hint(coin_store, older_conds, "older")
+        older = _job(warmer, _key("older"))
+        await asyncio.wait_for(sibling_started.wait(), timeout=10)
+        assert older.chunks_done == older.pass1_chunks
+        gated_index = max(
+            index for index, (sql, params) in enumerate(executed) if "OFFSET" in sql and _belongs(params, older_keys)
+        )
+
+        _hint(coin_store, newer_conds, "newer")
+        newer = _job(warmer, _key("newer"))
+        release.set()
+        await _wait_done(older)
+        await _wait_done(newer)
+
+        assert older.complete and newer.complete
+        newer_pass1 = [
+            index
+            for index, (sql, params) in enumerate(executed)
+            if "OFFSET" not in sql and _belongs(params, newer_keys)
+        ]
+        older_pass2_after = [
+            index
+            for index, (sql, params) in enumerate(executed)
+            if index > gated_index and "OFFSET" in sql and _belongs(params, older_keys)
+        ]
+        assert newer_pass1 and older_pass2_after
+        assert max(newer_pass1) < min(older_pass2_after)
+
+
+@pytest.mark.anyio
+async def test_all_exact_probes_run_before_any_sibling_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        executed = _record_warm_queries(warmer, monkeypatch)
+        seeds = [f"order{i}" for i in range(warmer.max_running + 1)]
+        for seed in seeds:
+            _hint(coin_store, _unique_spend_conds(seed), seed)
+        for job in [_job(warmer, _key(seed)) for seed in seeds]:
+            await _wait_done(job)
+        sibling = ["OFFSET" in sql for sql, _ in executed]
+        assert True in sibling
+        assert sibling == sorted(sibling)
+
+
 @pytest.mark.anyio
 async def test_only_newest_three_warms_are_served(tmp_path: Path) -> None:
     async with _warm_store(tmp_path) as (coin_store, warmer):
@@ -713,7 +1225,7 @@ async def test_spends_without_probes_finish_immediately(
 ) -> None:
     async with _warm_store(tmp_path) as (coin_store, warmer):
         # every spend has a removal probe, so no real layout yields zero probes
-        monkeypatch.setattr(coin_store_warmer, "warm_probes", lambda *args: [])
+        monkeypatch.setattr(coin_store_warmer, "warm_probes", lambda *args: ([], 0))
         with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
             _hint(coin_store, _dust_conds("no-probes", spends=1, outputs=2), "no-probes")
         job = _job(warmer, _key("no-probes"))
@@ -943,7 +1455,7 @@ async def test_managed_opens_and_logs_to_log_path(tmp_path: Path) -> None:
                 await _wait_done(_job(warmer, _key("logged")))
     log_text = log_path.read_text(encoding="utf-8")
     assert "warm-0" in log_text
-    assert "SELECT count(*) FROM coin_record" in log_text
+    assert "SELECT count((SELECT rowid FROM coin_record" in log_text
 
 
 @pytest.mark.anyio
@@ -966,7 +1478,7 @@ async def test_sqlite_node_stores_logs_warm_queries(tmp_path: Path) -> None:
         assert job.complete
     log_text = (tmp_path / "log" / "sql.log").read_text(encoding="utf-8")
     assert "warm-0" in log_text
-    assert "SELECT count(*) FROM coin_record" in log_text
+    assert "SELECT count((SELECT rowid FROM coin_record" in log_text
 
 
 @pytest.mark.anyio
@@ -1040,22 +1552,36 @@ async def test_expired_recent_warm_is_pruned_out_of_order(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
-async def test_close_waits_for_workers_when_cancelled(tmp_path: Path) -> None:
+async def test_close_waits_for_workers_when_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "blockchain.sqlite"
     _create_heavy_db(db_path, legacy=False)
     async with _file_db(tmp_path) as db_wrapper:
         async with CoinStoreWarmer.managed(db_path, 2, _layout()) as warmer:
             async with CoinStore.managed(db_wrapper, warmer=warmer) as coin_store:
                 warmer.chunk_size = 1
-                await _set_warm_delay(warmer, 0.05)
+                started = asyncio.Event()
+                release = asyncio.Event()
+                for connection in warmer._connections:
+                    original = connection.execute_fetchall
+
+                    async def hold(
+                        sql: str,
+                        params: list[bytes32],
+                        _original: Callable[[str, list[bytes32]], Awaitable[object]] = original,
+                    ) -> object:
+                        started.set()
+                        await release.wait()
+                        return await _original(sql, params)
+
+                    monkeypatch.setattr(connection, "execute_fetchall", hold)
                 _hint(coin_store, _dust_conds("closing", spends=2, outputs=10), "closing")
-                job = _job(warmer, _key("closing"))
-                await time_out_assert(10, lambda: job.chunks_done > 0)
+                await asyncio.wait_for(started.wait(), timeout=10)
                 workers = list(warmer._workers)
 
                 close_task = create_referenced_task(warmer.close())
                 await time_out_assert(10, lambda: warmer._closed)
                 close_task.cancel()
+                release.set()
                 with pytest.raises(asyncio.CancelledError):
                     await close_task
 

@@ -8,10 +8,18 @@ writer stalls on one random read at a time. The warmer reads the same leaf
 pages first, spread over its own pool of read-only connections, so the reads
 run at a high queue depth and the writer finds them in the OS page cache.
 
-Every probe does a constant amount of work per key, no matter how many rows
-share a puzzle hash: it seeks to the exact entry (or insertion point) that
-`new_block()` will touch and reads nothing else. Probes return a single
-aggregate row, so the sqlite thread doesn't take the GIL per row.
+Every pass-1 probe does a constant amount of work per key, no matter how many
+rows share a puzzle hash: it seeks to the exact entry (or insertion point) that
+`new_block()` will touch and reads nothing else. A second pass then reads the
+adjacent sibling leaves of the addition `coin_name` and `puzzle_hash` insertion
+points, which SQLite's 3-way leaf balancing can read when the target leaf is
+full. Probes return a single aggregate row, so the sqlite thread doesn't take
+the GIL per row.
+
+Probes run in two passes: the exact-leaf probes of every scheduled warm run
+before any sibling probes. When a block reaches `new_block()`, the unstarted
+sibling probes of its matching warm(s) are dropped so they do not compete with
+the writer; sibling probes already running are allowed to finish.
 
 Warming is only a cache hint, started by `CoinStore.hint_new_block()`. It
 never writes and never affects validation. Stopping a warm (`close()`) stops
@@ -58,10 +66,15 @@ from chia.util.task_referencer import create_referenced_task
 
 log = logging.getLogger(__name__)
 
-# Keys per probe query. A cold key costs about one random read, so a chunk
-# takes tens of milliseconds. This bounds how long a probe holds a WAL read
-# mark and how long a stop takes to take effect.
+# Keys per pass-1 probe query. A cold key costs about one random read, so a
+# chunk takes tens of milliseconds. This bounds how long a probe holds a WAL
+# read mark and how long a stop takes to take effect. Sibling probes touch
+# several leaves per key, so they use a smaller chunk (see below).
 WARM_CHUNK_SIZE = 64
+# Sibling probes touch about 3-4 leaves per key (about 5 on half-full leaves)
+# instead of about 1, so their chunks are a quarter the size. That keeps the
+# WAL read-mark hold time and close() latency similar to a pass-1 chunk.
+SIBLING_WARM_CHUNK_DIVISOR = 4
 # Recent warms are kept by hint key so duplicate unfinished blocks, and the
 # full block that follows them, reuse the warm instead of repeating it.
 RECENT_WARMS_TTL = 120.0
@@ -73,6 +86,15 @@ MAX_RUNNING_WARMS = 3
 # Block warms with at least this many keys (dust-storm sized) are logged at
 # INFO, the rest at DEBUG, so syncing doesn't log a line per block.
 LOG_INFO_MIN_KEYS = 1000
+# A 4 KiB SQLite page (4088 usable bytes) holds at most 104 index cells for a
+# 32-byte key with 1-byte rowids. With the 4-byte rowids usual on a large
+# database it holds at most 97. Inserting into a full leaf triggers SQLite's
+# 3-way B-tree balancing (balance_nonroot, NB=3), which reads cold adjacent
+# sibling leaves on the writer thread. Stepping this many entries in each
+# direction usually reaches both adjacent leaves, but it is a heuristic: when
+# the target leaf is the first or last child of its parent, balancing may read
+# two leaves on one side. Each sibling probe touches about 3-4 leaves per key.
+_SIBLING_LEAF_OFFSET = 104
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,6 +159,21 @@ def _coin_name_probe(count: int) -> str:
 
 
 @functools.cache
+def _sibling_leaf_probe(index: str, column: str, count: int) -> str:
+    # A new entry at the edge of a full leaf can trigger a 3-way rebalance that
+    # reads the adjacent sibling leaf. Probe both directions (<= DESC and > ASC)
+    # with covering-index range scans; OFFSET keeps the work constant per key
+    # regardless of how many rows share the key.
+    return (
+        f"WITH k(v) AS (VALUES {','.join(['(?)'] * count)}) "
+        f"SELECT count((SELECT rowid FROM coin_record INDEXED BY {index} "
+        f"WHERE {column} <= k.v ORDER BY {column} DESC, rowid DESC LIMIT 1 OFFSET {_SIBLING_LEAF_OFFSET})), "
+        f"count((SELECT rowid FROM coin_record INDEXED BY {index} "
+        f"WHERE {column} > k.v ORDER BY {column} ASC, rowid ASC LIMIT 1 OFFSET {_SIBLING_LEAF_OFFSET})) FROM k"
+    )
+
+
+@functools.cache
 def _last_entry_probe(index: str, column: str, count: int, *, ff_unspent: bool = False) -> str:
     # A new row gets the largest rowid, so its (column, rowid) index entry
     # goes right after the last existing entry for that key. "ORDER BY rowid
@@ -175,29 +212,54 @@ def _removal_probe(layout: CoinIndexLayout, count: int) -> str:
     )
 
 
-def warm_probes(layout: CoinIndexLayout, keys: CoinWarmKeys, chunk_size: int = WARM_CHUNK_SIZE) -> list[_Probe]:
+def warm_probes(
+    layout: CoinIndexLayout, keys: CoinWarmKeys, chunk_size: int = WARM_CHUNK_SIZE
+) -> tuple[list[_Probe], int]:
     """
     The probe queries that read every page `new_block()` will touch for
-    `keys`, in chunks of at most `chunk_size` sorted keys
+    `keys`, in chunks of at most `chunk_size` sorted keys. Returns the probes,
+    pass 1 (the exact-leaf probes) first and pass 2 (the sibling-leaf probes)
+    last, and the number of pass-1 chunks.
     """
-    probes: list[_Probe] = []
+    pass1: list[_Probe] = []
+    pass2: list[_Probe] = []
+    sibling_chunk_size = max(1, chunk_size // SIBLING_WARM_CHUNK_DIVISOR)
 
-    def add(make_sql: Callable[[int], str], values: list[bytes32]) -> None:
-        for start in range(0, len(values), chunk_size):
-            chunk = values[start : start + chunk_size]
+    def add(
+        probes: list[_Probe], make_sql: Callable[[int], str], values: list[bytes32], size: int = chunk_size
+    ) -> None:
+        for start in range(0, len(values), size):
+            chunk = values[start : start + size]
             probes.append((make_sql(len(chunk)), chunk))
 
-    add(_coin_name_probe, keys.addition_ids)
-    add(functools.partial(_last_entry_probe, _PUZZLE_HASH_INDEX, "puzzle_hash"), keys.addition_puzzle_hashes)
+    add(pass1, _coin_name_probe, keys.addition_ids)
+    add(pass1, functools.partial(_last_entry_probe, _PUZZLE_HASH_INDEX, "puzzle_hash"), keys.addition_puzzle_hashes)
+    # Sibling warming is limited to the two indexes every addition writes. The
+    # ff unspent index only receives the few additions stored with spent_index
+    # = -1, and the legacy coin_parent_index only exists on old databases, so
+    # each keeps a single-leaf probe.
     if layout.ff_unspent:
         add(
+            pass1,
             functools.partial(_last_entry_probe, _FF_UNSPENT_INDEX, "puzzle_hash", ff_unspent=True),
             keys.ff_puzzle_hashes,
         )
     if layout.coin_parent:
-        add(functools.partial(_last_entry_probe, _PARENT_INDEX, "coin_parent"), keys.parent_ids)
-    add(functools.partial(_removal_probe, layout), keys.removal_ids)
-    return probes
+        add(pass1, functools.partial(_last_entry_probe, _PARENT_INDEX, "coin_parent"), keys.parent_ids)
+    add(pass1, functools.partial(_removal_probe, layout), keys.removal_ids)
+    add(
+        pass2,
+        functools.partial(_sibling_leaf_probe, _COIN_NAME_INDEX, "coin_name"),
+        keys.addition_ids,
+        sibling_chunk_size,
+    )
+    add(
+        pass2,
+        functools.partial(_sibling_leaf_probe, _PUZZLE_HASH_INDEX, "puzzle_hash"),
+        keys.addition_puzzle_hashes,
+        sibling_chunk_size,
+    )
+    return pass1 + pass2, len(pass1)
 
 
 _WARM_CACHE_SIZE_KIB = 512
@@ -209,6 +271,8 @@ class _WarmJob:
     # the block's spent coin ids. new_block() finds the block's warm by them
     removal_ids: frozenset[bytes32]
     probes: list[_Probe]
+    # probes[:pass1_chunks] are the exact-leaf probes; the rest are sibling probes
+    pass1_chunks: int = 0
     next_probe: int = 0
     started: float = dataclasses.field(default_factory=time.monotonic)
     finished: float | None = None
@@ -318,16 +382,17 @@ class CoinStoreWarmer:
         self._prune(now)
         if key in self._recent:
             job = self._recent[key]
-            if not job.done and job.next_probe < job.chunks_total:
+            if not job.done and job.next_probe < len(job.probes):
                 self._recent.move_to_end(key)
                 self._work_event.set()
             return
         keys = CoinWarmKeys.from_conds(conds)
-        probes = warm_probes(self.layout, keys, self.chunk_size)
+        probes, pass1_chunks = warm_probes(self.layout, keys, self.chunk_size)
         job = _WarmJob(
             key=key,
             removal_ids=frozenset(keys.removal_ids),
             probes=probes,
+            pass1_chunks=pass1_chunks,
             started=now,
             names=len(keys.addition_ids) + len(keys.removal_ids),
             puzzle_hashes=len(keys.addition_puzzle_hashes),
@@ -343,7 +408,11 @@ class CoinStoreWarmer:
         self._work_event.set()
 
     def note_new_block(self, height: uint32, removals: list[bytes32]) -> None:
-        """Record whether the block being written had a warm that had already finished"""
+        """
+        Record whether the block being written had a warm that had already
+        finished. Drops the matching warm's sibling probes that have not
+        started yet, and finishes the warm if nothing else is left.
+        """
         now = time.monotonic()
         self._prune(now)
         removed = frozenset(removals)
@@ -366,6 +435,23 @@ class CoinStoreWarmer:
             job.chunks_done if job is not None else 0,
             job.chunks_total if job is not None else 0,
         )
+        if job is None:
+            return
+        # The writer is about to touch this block, so the speculative sibling
+        # reads of every matching warm must not compete with it. next_probe is
+        # incremented before the query is awaited, so probes at or after it
+        # have not started.
+        for candidate in self._recent.values():
+            if candidate.removal_ids != removed or candidate.failed:
+                continue
+            keep = max(candidate.next_probe, candidate.pass1_chunks)
+            if keep < len(candidate.probes):
+                del candidate.probes[keep:]
+                candidate.chunks_total = len(candidate.probes)
+            if candidate.finished is None and candidate.chunks_done == candidate.chunks_total:
+                candidate.finished = now
+                candidate.probes = []
+                self._log_finished(candidate)
 
     async def close(self) -> None:
         """Stop all warms and wait for their in-flight chunks to finish. Later hints are ignored"""
@@ -394,11 +480,12 @@ class CoinStoreWarmer:
     def _next_job(self) -> _WarmJob | None:
         if self.max_running < 1 or len(self._recent) == 0:
             return None
-        unfinished = [job for job in self._recent.values() if job.next_probe < job.chunks_total]
-        newest = unfinished[-self.max_running :]
-        if len(newest) == 0:
-            return None
-        return newest[-1]
+        unfinished = [job for job in self._recent.values() if job.next_probe < len(job.probes)]
+        exact = [job for job in unfinished if job.next_probe < job.pass1_chunks]
+        newest = (exact or unfinished)[-self.max_running :]
+        # Every scheduled job's exact-leaf probes run before any job's sibling
+        # probes, newest first.
+        return newest[-1] if len(newest) > 0 else None
 
     def _log_finished(self, job: _WarmJob) -> None:
         large = job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
