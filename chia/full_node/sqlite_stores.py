@@ -10,6 +10,7 @@ from typing import Any, TextIO
 from chia.consensus.block_height_map import BlockHeightMap
 from chia.full_node.block_store import BlockStore
 from chia.full_node.coin_store import CoinStore
+from chia.full_node.coin_store_warmer import CoinStoreWarmer
 from chia.full_node.hint_store import HintStore
 from chia.full_node.store_protocols import NodeStores, OpenNodeStores
 from chia.util.db_synchronous import db_synchronous_on
@@ -20,6 +21,17 @@ from chia.util.path import path_from_root
 log = logging.getLogger(__name__)
 
 
+def _is_plain_database_file(db_path: str) -> bool:
+    """False for in-memory and URI databases, which have no file to read ahead"""
+    return db_path not in {"", ":memory:"} and not db_path.startswith("file:")
+
+
+async def _journal_mode_is_wal(db_path: Path) -> bool:
+    async with manage_connection(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, name="journal_mode") as connection:
+        row = await (await connection.execute("PRAGMA journal_mode")).fetchone()
+    return row is not None and str(row[0]).lower() == "wal"
+
+
 def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStores:
     """
     The SQLite stores for a full node with this (full_node section) config.
@@ -27,6 +39,7 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
     coin writes in Blockchain.add_block commit in one transaction.
     """
     db_path_replaced: str = config["database_path"].replace("CHALLENGE", config["selected_network"])
+    plain_database_file = _is_plain_database_file(db_path_replaced)
     db_path = path_from_root(root_path, db_path_replaced)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -74,14 +87,34 @@ def sqlite_node_stores(config: dict[str, Any], root_path: Path) -> OpenNodeStore
                                 pass
 
             block_store = await BlockStore.create(db_wrapper)
-            coin_store = await CoinStore.create(db_wrapper, block_store=block_store)
-            hint_store = await HintStore.create(coin_store)
-            height_map = await BlockHeightMap.create(db_path.parent, db_wrapper, config.get("selected_network"))
-            yield NodeStores(
-                block_store=block_store,
-                coin_store=coin_store,
-                hint_store=hint_store,
-                height_map=height_map,
-            )
+            layout = await CoinStore.ensure_schema(db_wrapper)
+            # the coin store is closed before the warmer's connections and the
+            # db_wrapper, so its warms drain before those connections close
+            async with contextlib.AsyncExitStack() as store_stack:
+                warmer: CoinStoreWarmer | None = None
+                warm_readers = config.get("db_warm_readers", 12)
+                if warm_readers > 0 and plain_database_file:
+                    try:
+                        if await _journal_mode_is_wal(db_path):
+                            # The warmer opens its own append handle on log/sql.log
+                            # alongside DBWrapper2's, so lines from the two may
+                            # interleave (fine for a debug log).
+                            warmer = await store_stack.enter_async_context(
+                                CoinStoreWarmer.managed(db_path, warm_readers, layout, log_path=sql_log_path)
+                            )
+                    except (sqlite3.Error, OSError) as error:
+                        log.warning("coin store warming disabled, continuing without it: %s", error)
+                        warmer = None
+                async with CoinStore.managed(
+                    db_wrapper, block_store=block_store, warmer=warmer, layout=layout
+                ) as coin_store:
+                    hint_store = await HintStore.create(coin_store)
+                    height_map = await BlockHeightMap.create(db_path.parent, db_wrapper, config.get("selected_network"))
+                    yield NodeStores(
+                        block_store=block_store,
+                        coin_store=coin_store,
+                        hint_store=hint_store,
+                        height_map=height_map,
+                    )
 
     return open_stores
