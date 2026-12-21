@@ -333,11 +333,13 @@ class DBWrapper2:
                 yield self
             finally:
                 with anyio.CancelScope(shield=True):
-                    if self._wal_checkpointer is not None:
-                        await self._wal_checkpointer.close()
-                    while self._num_read_connections > 0:
-                        await self._read_connections.get()
-                        self._num_read_connections -= 1
+                    try:
+                        if self._wal_checkpointer is not None:
+                            await self._wal_checkpointer.close()
+                    finally:
+                        while self._num_read_connections > 0:
+                            await self._read_connections.get()
+                            self._num_read_connections -= 1
 
     async def _start_wal_checkpointer(
         self,
@@ -363,7 +365,6 @@ class DBWrapper2:
             )
             return
         self._wal_checkpointer = WalCheckpointer(connection)
-        stack.push_async_callback(self._wal_checkpointer.close)
 
     @classmethod
     async def create(

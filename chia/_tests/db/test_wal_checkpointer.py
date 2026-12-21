@@ -508,6 +508,138 @@ async def test_wal_checkpointer_close_cancellation_stops_task(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
+async def test_wal_checkpointer_close_cancellation_inside_cancel_scope(tmp_path: Path) -> None:
+    db_path = tmp_path / "close-cancel-scope.sqlite"
+    connection = await aiosqlite.connect(db_path)
+    await (await connection.execute("PRAGMA journal_mode=WAL")).close()
+    checkpointer = WalCheckpointer(connection, periodic_interval=60.0)
+    paused = _PausedConnection(connection)
+    checkpointer._connection = cast(aiosqlite.Connection, paused)
+
+    async def release_checkpoint() -> None:
+        await asyncio.sleep(0.05)
+        paused.checkpoint_release.set()
+
+    releaser = create_referenced_task(release_checkpoint())
+    try:
+        checkpointer.notify_commit()
+        await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await checkpointer.close()
+        assert scope.cancelled_caught
+        assert checkpointer._task.done()
+        assert checkpointer._closed
+    finally:
+        paused.checkpoint_release.set()
+        await releaser
+        await connection.close()
+        if not checkpointer._closed:
+            await checkpointer.close()
+
+
+@pytest.mark.anyio
+async def test_managed_raw_cancel_during_shutdown_drains_reader(tmp_path: Path) -> None:
+    db_path = tmp_path / "managed-raw-cancel-reader.sqlite"
+    wrapper: DBWrapper2 | None = None
+    checkpointer: WalCheckpointer | None = None
+    paused: _PausedConnection | None = None
+    checkpoint_connection: aiosqlite.Connection | None = None
+    reader_connection: aiosqlite.Connection | None = None
+    writer_connection: aiosqlite.Connection | None = None
+    ready = asyncio.Event()
+    allow_exit = asyncio.Event()
+    release_reader = asyncio.Event()
+    reader_acquired = asyncio.Event()
+
+    async def use_db() -> None:
+        nonlocal wrapper, checkpointer, paused, checkpoint_connection, reader_connection, writer_connection
+        async with DBWrapper2.managed(db_path, reader_count=1, wal_background_checkpoint=True) as db_wrapper:
+            wrapper = db_wrapper
+            checkpointer = db_wrapper._wal_checkpointer
+            assert checkpointer is not None
+            checkpoint_connection = checkpointer._connection
+            writer_connection = db_wrapper._write_connection
+            paused = _PausedConnection(checkpoint_connection)
+            checkpointer._connection = cast(aiosqlite.Connection, paused)
+            await _insert_payload(db_wrapper, 4, create_table=True)
+            ready.set()
+            await allow_exit.wait()
+
+    async def hold_reader() -> None:
+        nonlocal reader_connection
+        assert wrapper is not None
+        async with wrapper.reader_no_transaction() as reader:
+            reader_connection = reader
+            reader_acquired.set()
+            await release_reader.wait()
+
+    managed_task = create_referenced_task(use_db())
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        assert wrapper is not None
+        assert checkpointer is not None
+        assert paused is not None
+        reader_task = create_referenced_task(hold_reader())
+        try:
+            await asyncio.wait_for(reader_acquired.wait(), timeout=5)
+            assert reader_connection is not None
+            checkpointer.notify_commit()
+            await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
+            allow_exit.set()
+            await time_out_assert(5, lambda: checkpointer._closed)
+            managed_task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            paused.checkpoint_release.set()
+            await asyncio.wait({managed_task}, timeout=0.2)
+            assert not managed_task.done(), "managed task finished before the reader was drained"
+            async with reader_connection.execute("SELECT 1") as cursor:
+                assert await cursor.fetchone() == (1,)
+        finally:
+            release_reader.set()
+            await reader_task
+        with pytest.raises(asyncio.CancelledError):
+            await managed_task
+        assert checkpointer._task.done()
+        assert checkpoint_connection is not None
+        assert reader_connection is not None
+        assert writer_connection is not None
+        await _assert_connection_closed(checkpoint_connection)
+        await _assert_connection_closed(reader_connection)
+        await _assert_connection_closed(writer_connection)
+    finally:
+        allow_exit.set()
+        release_reader.set()
+        if paused is not None:
+            paused.checkpoint_release.set()
+        if not managed_task.done():
+            managed_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await managed_task
+
+
+@pytest.mark.anyio
+async def test_repeated_checkpoint_failures_rate_limit_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "failure-rate-limit.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        flaky = _FlakyConnection(checkpointer._connection, failures=5)
+        checkpointer._connection = cast(aiosqlite.Connection, flaky)
+        checkpointer._periodic_interval = 0.01
+        with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
+            await _insert_payload(db_wrapper, 64, create_table=True)
+            await time_out_assert(5, lambda: flaky.checkpoint_attempts >= 5)
+            assert flaky.checkpoint_attempts >= 5
+            assert caplog.text.count("background WAL checkpoint failed") == 1
+            assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
 async def test_in_memory_disables_background_checkpoint() -> None:
     assert is_plain_database_file(Path("db.sqlite"))
     assert not is_plain_database_file(":memory:")

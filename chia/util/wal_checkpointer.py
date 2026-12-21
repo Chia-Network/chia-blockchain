@@ -34,6 +34,7 @@ class WalCheckpointer:
         self._commit_event = asyncio.Event()
         self._closed = False
         self._last_warn_monotonic: float | None = None
+        self._last_failure_warn_monotonic: float | None = None
         self._task: asyncio.Task[None] = create_referenced_task(self._run(), name="wal-checkpointer")
 
     def notify_commit(self) -> None:
@@ -53,7 +54,13 @@ class WalCheckpointer:
                 if row is None:
                     raise sqlite3.OperationalError("PRAGMA wal_checkpoint(PASSIVE) returned no row")
             except Exception as error:
-                log.warning("background WAL checkpoint failed: %s", error, exc_info=True)
+                now = time.monotonic()
+                if (
+                    self._last_failure_warn_monotonic is None
+                    or now - self._last_failure_warn_monotonic >= self._warn_interval
+                ):
+                    self._last_failure_warn_monotonic = now
+                    log.warning("background WAL checkpoint failed: %s", error, exc_info=True)
                 continue
 
             busy = int(row[0])
