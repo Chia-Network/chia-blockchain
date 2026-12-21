@@ -1010,6 +1010,44 @@ async def test_new_block_during_pass_two_drops_unstarted_sibling_probes(
 
 
 @pytest.mark.anyio
+async def test_note_new_block_trims_sibling_probes_of_every_matching_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        # two different hint keys warm the same spent coins
+        conds = _unique_spend_conds("shared")
+        removals = CoinWarmKeys.from_conds(conds).removal_ids
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(sql: str, params: list[bytes32]) -> object:
+            started.set()
+            await release.wait()
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", gated)
+        _hint(coin_store, conds, "shared-a")
+        _hint(coin_store, conds, "shared-b")
+        first = _job(warmer, _key("shared-a"))
+        second = _job(warmer, _key("shared-b"))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert first.chunks_total > first.pass1_chunks
+        assert second.chunks_total > second.pass1_chunks
+
+        warmer.note_new_block(uint32(1), removals)
+        release.set()
+        await _wait_done(first)
+        await _wait_done(second)
+
+        assert first.complete and second.complete
+        assert first.chunks_total == first.pass1_chunks
+        assert second.chunks_total == second.pass1_chunks
+
+
+@pytest.mark.anyio
 async def test_newer_pass_one_probes_run_before_older_sibling_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1059,7 +1097,22 @@ async def test_newer_pass_one_probes_run_before_older_sibling_probes(
             if index > gated_index and "OFFSET" in sql and _belongs(params, older_keys)
         ]
         assert newer_pass1 and older_pass2_after
-        assert min(newer_pass1) < min(older_pass2_after)
+        assert max(newer_pass1) < min(older_pass2_after)
+
+
+@pytest.mark.anyio
+async def test_all_exact_probes_run_before_any_sibling_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        warmer.chunk_size = 1
+        executed = _record_warm_queries(warmer, monkeypatch)
+        seeds = [f"order{i}" for i in range(warmer.max_running + 1)]
+        for seed in seeds:
+            _hint(coin_store, _unique_spend_conds(seed), seed)
+        for job in [_job(warmer, _key(seed)) for seed in seeds]:
+            await _wait_done(job)
+        sibling = ["OFFSET" in sql for sql, _ in executed]
+        assert True in sibling
+        assert sibling == sorted(sibling)
 
 
 @pytest.mark.anyio

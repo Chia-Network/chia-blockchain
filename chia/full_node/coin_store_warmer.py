@@ -16,9 +16,10 @@ points, which SQLite's 3-way leaf balancing can read when the target leaf is
 full. Probes return a single aggregate row, so the sqlite thread doesn't take
 the GIL per row.
 
-Probes run in two passes. Sibling probes that have not started when their block
-reaches `new_block()` are dropped, so speculative sibling reads never delay the
-exact-leaf reads or compete with the writer.
+Probes run in two passes: the exact-leaf probes of every scheduled warm run
+before any sibling probes. When a block reaches `new_block()`, the unstarted
+sibling probes of its matching warm(s) are dropped so they do not compete with
+the writer; sibling probes already running are allowed to finish.
 
 Warming is only a cache hint, started by `CoinStore.hint_new_block()`. It
 never writes and never affects validation. Stopping a warm (`close()`) stops
@@ -407,7 +408,11 @@ class CoinStoreWarmer:
         self._work_event.set()
 
     def note_new_block(self, height: uint32, removals: list[bytes32]) -> None:
-        """Record whether the block being written had a warm that had already finished"""
+        """
+        Record whether the block being written had a warm that had already
+        finished. Drops the matching warm's sibling probes that have not
+        started yet, and finishes the warm if nothing else is left.
+        """
         now = time.monotonic()
         self._prune(now)
         removed = frozenset(removals)
@@ -430,19 +435,23 @@ class CoinStoreWarmer:
             job.chunks_done if job is not None else 0,
             job.chunks_total if job is not None else 0,
         )
-        if job is None or job.failed:
+        if job is None:
             return
-        # The writer is about to touch this block, so its speculative sibling
-        # reads must not compete with it. next_probe is incremented before the
-        # query is awaited, so probes at or after it have not started.
-        keep = max(job.next_probe, job.pass1_chunks)
-        if keep < len(job.probes):
-            del job.probes[keep:]
-            job.chunks_total = len(job.probes)
-        if job.finished is None and job.chunks_done == job.chunks_total:
-            job.finished = now
-            job.probes = []
-            self._log_finished(job)
+        # The writer is about to touch this block, so the speculative sibling
+        # reads of every matching warm must not compete with it. next_probe is
+        # incremented before the query is awaited, so probes at or after it
+        # have not started.
+        for candidate in self._recent.values():
+            if candidate.removal_ids != removed or candidate.failed:
+                continue
+            keep = max(candidate.next_probe, candidate.pass1_chunks)
+            if keep < len(candidate.probes):
+                del candidate.probes[keep:]
+                candidate.chunks_total = len(candidate.probes)
+            if candidate.finished is None and candidate.chunks_done == candidate.chunks_total:
+                candidate.finished = now
+                candidate.probes = []
+                self._log_finished(candidate)
 
     async def close(self) -> None:
         """Stop all warms and wait for their in-flight chunks to finish. Later hints are ignored"""
@@ -472,15 +481,11 @@ class CoinStoreWarmer:
         if self.max_running < 1 or len(self._recent) == 0:
             return None
         unfinished = [job for job in self._recent.values() if job.next_probe < len(job.probes)]
-        newest = unfinished[-self.max_running :]
-        if len(newest) == 0:
-            return None
-        # Finish every scheduled job's exact-leaf probes before any job's
-        # speculative sibling probes, so sibling reads never delay them.
-        for job in reversed(newest):
-            if job.next_probe < job.pass1_chunks:
-                return job
-        return newest[-1]
+        exact = [job for job in unfinished if job.next_probe < job.pass1_chunks]
+        newest = (exact or unfinished)[-self.max_running :]
+        # Every scheduled job's exact-leaf probes run before any job's sibling
+        # probes, newest first.
+        return newest[-1] if len(newest) > 0 else None
 
     def _log_finished(self, job: _WarmJob) -> None:
         large = job.names + job.puzzle_hashes >= LOG_INFO_MIN_KEYS
