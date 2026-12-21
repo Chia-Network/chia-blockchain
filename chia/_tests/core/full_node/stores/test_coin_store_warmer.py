@@ -21,7 +21,7 @@ from chia.consensus.block_body_validation import ForkInfo
 from chia.consensus.block_height_map import BlockHeightMap
 from chia.consensus.blockchain import Blockchain
 from chia.consensus.coin_store_protocol import CoinStoreProtocol
-from chia.full_node import sqlite_stores
+from chia.full_node import coin_store_warmer, sqlite_stores
 from chia.full_node.block_store import BlockStore
 from chia.full_node.coin_store import CoinIndexLayout, CoinStore
 from chia.full_node.coin_store_warmer import (
@@ -665,6 +665,80 @@ async def test_failed_warm_is_logged_and_retried(tmp_path: Path, caplog: pytest.
         await _wait_done(again)
         assert again.complete
         assert all(connection._running for connection in warmer._connections)
+
+
+@pytest.mark.anyio
+async def test_unexpected_query_error_is_logged_and_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _warm_store(tmp_path, warm_readers=1) as (coin_store, warmer):
+        (connection,) = warmer._connections
+        original = connection.execute_fetchall
+        calls = 0
+
+        async def flaky_execute_fetchall(sql: str, params: list[bytes32]) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("broken query")
+            return await original(sql, params)
+
+        monkeypatch.setattr(connection, "execute_fetchall", flaky_execute_fetchall)
+        with caplog.at_level(logging.ERROR, logger="chia.full_node.coin_store_warmer"):
+            _hint(coin_store, _dust_conds("unexpected"), "unexpected")
+            job = _job(warmer, _key("unexpected"))
+            await _wait_done(job)
+        assert job.failed
+        assert not job.complete
+        assert job.chunks_done == 0
+        assert _key("unexpected") not in warmer._recent
+        (record,) = [r for r in caplog.records if r.getMessage() == "coin store warm failed"]
+        assert record.levelno == logging.ERROR
+        assert record.exc_info is not None
+        assert isinstance(record.exc_info[1], RuntimeError)
+        assert "broken query" in caplog.text
+
+        # the worker survived, and a later hint of the dropped key retries it
+        _hint(coin_store, _dust_conds("unexpected"), "unexpected")
+        again = _job(warmer, _key("unexpected"))
+        assert again is not job
+        await _wait_done(again)
+        assert again.complete
+        assert not any(worker.done() for worker in warmer._workers)
+
+
+@pytest.mark.anyio
+async def test_spends_without_probes_finish_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _warm_store(tmp_path) as (coin_store, warmer):
+        # every spend has a removal probe, so no real layout yields zero probes
+        monkeypatch.setattr(coin_store_warmer, "warm_probes", lambda *args: [])
+        with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
+            _hint(coin_store, _dust_conds("no-probes", spends=1, outputs=2), "no-probes")
+        job = _job(warmer, _key("no-probes"))
+        # finished synchronously, without a worker
+        assert job.done
+        assert not job.failed
+        assert job.chunks_total == job.chunks_done == 0
+        assert job.probes == []
+        # with no chunks warmed, the warm is not complete
+        assert not job.complete
+        (record,) = [r for r in caplog.records if r.getMessage().startswith("coin store warm finished:")]
+        assert record.levelno == logging.DEBUG
+        assert "complete=False" in record.getMessage()
+        assert "chunks=0/0" in record.getMessage()
+        assert warmer._next_job() is None
+
+        # a repeat hint reuses it, and it doesn't hold back later warms
+        _hint(coin_store, _dust_conds("no-probes", spends=1, outputs=2), "no-probes")
+        assert list(warmer._recent.values()) == [job]
+        monkeypatch.undo()
+        _hint(coin_store, _dust_conds("after", spends=1, outputs=2), "after")
+        after = _job(warmer, _key("after"))
+        await _wait_done(after)
+        assert after.complete
+        assert _job(warmer, _key("no-probes")) is job
 
 
 @pytest.mark.anyio
