@@ -6,16 +6,16 @@ import functools
 import logging
 import secrets
 import sqlite3
-from collections.abc import AsyncGenerator, Awaitable, Generator, Iterable
+from collections.abc import AsyncGenerator, Generator, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO, TypeVar, final
+from typing import Any, TextIO, final
 
 import aiosqlite
 import anyio
 
-from chia.util.wal_checkpointer import DEFAULT_WAL_AUTOCHECKPOINT, WalCheckpointer
+from chia.util.wal_checkpointer import BACKGROUND_WAL_AUTOCHECKPOINT, WalCheckpointer
 
 if aiosqlite.sqlite_version_info < (3, 32, 0):
     SQLITE_MAX_VARIABLE_NUMBER = 900
@@ -245,57 +245,6 @@ def _suppress_task_cancellation() -> Generator[None, None, None]:
                 task.cancel()
 
 
-_T = TypeVar("_T")
-
-
-async def _await_shielded(awaitable: Awaitable[_T]) -> tuple[asyncio.Future[_T], bool]:
-    """Await an operation without letting the current task's cancellation cancel it.
-
-    Returns the completed future and whether the current task was cancelled
-    while waiting. Callers decide how to surface the future's outcome.
-    """
-    future = asyncio.ensure_future(awaitable)
-    cancelled = False
-    while not future.done():
-        try:
-            await asyncio.shield(future)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is None or current.cancelling() > 0:
-                cancelled = True
-        except Exception:
-            if future.done():
-                break
-            raise
-    return future, cancelled
-
-
-async def _maybe_start_wal_checkpointer(
-    *,
-    database: str | Path,
-    uri: bool,
-    write_connection: aiosqlite.Connection,
-    log_file: TextIO | None,
-    actual_journal_mode: str,
-    wal_background_checkpoint: bool,
-) -> WalCheckpointer | None:
-    if not (wal_background_checkpoint and actual_journal_mode == "wal" and is_plain_database_file(database, uri=uri)):
-        return None
-    checkpointer: WalCheckpointer | None = None
-    try:
-        checkpointer = await WalCheckpointer.create(database, log_file=log_file)
-        await (await write_connection.execute("PRAGMA wal_autocheckpoint = 0")).close()
-    except (sqlite3.Error, OSError) as error:
-        if checkpointer is not None:
-            await checkpointer.close()
-        log.warning(
-            "background WAL checkpointing unavailable, continuing with SQLite wal_autocheckpoint: %s",
-            error,
-        )
-        return None
-    return checkpointer
-
-
 @final
 @dataclass
 class DBWrapper2:
@@ -310,7 +259,6 @@ class DBWrapper2:
     _current_writer: asyncio.Task[object] | None = None
     _savepoint_name: int = 0
     _wal_checkpointer: WalCheckpointer | None = None
-    _wal_autocheckpoint_restored: bool = False
 
     async def add_connection(self, c: aiosqlite.Connection) -> None:
         # this guarantees that reader connections can only be used for reading
@@ -372,25 +320,50 @@ class DBWrapper2:
                 read_connection.row_factory = row_factory
                 await self.add_connection(c=read_connection)
 
-            checkpointer = await _maybe_start_wal_checkpointer(
-                database=database,
-                uri=uri,
-                write_connection=write_connection,
-                log_file=log_file,
-                actual_journal_mode=actual_journal_mode,
-                wal_background_checkpoint=wal_background_checkpoint,
-            )
-            if checkpointer is not None:
-                async_exit_stack.push_async_callback(checkpointer.close)
-                self._wal_checkpointer = checkpointer
+            if wal_background_checkpoint and actual_journal_mode == "wal" and is_plain_database_file(database, uri=uri):
+                await self._start_wal_checkpointer(
+                    async_exit_stack,
+                    database=database,
+                    uri=uri,
+                    log_file=log_file,
+                    synchronous=synchronous,
+                )
 
             try:
                 yield self
             finally:
                 with anyio.CancelScope(shield=True):
+                    if self._wal_checkpointer is not None:
+                        await self._wal_checkpointer.close()
                     while self._num_read_connections > 0:
                         await self._read_connections.get()
                         self._num_read_connections -= 1
+
+    async def _start_wal_checkpointer(
+        self,
+        stack: contextlib.AsyncExitStack,
+        database: str | Path,
+        uri: bool,
+        log_file: TextIO | None,
+        synchronous: str | None,
+    ) -> None:
+        try:
+            connection = await stack.enter_async_context(
+                manage_connection(database=database, uri=uri, log_file=log_file, name="wal-checkpoint")
+            )
+            if synchronous is not None:
+                await (await connection.execute(f"PRAGMA synchronous={synchronous}")).close()
+            await (
+                await self._write_connection.execute(f"PRAGMA wal_autocheckpoint = {BACKGROUND_WAL_AUTOCHECKPOINT}")
+            ).close()
+        except (sqlite3.Error, OSError) as error:
+            log.warning(
+                "background WAL checkpointing unavailable, continuing with SQLite wal_autocheckpoint: %s",
+                error,
+            )
+            return
+        self._wal_checkpointer = WalCheckpointer(connection)
+        stack.push_async_callback(self._wal_checkpointer.close)
 
     @classmethod
     async def create(
@@ -405,8 +378,6 @@ class DBWrapper2:
         synchronous: str | None = None,
         foreign_keys: bool = False,
         row_factory: type[aiosqlite.Row] | None = None,
-        writer_cache_size_kib: int | None = None,
-        wal_background_checkpoint: bool = False,
     ) -> DBWrapper2:
         # WARNING: please use .managed() instead
         if log_path is None:
@@ -415,106 +386,41 @@ class DBWrapper2:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_file = log_path.open("a", encoding="utf-8")
         write_connection = await _create_connection(database=database, uri=uri, log_file=log_file, name="writer")
-        self: DBWrapper2 | None = None
-        try:
-            actual_journal_mode = await _configure_writer_connection(
-                write_connection,
-                journal_mode=journal_mode,
-                synchronous=synchronous,
-                foreign_keys=foreign_keys,
-                row_factory=row_factory,
-                writer_cache_size_kib=writer_cache_size_kib,
-            )
+        await _configure_writer_connection(
+            write_connection,
+            journal_mode=journal_mode,
+            synchronous=synchronous,
+            foreign_keys=foreign_keys,
+            row_factory=row_factory,
+            writer_cache_size_kib=None,
+        )
+        self = cls(_write_connection=write_connection, db_version=db_version, _log_file=log_file)
 
-            self = cls(_write_connection=write_connection, db_version=db_version, _log_file=log_file)
-
-            for index in range(reader_count):
-                read_connection = await _create_connection(
-                    database=database,
-                    uri=uri,
-                    log_file=log_file,
-                    name=f"reader-{index}",
-                )
-                read_connection.row_factory = row_factory
-                await self.add_connection(c=read_connection)
-
-            checkpointer = await _maybe_start_wal_checkpointer(
+        for index in range(reader_count):
+            read_connection = await _create_connection(
                 database=database,
                 uri=uri,
-                write_connection=write_connection,
                 log_file=log_file,
-                actual_journal_mode=actual_journal_mode,
-                wal_background_checkpoint=wal_background_checkpoint,
+                name=f"reader-{index}",
             )
-            if checkpointer is not None:
-                self._wal_checkpointer = checkpointer
-        except BaseException:
-            if self is not None:
-                await self.close()
-            else:
-                with _suppress_task_cancellation(), contextlib.suppress(sqlite3.Error, OSError):
-                    await write_connection.close()
-                if log_file is not None:
-                    log_file.close()
-            raise
-        assert self is not None
+            read_connection.row_factory = row_factory
+            await self.add_connection(c=read_connection)
+
         return self
 
     async def close(self) -> None:
         # WARNING: please use .managed() instead
-        cancelled = False
-
-        async def close_quietly(awaitable: Awaitable[object]) -> None:
-            nonlocal cancelled
-            try:
-                future, was_cancelled = await _await_shielded(awaitable)
-                if future.cancelled():
-                    raise asyncio.CancelledError
-                future.result()
-            except (sqlite3.Error, OSError) as error:
-                log.warning("failed to close SQLite resource: %s", error)
-            else:
-                if was_cancelled:
-                    cancelled = True
-
-        with _suppress_task_cancellation():
-            try:
-                checkpointer = self._wal_checkpointer
-                if checkpointer is not None:
-                    await close_quietly(checkpointer.close())
-                while self._num_read_connections > 0:
-                    reader_future, was_cancelled = await _await_shielded(self._read_connections.get())
-                    if was_cancelled:
-                        cancelled = True
-                    reader = reader_future.result()
-                    self._num_read_connections -= 1
-                    await close_quietly(reader.close())
-            finally:
-                try:
-                    await close_quietly(self._write_connection.close())
-                finally:
-                    if self._log_file is not None:
-                        self._log_file.close()
-        if cancelled:
-            raise asyncio.CancelledError
-
-    async def _ensure_wal_fallback(self) -> None:
-        if (
-            self._wal_checkpointer is not None
-            and not self._wal_autocheckpoint_restored
-            and self._wal_checkpointer.needs_fallback()
-        ):
-            await (
-                await self._write_connection.execute(f"PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT}")
-            ).close()
-            self._wal_autocheckpoint_restored = True
-            log.warning(
-                "background WAL checkpointing degraded; restored synchronous wal_autocheckpoint = %d",
-                DEFAULT_WAL_AUTOCHECKPOINT,
-            )
+        try:
+            while self._num_read_connections > 0:
+                await (await self._read_connections.get()).close()
+                self._num_read_connections -= 1
+            await self._write_connection.close()
+        finally:
+            if self._log_file is not None:
+                self._log_file.close()
 
     def _notify_wal_commit(self) -> None:
-        if self._wal_checkpointer is not None and not self._wal_autocheckpoint_restored:
+        if self._wal_checkpointer is not None:
             self._wal_checkpointer.notify_commit()
 
     def _next_savepoint(self) -> str:
@@ -605,7 +511,6 @@ class DBWrapper2:
             return
 
         async with self._lock:
-            await self._ensure_wal_fallback()
             async with contextlib.AsyncExitStack() as exit_stack:
                 if foreign_key_enforcement_enabled is not None:
                     await exit_stack.enter_async_context(
@@ -669,7 +574,6 @@ class DBWrapper2:
             return
 
         async with self._lock:
-            await self._ensure_wal_fallback()
             async with self._savepoint_ctx():
                 self._current_writer = task
                 try:

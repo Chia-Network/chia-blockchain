@@ -31,11 +31,11 @@ from chia.full_node.coin_store_warmer import (
     _WarmJob,
     warm_probes,
 )
-from chia.full_node.sqlite_stores import _is_plain_database_file, sqlite_node_stores
+from chia.full_node.sqlite_stores import sqlite_node_stores
 from chia.simulator.block_tools import BlockTools
 from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.coin import Coin
-from chia.util.db_wrapper import DBWrapper2, generate_in_memory_db_uri
+from chia.util.db_wrapper import DBWrapper2, generate_in_memory_db_uri, is_plain_database_file
 from chia.util.hash import std_hash
 from chia.util.inline_executor import InlineExecutor
 from chia.util.task_referencer import create_referenced_task
@@ -1121,11 +1121,11 @@ async def test_sqlite_node_stores_survives_journal_mode_failure(
 
 
 def test_is_plain_database_file_checks_raw_config_string() -> None:
-    assert _is_plain_database_file("blockchain.sqlite")
-    assert _is_plain_database_file("db/blockchain.sqlite")
-    assert not _is_plain_database_file("")
-    assert not _is_plain_database_file(":memory:")
-    assert not _is_plain_database_file("file:blockchain.sqlite?mode=memory")
+    assert is_plain_database_file("blockchain.sqlite")
+    assert is_plain_database_file("db/blockchain.sqlite")
+    assert not is_plain_database_file("")
+    assert not is_plain_database_file(":memory:")
+    assert not is_plain_database_file("file:blockchain.sqlite?mode=memory")
 
 
 @pytest.mark.anyio
