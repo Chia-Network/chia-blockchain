@@ -53,9 +53,8 @@ cp -a dist/daemon ../chia-blockchain-gui/packages/gui
 cd ../chia-blockchain-gui/packages/gui || exit 1
 
 # sets the version for chia-blockchain in package.json
-brew install jq
 cp package.json package.json.orig
-jq --arg VER "$CHIA_SEMVER_VERSION" '.version=$VER' package.json >temp.json && mv temp.json package.json
+python3 -c 'import json, pathlib, sys; p = pathlib.Path("package.json"); d = json.loads(p.read_text()); d["version"] = sys.argv[1]; p.write_text(json.dumps(d, indent=2) + "\n")' "$CHIA_SEMVER_VERSION"
 
 echo "Building macOS Electron app"
 OPT_ARCH="--x64"
