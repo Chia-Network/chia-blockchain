@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   review:
-    if: github.repository_owner == 'Chia-Network' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'))
+    if: github.repository_owner == 'Chia-Network' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]')) && !endsWith(github.event.repository.name, '-private')
     runs-on: ubuntu-latest
     permissions:
       contents: read
