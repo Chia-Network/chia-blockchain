@@ -364,7 +364,7 @@ class DBWrapper2:
                 error,
             )
             return
-        self._wal_checkpointer = WalCheckpointer(connection)
+        self._wal_checkpointer = WalCheckpointer(connection, writer_lock=self._lock)
 
     @classmethod
     async def create(

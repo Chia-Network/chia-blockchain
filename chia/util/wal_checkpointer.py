@@ -26,11 +26,13 @@ class WalCheckpointer:
         periodic_interval: float = DEFAULT_PERIODIC_INTERVAL_S,
         warn_wal_frames: int = DEFAULT_WARN_WAL_FRAMES,
         warn_interval: float = DEFAULT_WARN_INTERVAL_S,
+        writer_lock: asyncio.Lock | None = None,
     ) -> None:
         self._connection = connection
         self._periodic_interval = periodic_interval
         self._warn_wal_frames = warn_wal_frames
         self._warn_interval = warn_interval
+        self._writer_lock = writer_lock
         self._commit_event = asyncio.Event()
         self._closed = False
         self._last_warn_monotonic: float | None = None
@@ -53,6 +55,13 @@ class WalCheckpointer:
                     row = await cursor.fetchone()
                 if row is None:
                     raise sqlite3.OperationalError("PRAGMA wal_checkpoint(PASSIVE) returned no row")
+                busy = int(row[0])
+                log_frames = int(row[1])
+                checkpointed_frames = int(row[2])
+                if busy == 0 and log_frames > 0 and checkpointed_frames == log_frames:
+                    # Overwriting an un-truncated WAL with 4120-byte frames on 4096-byte
+                    # filesystem blocks can trigger kernel read-modify-write on later commits.
+                    await self._truncate_wal_if_writer_idle()
             except Exception as error:
                 now = time.monotonic()
                 if (
@@ -63,9 +72,6 @@ class WalCheckpointer:
                     log.warning("background WAL checkpoint failed: %s", error, exc_info=True)
                 continue
 
-            busy = int(row[0])
-            log_frames = int(row[1])
-            checkpointed_frames = int(row[2])
             uncheckpointed = log_frames - checkpointed_frames
             if uncheckpointed >= self._warn_wal_frames:
                 now = time.monotonic()
@@ -79,6 +85,55 @@ class WalCheckpointer:
                         checkpointed_frames,
                         uncheckpointed,
                     )
+
+    def _writer_lock_busy(self) -> bool:
+        assert self._writer_lock is not None
+        if self._writer_lock.locked():
+            return True
+        # Lock.release() clears _locked and wakes a waiter before that waiter runs.
+        # Until it resumes, acquire() would queue behind that waiter even though
+        # locked() is False, so treat pending waiters as busy.
+        waiters = getattr(self._writer_lock, "_waiters", None)
+        return waiters is not None and any(not waiter.cancelled() for waiter in waiters)
+
+    async def _truncate_wal_if_writer_idle(self) -> None:
+        # DBWrapper2.writer() starts a deferred SAVEPOINT. A transaction that reads
+        # before writing can fail with SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT if
+        # TRUNCATE runs between its first read and write, so truncate only while
+        # no writer holds the wrapper lock.
+        if self._writer_lock is None:
+            await self._truncate_wal()
+            return
+        if self._writer_lock_busy():
+            log.debug("background WAL truncate skipped: writer lock is held")
+            return
+        await self._writer_lock.acquire()
+        try:
+            await self._truncate_wal()
+        finally:
+            self._writer_lock.release()
+
+    async def _truncate_wal(self) -> None:
+        async with self._connection.execute("PRAGMA busy_timeout") as cursor:
+            timeout_row = await cursor.fetchone()
+        if timeout_row is None:
+            raise sqlite3.OperationalError("PRAGMA busy_timeout returned no row")
+        previous_busy_timeout = int(timeout_row[0])
+        try:
+            await (await self._connection.execute("PRAGMA busy_timeout = 0")).close()
+            try:
+                async with self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cursor:
+                    truncate_row = await cursor.fetchone()
+            except sqlite3.OperationalError as error:
+                message = str(error).lower()
+                if "busy" not in message and "locked" not in message:
+                    raise
+                log.debug("background WAL truncate skipped: %s", error)
+                return
+            if truncate_row is None or int(truncate_row[0]) != 0:
+                log.debug("background WAL truncate skipped: busy row=%s", truncate_row)
+        finally:
+            await (await self._connection.execute(f"PRAGMA busy_timeout = {previous_busy_timeout}")).close()
 
     async def close(self) -> None:
         self._closed = True

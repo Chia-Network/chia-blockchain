@@ -142,6 +142,79 @@ class _CountingConnection:
         return result
 
 
+class _RecordingCursor:
+    def __init__(self, cursor: Any, rows: list[Any]) -> None:
+        self._cursor = cursor
+        self._rows = rows
+
+    async def fetchone(self) -> Any:
+        row = await self._cursor.fetchone()
+        self._rows.append(row)
+        return row
+
+
+class _RecordingResult:
+    def __init__(self, inner: Any, rows: list[Any]) -> None:
+        self._inner = inner
+        self._rows = rows
+
+    async def __aenter__(self) -> Any:
+        return _RecordingCursor(await self._inner.__aenter__(), self._rows)
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return bool(await self._inner.__aexit__(exc_type, exc, tb))
+
+
+class _LazyTruncateResult:
+    def __init__(self, owner: _TruncateRecordingConnection) -> None:
+        self._owner = owner
+        self._result: Any = None
+
+    async def __aenter__(self) -> Any:
+        self._owner.truncate_attempts += 1
+        self._owner.busy_timeouts_during_truncate.append(await _pragma_int(self._owner._connection, "busy_timeout"))
+        if self._owner._writer_lock is not None:
+            self._owner.writer_lock_locked_during_truncate.append(self._owner._writer_lock.locked())
+        self._result = self._owner._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return _RecordingCursor(await self._result.__aenter__(), self._owner.truncate_rows)
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        assert self._result is not None
+        return bool(await self._result.__aexit__(exc_type, exc, tb))
+
+
+class _TruncateRecordingConnection:
+    def __init__(self, inner: aiosqlite.Connection, writer_lock: asyncio.Lock | None = None) -> None:
+        self._connection = inner
+        self._writer_lock = writer_lock
+        self.passive_rows: list[Any] = []
+        self.truncate_rows: list[Any] = []
+        self.truncate_attempts = 0
+        self.busy_timeouts_during_truncate: list[int] = []
+        self.writer_lock_locked_during_truncate: list[bool] = []
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            return _RecordingResult(self._connection.execute(sql, parameters), self.passive_rows)
+        if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+            return _LazyTruncateResult(self)
+        return self._connection.execute(sql, parameters)
+
+
+def _successful_truncations(recorder: _TruncateRecordingConnection) -> int:
+    return sum(1 for row in recorder.truncate_rows if row is not None and int(row[0]) == 0)
+
+
+async def _prepare_wal_connection(db_path: Path, busy_timeout: int) -> aiosqlite.Connection:
+    connection = await aiosqlite.connect(db_path)
+    await (await connection.execute("PRAGMA journal_mode=WAL")).close()
+    await (await connection.execute(f"PRAGMA busy_timeout = {busy_timeout}")).close()
+    await (await connection.execute("CREATE TABLE payload(value BLOB)")).close()
+    await connection.execute("INSERT INTO payload VALUES (?)", (b"x" * 1024,))
+    await connection.commit()
+    return connection
+
+
 def _record_wal_checkpoint_connections(monkeypatch: pytest.MonkeyPatch) -> list[aiosqlite.Connection]:
     recorded: list[aiosqlite.Connection] = []
     original_manage_connection = db_wrapper_module.manage_connection
@@ -240,6 +313,277 @@ async def test_background_passive_checkpoint_advances_wal(tmp_path: Path) -> Non
         assert Path(f"{db_path}-wal").stat().st_size > 0
         await time_out_assert(5, lambda: db_path.stat().st_size > size_before_writes)
         assert not checkpointer._task.done()
+
+
+@pytest.mark.anyio
+async def test_clean_passive_checkpoint_truncates_wal(tmp_path: Path) -> None:
+    db_path = tmp_path / "truncate-clean.sqlite"
+    busy_timeout = 4321
+    connection = await _prepare_wal_connection(db_path, busy_timeout)
+    try:
+        wal_path = Path(f"{db_path}-wal")
+        assert wal_path.stat().st_size > 0
+        assert await _pragma_int(connection, "busy_timeout") == busy_timeout
+
+        recorder = _TruncateRecordingConnection(connection)
+        checkpointer = WalCheckpointer(cast(aiosqlite.Connection, recorder), periodic_interval=60.0)
+        try:
+            checkpointer.notify_commit()
+            await time_out_assert(5, lambda: wal_path.stat().st_size == 0)
+            await time_out_assert(5, lambda: len(recorder.truncate_rows) == 1)
+            assert recorder.truncate_attempts == 1
+            assert recorder.truncate_rows[0] is not None
+            assert int(recorder.truncate_rows[0][0]) == 0
+            assert recorder.busy_timeouts_during_truncate == [0]
+
+            async def busy_timeout_restored() -> bool:
+                return await _pragma_int(connection, "busy_timeout") == busy_timeout
+
+            await time_out_assert(5, busy_timeout_restored)
+            assert wal_path.stat().st_size == 0
+        finally:
+            await checkpointer.close()
+    finally:
+        await connection.close()
+
+
+@pytest.mark.anyio
+async def test_active_reader_causes_truncate_to_skip(tmp_path: Path) -> None:
+    db_path = tmp_path / "truncate-busy.sqlite"
+    busy_timeout = 4321
+    connection = await _prepare_wal_connection(db_path, busy_timeout)
+    reader = await aiosqlite.connect(db_path)
+    try:
+        wal_path = Path(f"{db_path}-wal")
+        await (await reader.execute("BEGIN")).close()
+        async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+            assert await cursor.fetchone() == (1,)
+        size_before = wal_path.stat().st_size
+        assert size_before > 0
+
+        recorder = _TruncateRecordingConnection(connection)
+        checkpointer = WalCheckpointer(cast(aiosqlite.Connection, recorder), periodic_interval=60.0)
+        try:
+            checkpointer.notify_commit()
+            await time_out_assert(5, lambda: len(recorder.truncate_rows) == 1)
+            assert len(recorder.passive_rows) == 1
+            passive_row = recorder.passive_rows[0]
+            assert passive_row is not None
+            assert int(passive_row[0]) == 0
+            assert int(passive_row[1]) > 0
+            assert int(passive_row[2]) == int(passive_row[1])
+            assert recorder.truncate_attempts == 1
+            truncate_row = recorder.truncate_rows[0]
+            assert truncate_row is not None
+            assert int(truncate_row[0]) == 1
+            assert recorder.busy_timeouts_during_truncate == [0]
+            assert wal_path.stat().st_size == size_before
+
+            async def busy_timeout_restored() -> bool:
+                return await _pragma_int(connection, "busy_timeout") == busy_timeout
+
+            await time_out_assert(5, busy_timeout_restored)
+            assert wal_path.stat().st_size == size_before
+        finally:
+            await checkpointer.close()
+    finally:
+        await reader.close()
+        await connection.close()
+
+
+@pytest.mark.anyio
+async def test_concurrent_read_then_write_writer_with_truncating_checkpointer(tmp_path: Path) -> None:
+    db_path = tmp_path / "concurrent-writer.sqlite"
+    async with aiosqlite.connect(db_path) as setup:
+        await (await setup.execute("CREATE TABLE payload(value BLOB)")).close()
+        await (await setup.execute("INSERT INTO payload VALUES (?)", (b"x" * 1024,))).close()
+        await setup.commit()
+
+    async with DBWrapper2.managed(
+        db_path,
+        reader_count=0,
+        synchronous="OFF",
+        wal_background_checkpoint=True,
+    ) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        recorder = _TruncateRecordingConnection(checkpointer._connection)
+        checkpointer._connection = cast(aiosqlite.Connection, recorder)
+        checkpointer._periodic_interval = 0.005
+
+        busy_failures = 0
+        completed_transactions = 0
+        for iteration in range(32):
+            try:
+                async with db_wrapper.writer() as writer:
+                    async with writer.execute("SELECT COUNT(*) FROM payload") as cursor:
+                        row = await cursor.fetchone()
+                    assert row is not None
+                    await asyncio.sleep(0.004)
+                    await (await writer.execute("INSERT INTO payload VALUES (?)", (b"y" * 1024,))).close()
+                completed_transactions += 1
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", None)
+                if code in {5, 517} or "locked" in str(error).lower():
+                    busy_failures += 1
+                else:
+                    raise
+
+            if iteration % 4 == 3:
+                target = _successful_truncations(recorder) + 1
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while _successful_truncations(recorder) < target:
+                    assert asyncio.get_running_loop().time() < deadline, (
+                        "expected a WAL truncation between writer transactions"
+                    )
+                    await asyncio.sleep(0.002)
+
+        assert busy_failures == 0
+        assert completed_transactions == 32
+        assert _successful_truncations(recorder) > 0
+        assert Path(f"{db_path}-wal").stat().st_size == 0
+
+
+@pytest.mark.anyio
+async def test_writer_lock_skips_truncate_and_later_checkpoint_truncates(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "writer-lock-skip.sqlite"
+    connection = await _prepare_wal_connection(db_path, 4321)
+    writer_lock = asyncio.Lock()
+    try:
+        recorder = _TruncateRecordingConnection(connection)
+        checkpointer = WalCheckpointer(
+            cast(aiosqlite.Connection, recorder),
+            periodic_interval=0.01,
+            writer_lock=writer_lock,
+        )
+        await writer_lock.acquire()
+        try:
+            with caplog.at_level(logging.DEBUG, logger="chia.util.wal_checkpointer"):
+                checkpointer.notify_commit()
+                await time_out_assert(5, lambda: len(recorder.passive_rows) >= 2)
+            assert recorder.truncate_attempts == 0
+            assert "background WAL truncate skipped: writer lock is held" in caplog.text
+            await asyncio.wait_for(checkpointer.close(), timeout=1)
+            assert checkpointer._task.done()
+        finally:
+            writer_lock.release()
+
+        next_checkpointer = WalCheckpointer(
+            cast(aiosqlite.Connection, recorder),
+            periodic_interval=0.01,
+            writer_lock=writer_lock,
+        )
+        try:
+            recorder.passive_rows.clear()
+            recorder.truncate_rows.clear()
+            recorder.truncate_attempts = 0
+            next_checkpointer.notify_commit()
+            await time_out_assert(5, lambda: _successful_truncations(recorder) == 1)
+            assert Path(f"{db_path}-wal").stat().st_size == 0
+        finally:
+            await next_checkpointer.close()
+    finally:
+        await connection.close()
+
+
+@pytest.mark.anyio
+async def test_writer_lock_held_during_truncate(tmp_path: Path) -> None:
+    db_path = tmp_path / "writer-lock-held.sqlite"
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        recorder = _TruncateRecordingConnection(checkpointer._connection, writer_lock=db_wrapper._lock)
+        checkpointer._connection = cast(aiosqlite.Connection, recorder)
+
+        await _insert_payload(db_wrapper, 1, create_table=True)
+        await time_out_assert(5, lambda: _successful_truncations(recorder) == 1)
+        assert recorder.writer_lock_locked_during_truncate == [True]
+        await checkpointer.close()
+        assert not db_wrapper._lock.locked()
+
+
+@pytest.mark.anyio
+async def test_truncate_skips_with_woken_waiter(tmp_path: Path) -> None:
+    db_path = tmp_path / "woken-waiter.sqlite"
+    connection = await _prepare_wal_connection(db_path, 4321)
+    writer_lock = asyncio.Lock()
+    waiter: asyncio.Task[None] | None = None
+    checkpointer: WalCheckpointer | None = None
+    try:
+        recorder = _TruncateRecordingConnection(connection)
+        checkpointer = WalCheckpointer(
+            cast(aiosqlite.Connection, recorder),
+            periodic_interval=60.0,
+            writer_lock=writer_lock,
+        )
+        await writer_lock.acquire()
+        waiter_started = asyncio.Event()
+
+        async def acquire_writer_lock() -> None:
+            waiter_started.set()
+            await writer_lock.acquire()
+
+        waiter = create_referenced_task(acquire_writer_lock())
+        await asyncio.wait_for(waiter_started.wait(), timeout=5)
+        writer_lock.release()
+        assert not writer_lock.locked()
+        waiters = list(getattr(writer_lock, "_waiters", ()))
+        assert len(waiters) == 1
+        assert not waiters[0].cancelled()
+
+        async with asyncio.timeout(1):
+            await checkpointer._truncate_wal_if_writer_idle()
+
+        assert not writer_lock.locked()
+        waiters = list(getattr(writer_lock, "_waiters", ()))
+        assert len(waiters) == 1
+        assert not waiters[0].cancelled()
+        assert recorder.truncate_attempts == 0
+        assert recorder.truncate_rows == []
+    finally:
+        if waiter is not None:
+            if not waiter.done():
+                waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+        if writer_lock.locked():
+            writer_lock.release()
+        if checkpointer is not None:
+            await asyncio.wait_for(checkpointer.close(), timeout=1)
+        await connection.close()
+
+
+@pytest.mark.anyio
+async def test_pinned_reader_incomplete_passive_skips_truncate(tmp_path: Path) -> None:
+    db_path = tmp_path / "pinned-incomplete.sqlite"
+    connection = await _prepare_wal_connection(db_path, 4321)
+    reader = await aiosqlite.connect(db_path)
+    try:
+        await (await reader.execute("BEGIN")).close()
+        async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+            assert await cursor.fetchone() == (1,)
+
+        for _ in range(32):
+            await (await connection.execute("INSERT INTO payload VALUES (?)", (b"y" * 1024,))).close()
+        await connection.commit()
+
+        recorder = _TruncateRecordingConnection(connection)
+        checkpointer = WalCheckpointer(cast(aiosqlite.Connection, recorder), periodic_interval=0.01)
+        try:
+            checkpointer.notify_commit()
+            await time_out_assert(5, lambda: len(recorder.passive_rows) >= 2)
+            assert recorder.truncate_attempts == 0
+            assert recorder.truncate_rows == []
+            incomplete_rows = [row for row in recorder.passive_rows if row is not None and int(row[1]) > int(row[2])]
+            assert incomplete_rows, recorder.passive_rows
+        finally:
+            await checkpointer.close()
+    finally:
+        await reader.close()
+        await connection.close()
 
 
 @pytest.mark.anyio
