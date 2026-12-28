@@ -16,14 +16,13 @@ log = logging.getLogger(__name__)
 root_path = Path(__file__).parent.absolute()
 project_root_path = root_path.parent.parent
 
-# Not per-directory settings. Kept on testconfig so the matrix script is the
-# only place that decides which directories share a row.
+# Not per-directory settings. Kept here, not on testconfig, so testconfig.py
+# stays a per-directory default map.
 # Directories whose slowest OS finished in <= 8.5 min on baseline run
 # 43897580454 (2026-11-16). Packed into shared rows so one setup covers about
 # 15-21 min of that OS's job time. parallel / install_timelord must match
 # inside a group; core/services stays alone because parallel is False.
-# Paths are relative to chia/_tests. Kept here so testconfig.py stays a
-# per-directory default map.
+# Paths are relative to chia/_tests.
 MATRIX_PACKS: list[list[str]] = [
     ["clvm", "core/ssl", "solver", "tools"],
     ["core/consensus", "core/consensus/stores", "rpc", "wallet/remote_wallet"],

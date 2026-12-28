@@ -82,10 +82,8 @@ def test_shard_and_pack_partition() -> None:
 
     names = [entry["name"] for entry in matrix]
     assert len(names) == len(set(names))
-    assert "util 1/4" in names
-    assert "util 2/4" in names
-    assert "util 3/4" in names
-    assert "util 4/4" in names
+    assert "util" in names
+    assert not any(name.startswith("util ") for name in names)
     assert "core.full_node 1/4" in names
     assert "core.full_node 2/4" in names
     assert "core.full_node 3/4" in names
