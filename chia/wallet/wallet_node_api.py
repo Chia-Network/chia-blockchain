@@ -147,6 +147,8 @@ class WalletNodeAPI:
                     await wallet_state_manager.remove_from_queue(sync_scope, ack.txid, name, status, Err[ack.error])
                 else:
                     await wallet_state_manager.remove_from_queue(sync_scope, ack.txid, name, status, None)
+            if status in {MempoolInclusionStatus.SUCCESS, MempoolInclusionStatus.FAILED}:
+                self.wallet_node.clear_pending_reoffer(ack.txid, peer.peer_node_id)
 
     @metadata.request(peer_required=True)
     async def respond_peers_introducer(
