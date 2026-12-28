@@ -103,6 +103,9 @@ class BlockHeightMap:
         prev_hash: bytes32 = row[1]
         height = row[2]
 
+        # the database may have been rolled back since the cache was written
+        self.__sub_epoch_summaries = {h: ses for h, ses in self.__sub_epoch_summaries.items() if h <= height}
+
         # allocate memory for height to hash map
         # this may also truncate it, if thie file on disk had an invalid size
         new_size = (height + 1) * 32

@@ -6,6 +6,7 @@ import click
 
 from chia.cmds.cmd_classes import ChiaCliContext
 from chia.cmds.db_backup_func import db_backup_func
+from chia.cmds.db_rollback_func import db_rollback_func
 from chia.cmds.db_upgrade_func import db_upgrade_func
 from chia.cmds.db_validate_func import db_validate_func
 
@@ -84,3 +85,30 @@ def db_backup_cmd(ctx: click.Context, db_backup_file: str | None, no_indexes: bo
         )
     except RuntimeError as e:
         print(f"FAILED: {e}")
+
+
+@db_cmd.command(
+    "rollback",
+    help="remove the most recent BLOCKS_BACK blocks (default: 300) from the (v2) blockchain database",
+)
+@click.argument("blocks_back", type=click.IntRange(min=1), default=300)
+@click.option(
+    "--db",
+    "in_db_path",
+    default=None,
+    type=click.Path(),
+    help="Specifies which database file to roll back. No full node may be using it",
+)
+@click.option("-y", "--yes", default=False, is_flag=True, help="don't ask for confirmation")
+@click.pass_context
+def db_rollback_cmd(ctx: click.Context, blocks_back: int, in_db_path: str | None, yes: bool) -> None:
+    if not yes:
+        click.confirm(f"Remove the most recent {blocks_back} blocks? They will have to be synced again", abort=True)
+    try:
+        db_rollback_func(
+            ChiaCliContext.set_default(ctx).root_path,
+            None if in_db_path is None else Path(in_db_path),
+            blocks_back=blocks_back,
+        )
+    except RuntimeError as e:
+        raise click.ClickException(f"rollback failed: {e}")

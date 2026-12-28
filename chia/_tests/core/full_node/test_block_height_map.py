@@ -160,6 +160,20 @@ class TestBlockHeightMap:
                         height_map.get_ses(uint32(height))
 
     @pytest.mark.anyio
+    async def test_stale_ses_above_peak_removed(self, tmp_dir: Path, db_version: int) -> None:
+        async with DBConnection(db_version) as db_wrapper:
+            await setup_db(db_wrapper)
+            await setup_chain(db_wrapper, 10, ses_every=2)
+
+            ses_cache = [(uint32(h), bytes(gen_ses(h))) for h in range(0, 11, 2)]
+            ses_cache.append((uint32(100), bytes(gen_ses(100))))
+            await write_file_async(tmp_dir / "sub-epoch-summaries", bytes(SesCache(ses_cache)))
+
+            height_map = await BlockHeightMap.create(tmp_dir, db_wrapper)
+
+            assert height_map.get_ses_heights() == [uint32(h) for h in range(0, 11, 2)]
+
+    @pytest.mark.anyio
     async def test_restore_entire_chain(self, tmp_dir: Path, db_version: int) -> None:
         # this is a test where the height-to-hash and height-to-ses caches are
         # entirely unrelated to the database. Make sure they can both be fully
