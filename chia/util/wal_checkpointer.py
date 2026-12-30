@@ -36,6 +36,7 @@ class WalCheckpointer:
         self._commit_event = asyncio.Event()
         self._closed = False
         self._last_warn_monotonic: float | None = None
+        self._last_truncate_warn_monotonic: float | None = None
         self._last_failure_warn_monotonic: float | None = None
         self._task: asyncio.Task[None] = create_referenced_task(self._run(), name="wal-checkpointer")
 
@@ -61,7 +62,7 @@ class WalCheckpointer:
                 if busy == 0 and log_frames > 0 and checkpointed_frames == log_frames:
                     # Overwriting an un-truncated WAL with 4120-byte frames on 4096-byte
                     # filesystem blocks can trigger kernel read-modify-write on later commits.
-                    await self._truncate_wal_if_writer_idle()
+                    await self._truncate_wal_if_writer_idle(log_frames)
             except Exception as error:
                 now = time.monotonic()
                 if (
@@ -96,7 +97,21 @@ class WalCheckpointer:
         waiters = getattr(self._writer_lock, "_waiters", None)
         return waiters is not None and any(not waiter.cancelled() for waiter in waiters)
 
-    async def _truncate_wal_if_writer_idle(self) -> None:
+    def _warn_truncate_not_deferred(self, log_frames: int) -> None:
+        now = time.monotonic()
+        if (
+            self._last_truncate_warn_monotonic is not None
+            and now - self._last_truncate_warn_monotonic < self._warn_interval
+        ):
+            return
+        self._last_truncate_warn_monotonic = now
+        log.warning(
+            "background WAL truncate was not deferred because the WAL reached the frame limit: log_frames=%s limit=%s",
+            log_frames,
+            self._warn_wal_frames,
+        )
+
+    async def _truncate_wal_if_writer_idle(self, log_frames: int = 0) -> None:
         # DBWrapper2.writer() starts a deferred SAVEPOINT. A transaction that reads
         # before writing can fail with SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT if
         # TRUNCATE runs between its first read and write, so truncate only while
@@ -106,17 +121,23 @@ class WalCheckpointer:
         # Otherwise TRUNCATE would have to write the new frames and do that whole
         # sync itself, with the writer lock held. The commit has already queued
         # another PASSIVE, which does both without the lock, so leave the truncate
-        # to that pass. There must be no await between this check and taking the
-        # lock.
-        if self._commit_event.is_set():
+        # to that pass unless the WAL has reached the frame limit, where continued
+        # deferral would let the WAL grow without bound. There must be no await
+        # between this check and taking the lock.
+        commit_during_checkpoint = self._commit_event.is_set()
+        if commit_during_checkpoint and log_frames < self._warn_wal_frames:
             log.debug("background WAL truncate deferred: commit during checkpoint")
             return
         if self._writer_lock is None:
+            if commit_during_checkpoint:
+                self._warn_truncate_not_deferred(log_frames)
             await self._truncate_wal()
             return
         if self._writer_lock_busy():
             log.debug("background WAL truncate skipped: writer lock is held")
             return
+        if commit_during_checkpoint:
+            self._warn_truncate_not_deferred(log_frames)
         await self._writer_lock.acquire()
         try:
             await self._truncate_wal()

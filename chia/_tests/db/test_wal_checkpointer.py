@@ -19,7 +19,7 @@ from chia.full_node.coin_store import CoinStore
 from chia.full_node.sqlite_stores import sqlite_node_stores
 from chia.util.db_wrapper import DBWrapper2, generate_in_memory_db_uri, is_plain_database_file
 from chia.util.task_referencer import create_referenced_task
-from chia.util.wal_checkpointer import BACKGROUND_WAL_AUTOCHECKPOINT, WalCheckpointer
+from chia.util.wal_checkpointer import BACKGROUND_WAL_AUTOCHECKPOINT, DEFAULT_WARN_WAL_FRAMES, WalCheckpointer
 
 
 async def _pragma_row(connection: aiosqlite.Connection, pragma: str) -> tuple[Any, ...]:
@@ -650,6 +650,63 @@ async def test_commit_during_passive_defers_truncate(tmp_path: Path, commits: in
         async with db_wrapper.reader_no_transaction() as reader:
             async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
                 assert tuple(await cursor.fetchone() or ()) == (1 + 64 + commits,)
+
+
+@pytest.mark.anyio
+async def test_truncate_not_deferred_when_wal_reaches_limit(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert DEFAULT_WARN_WAL_FRAMES == 32768
+    db_path = tmp_path / "truncate-limit.sqlite"
+    wal_path = Path(f"{db_path}-wal")
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        assert checkpointer._warn_wal_frames == 32768
+        await _insert_payload(db_wrapper, 1, create_table=True)
+        await time_out_assert(5, lambda: wal_path.stat().st_size == 0)
+
+        async def commit() -> None:
+            await asyncio.wait_for(_insert_payload(db_wrapper, 1), timeout=5)
+
+        hooked = _CommitDuringPassiveConnection(checkpointer._connection, db_path, commit)
+        checkpointer._connection = cast(aiosqlite.Connection, hooked)
+        warning_text = "background WAL truncate was not deferred because the WAL reached the frame limit"
+
+        with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
+            # Below the limit, a commit during PASSIVE still defers TRUNCATE.
+            hooked.commits_left = 1
+            await _insert_payload(db_wrapper, 64)
+            await time_out_assert(5, lambda: "TRUNCATE" in hooked.modes and wal_path.stat().st_size == 0)
+            assert hooked.modes == ["PASSIVE", "PASSIVE", "TRUNCATE"]
+            assert hooked.truncate_backlogs == [0]
+            assert warning_text not in caplog.text
+
+            # Reaching the limit overrides the deferral, and the warning is rate-limited.
+            caplog.clear()
+            checkpointer._warn_wal_frames = 1
+            checkpointer._warn_interval = 3600.0
+            for _ in range(2):
+                hooked.modes.clear()
+                hooked.truncate_backlogs.clear()
+                hooked.commits_left = 1
+                await _insert_payload(db_wrapper, 64)
+                await time_out_assert(5, lambda: "TRUNCATE" in hooked.modes and wal_path.stat().st_size == 0)
+                assert hooked.modes[:2] == ["PASSIVE", "TRUNCATE"], hooked.modes
+                assert hooked.truncate_backlogs[0] > 0
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            assert caplog.text.count(warning_text) == 1
+            assert "log_frames=" in caplog.text
+            assert "limit=1" in caplog.text
+            assert not db_wrapper._lock.locked()
+
+        await checkpointer.close()
+
+        async with db_wrapper.reader_no_transaction() as reader:
+            async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+                assert tuple(await cursor.fetchone() or ()) == (1 + 64 + 1 + 2 * (64 + 1),)
 
 
 @pytest.mark.anyio
