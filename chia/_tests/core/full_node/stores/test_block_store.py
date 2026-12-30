@@ -32,7 +32,7 @@ from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.serialized_program import SerializedProgram
 from chia.types.blockchain_format.vdf import VDFProof
 from chia.util.casts import int_to_bytes
-from chia.util.db_wrapper import get_host_parameter_limit
+from chia.util.db_wrapper import DBWrapper2, get_host_parameter_limit
 from chia.util.inline_executor import InlineExecutor
 from chia.util.task_referencer import create_referenced_task
 
@@ -622,3 +622,123 @@ async def test_get_prev_hash(tmp_dir: Path, bt: BlockTools, db_version: int, use
 
         with pytest.raises(KeyError, match="missing block in chain"):
             await store.get_prev_hash(bytes32.from_bytes(b"yolo" * 8))
+
+
+def fully_compact(block: FullBlock) -> FullBlock:
+    # not a valid proof, but the store doesn't verify proofs
+    proof = VDFProof(uint8(0), bytes(100), True)
+    block = block.replace(
+        finished_sub_slots=[
+            sub_slot.replace(
+                proofs=sub_slot.proofs.replace(
+                    challenge_chain_slot_proof=proof,
+                    infused_challenge_chain_slot_proof=(
+                        None if sub_slot.proofs.infused_challenge_chain_slot_proof is None else proof
+                    ),
+                )
+            )
+            for sub_slot in block.finished_sub_slots
+        ],
+        challenge_chain_sp_proof=None if block.challenge_chain_sp_proof is None else proof,
+        challenge_chain_ip_proof=proof,
+    )
+    assert block.is_fully_compactified()
+    return block
+
+
+async def store_with_blocks(
+    db_wrapper: DBWrapper2, tmp_dir: Path, bt: BlockTools, blocks: list[FullBlock]
+) -> BlockStore:
+    coin_store = await CoinStore.create(db_wrapper)
+    block_store = await BlockStore.create(db_wrapper)
+    height_map = await BlockHeightMap.create(tmp_dir, db_wrapper)
+    bc = await Blockchain.create(coin_store, block_store, height_map, bt.constants, InlineExecutor())
+    for block in blocks:
+        await _validate_and_add_block(bc, block)
+    return block_store
+
+
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+async def test_is_fully_compactified_never_uses_writer(
+    bt: BlockTools, tmp_dir: Path, db_version: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    [block] = bt.get_consecutive_blocks(1)
+    async with PathDBConnection(db_version) as db_wrapper:
+        block_store = await store_with_blocks(db_wrapper, tmp_dir, bt, [block])
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            raise AssertionError("is_fully_compactified() used the writer")
+
+        monkeypatch.setattr(db_wrapper, "writer", forbidden)
+        monkeypatch.setattr(db_wrapper, "writer_maybe_transaction", forbidden)
+        monkeypatch.setattr(db_wrapper._lock, "acquire", forbidden)
+        assert await block_store.is_fully_compactified(block.header_hash) is False
+        assert await block_store.is_fully_compactified(bytes32.zeros) is None
+
+
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+async def test_is_fully_compactified_during_write_transaction(bt: BlockTools, tmp_dir: Path, db_version: int) -> None:
+    blocks = bt.get_consecutive_blocks(2)
+    async with PathDBConnection(db_version) as db_wrapper:
+        block_store = await store_with_blocks(db_wrapper, tmp_dir, bt, blocks[:1])
+        record = await block_store.get_block_record(blocks[0].header_hash)
+        assert record is not None
+        written = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def write() -> None:
+            async with block_store.transaction():
+                # the block record isn't looked at here
+                await block_store.add_full_block(blocks[1].header_hash, blocks[1], record)
+                await block_store.replace_proof(blocks[0].header_hash, fully_compact(blocks[0]))
+                # the writing task reads its own writes
+                assert await block_store.is_fully_compactified(blocks[0].header_hash) is True
+                written.set()
+                await finish.wait()
+
+        task = create_referenced_task(write())
+        try:
+            await asyncio.wait_for(written.wait(), timeout=10)
+            assert db_wrapper._lock.locked()
+            # other tasks get the last committed state, without waiting
+            old = await asyncio.wait_for(block_store.is_fully_compactified(blocks[0].header_hash), timeout=10)
+            new = await asyncio.wait_for(block_store.is_fully_compactified(blocks[1].header_hash), timeout=10)
+            assert not task.done()
+        finally:
+            finish.set()
+            await task
+        assert old is False
+        assert new is None
+        assert await block_store.is_fully_compactified(blocks[0].header_hash) is True
+        assert await block_store.is_fully_compactified(blocks[1].header_hash) is False
+
+
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+async def test_is_fully_compactified_after_rollback(bt: BlockTools, tmp_dir: Path, db_version: int) -> None:
+    blocks = bt.get_consecutive_blocks(3)
+    async with PathDBConnection(db_version) as db_wrapper:
+        block_store = await store_with_blocks(db_wrapper, tmp_dir, bt, blocks)
+        await block_store.replace_proof(blocks[2].header_hash, fully_compact(blocks[2]))
+        await block_store.rollback(0)
+        # the flag describes the stored block, not whether it's in the main chain
+        assert await block_store.is_fully_compactified(blocks[1].header_hash) is False
+        assert await block_store.is_fully_compactified(blocks[2].header_hash) is True
+
+
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+async def test_reload_full_block_refreshes_stale_cache(bt: BlockTools, tmp_dir: Path, db_version: int) -> None:
+    [block] = bt.get_consecutive_blocks(1)
+    async with PathDBConnection(db_version) as db_wrapper:
+        block_store = await store_with_blocks(db_wrapper, tmp_dir, bt, [block])
+        compact = fully_compact(block)
+        await block_store.replace_proof(block.header_hash, compact)
+        # a get_full_block() that read the DB before the replacement
+        block_store.block_cache.put(block.header_hash, block)
+        assert await block_store.get_full_block(block.header_hash) == block
+        assert await block_store.reload_full_block(block.header_hash) == compact
+        assert await block_store.get_full_block(block.header_hash) == compact
+        assert await block_store.reload_full_block(bytes32.zeros) is None

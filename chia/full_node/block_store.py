@@ -231,6 +231,22 @@ class BlockStore:
             return block
         return None
 
+    async def reload_full_block(self, header_hash: bytes32) -> FullBlock | None:
+        """
+        Reads the committed block from the DB, bypassing the block cache, and
+        refreshes the cache with it. get_full_block() can race with
+        replace_proof() and leave the older block in the cache. The caller must
+        hold Blockchain.compact_proof_lock, so that no proof is replaced
+        between the read and the cache update.
+        """
+        async with self.db_wrapper.reader_no_transaction() as conn:
+            row = await execute_fetchone(conn, "SELECT block from full_blocks WHERE header_hash=?", (header_hash,))
+        if row is None:
+            return None
+        block = decompress(row[0])
+        self.block_cache.put(header_hash, block)
+        return block
+
     async def get_full_block_bytes(self, header_hash: bytes32) -> bytes | None:
         cached = self.block_cache.get(header_hash)
         if cached is not None:
@@ -553,7 +569,10 @@ class BlockStore:
             await conn.execute("INSERT OR REPLACE INTO current_peak VALUES(?, ?)", (0, header_hash))
 
     async def is_fully_compactified(self, header_hash: bytes32) -> bool | None:
-        async with self.db_wrapper.writer_maybe_transaction() as conn:
+        # This is an advisory pre-filter, so it must not wait for the writer.
+        # The answer can be stale as soon as it's returned. Callers about to
+        # replace a proof check again, under Blockchain.compact_proof_lock.
+        async with self.db_wrapper.reader_no_transaction() as conn:
             async with conn.execute(
                 "SELECT is_fully_compactified from full_blocks WHERE header_hash=?", (header_hash,)
             ) as cursor:

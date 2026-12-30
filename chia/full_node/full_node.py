@@ -10,6 +10,7 @@ import random
 import time
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from enum import Enum
 from multiprocessing.context import BaseContext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast, final
@@ -163,6 +164,12 @@ class WalletUpdate:
     peak: Peak
     coin_records: list[CoinRecord]
     hints: dict[bytes32, bytes32]
+
+
+class ReplaceProofResult(Enum):
+    REPLACED = 1
+    ALREADY_COMPACT = 2
+    NOT_FOUND = 3
 
 
 @final
@@ -3322,7 +3329,7 @@ class FullNode:
         )
 
     async def _needs_compact_proof(
-        self, vdf_info: VDFInfo, header_block: HeaderBlock, field_vdf: CompressibleVDFField
+        self, vdf_info: VDFInfo, header_block: HeaderBlock | FullBlock, field_vdf: CompressibleVDFField
     ) -> bool:
         if field_vdf == CompressibleVDFField.CC_EOS_VDF:
             for sub_slot in header_block.finished_sub_slots:
@@ -3404,17 +3411,21 @@ class FullNode:
             self.log.info(f"Duplicate compact proof. Height: {height}. Header hash: {header_hash}.")
         return is_new_proof
 
-    # returns True if we ended up replacing the proof, and False otherwise
+    # must be called with blockchain.compact_proof_lock held
     async def _replace_proof(
         self,
         vdf_info: VDFInfo,
         vdf_proof: VDFProof,
         header_hash: bytes32,
         field_vdf: CompressibleVDFField,
-    ) -> bool:
-        block = await self.block_store.get_full_block(header_hash)
+    ) -> ReplaceProofResult:
+        # The checks in _can_accept_compact_proof() ran before we got
+        # compact_proof_lock and may have used a stale read or a stale cached
+        # block. Every proof replacement holds this lock, so the committed
+        # block we load here is current until we write it back.
+        block = await self.block_store.reload_full_block(header_hash)
         if block is None:
-            return False
+            return ReplaceProofResult.NOT_FOUND
 
         new_block = None
 
@@ -3447,10 +3458,12 @@ class FullNode:
             if block.reward_chain_block.challenge_chain_ip_vdf == vdf_info:
                 new_block = block.replace(challenge_chain_ip_proof=vdf_proof)
         if new_block is None:
-            return False
+            return ReplaceProofResult.NOT_FOUND
+        if not await self._needs_compact_proof(vdf_info, block, field_vdf):
+            return ReplaceProofResult.ALREADY_COMPACT
         try:
             await self.block_store.replace_proof(header_hash, new_block)
-            return True
+            return ReplaceProofResult.REPLACED
         except BaseException as e:
             self.log.error(
                 f"_replace_proof error replacing proof for block {block.header_hash} height {block.height}:"
@@ -3470,8 +3483,11 @@ class FullNode:
         ):
             return None
         async with self.blockchain.compact_proof_lock:
-            replaced = await self._replace_proof(request.vdf_info, request.vdf_proof, request.header_hash, field_vdf)
-        if not replaced:
+            result = await self._replace_proof(request.vdf_info, request.vdf_proof, request.header_hash, field_vdf)
+        if result == ReplaceProofResult.ALREADY_COMPACT:
+            self.log.debug(f"Compact proof already stored. Height: {request.height}")
+            return None
+        if result == ReplaceProofResult.NOT_FOUND:
             self.log.error(f"Could not replace compact proof: {request.height}")
             return None
         self.log.info(f"Replaced compact proof at height {request.height}")
@@ -3557,8 +3573,11 @@ class FullNode:
         async with self.blockchain.compact_proof_lock:
             if self.blockchain.seen_compact_proofs(request.vdf_info, request.height):
                 return None
-            replaced = await self._replace_proof(request.vdf_info, request.vdf_proof, request.header_hash, field_vdf)
-        if not replaced:
+            result = await self._replace_proof(request.vdf_info, request.vdf_proof, request.header_hash, field_vdf)
+        if result == ReplaceProofResult.ALREADY_COMPACT:
+            self.log.debug(f"Compact proof already stored. Height: {request.height}")
+            return None
+        if result == ReplaceProofResult.NOT_FOUND:
             self.log.error(f"Could not replace compact proof: {request.height}")
             return None
         msg = make_msg(
