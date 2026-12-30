@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -8,9 +9,12 @@ from chia_rs import FullBlock
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32
 
+from chia._tests.util.time_out_assert import time_out_assert
 from chia.consensus.block_body_validation import ForkInfo
 from chia.full_node.block_store import BlockStore
 from chia.protocols import full_node_protocol, timelord_protocol
+from chia.protocols.outbound_message import Message
+from chia.protocols.protocol_message_types import ProtocolMessageTypes
 from chia.server.server import ChiaServer
 from chia.server.ws_connection import WSChiaConnection
 from chia.simulator.block_tools import BlockTools
@@ -185,3 +189,56 @@ async def test_proof_replaced_while_block_reorged_out(
     assert not await full_node._can_accept_compact_proof(
         proof.vdf_info, proof.vdf_proof, proof.height, proof.header_hash, CompressibleVDFField.CC_IP_VDF
     )
+
+
+@pytest.mark.limit_consensus_modes(reason="save time")
+@pytest.mark.anyio
+@pytest.mark.parametrize("gossip_first", [True, False])
+async def test_duplicate_proof_from_timelord_and_peer(
+    one_node_one_block: OneNode, monkeypatch: pytest.MonkeyPatch, gossip_first: bool
+) -> None:
+    node, server, bt = one_node_one_block
+    full_node = node.full_node
+    block = (await add_chain(node, bt))[1]
+    proof = ip_proof(bt, block)
+    response = full_node_protocol.RespondCompactVDF(
+        proof.height, proof.header_hash, proof.field_vdf, proof.vdf_info, proof.vdf_proof
+    )
+    peer = cast(WSChiaConnection, SimpleNamespace(peer_node_id=bytes32.zeros))
+    accepted = 0
+    writes = 0
+    broadcasts = 0
+    can_accept = full_node._can_accept_compact_proof
+    replace_proof = full_node.block_store.replace_proof
+
+    async def counting_can_accept(*args: object) -> bool:
+        nonlocal accepted
+        ret = await can_accept(*args)  # type: ignore[arg-type]
+        accepted += ret
+        return ret
+
+    async def counting_replace(header_hash: bytes32, new_block: FullBlock) -> None:
+        nonlocal writes
+        writes += 1
+        await replace_proof(header_hash, new_block)
+
+    async def counting_send(messages: list[Message], *args: object) -> None:
+        nonlocal broadcasts
+        broadcasts += sum(m.type == ProtocolMessageTypes.new_compact_vdf.value for m in messages)
+
+    monkeypatch.setattr(full_node, "_can_accept_compact_proof", counting_can_accept)
+    monkeypatch.setattr(full_node.block_store, "replace_proof", counting_replace)
+    monkeypatch.setattr(server, "send_to_all", counting_send)
+
+    handlers = [full_node.add_compact_vdf(response, peer), full_node.add_compact_proof_of_time(proof)]
+    if not gossip_first:
+        handlers.reverse()
+    async with full_node.blockchain.compact_proof_lock:
+        tasks = []
+        for count, handler in enumerate(handlers, start=1):
+            tasks.append(create_referenced_task(handler))
+            await time_out_assert(10, lambda: accepted, count)
+        await asyncio.sleep(0.1)
+        assert writes == 0
+    await asyncio.gather(*tasks)
+    assert (writes, broadcasts) == (1, 1)
