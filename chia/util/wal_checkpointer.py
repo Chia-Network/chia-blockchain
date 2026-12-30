@@ -101,6 +101,16 @@ class WalCheckpointer:
         # before writing can fail with SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT if
         # TRUNCATE runs between its first read and write, so truncate only while
         # no writer holds the wrapper lock.
+        #
+        # PASSIVE only syncs the database file if no commit landed while it ran.
+        # Otherwise TRUNCATE would have to write the new frames and do that whole
+        # sync itself, with the writer lock held. The commit has already queued
+        # another PASSIVE, which does both without the lock, so leave the truncate
+        # to that pass. There must be no await between this check and taking the
+        # lock.
+        if self._commit_event.is_set():
+            log.debug("background WAL truncate deferred: commit during checkpoint")
+            return
         if self._writer_lock is None:
             await self._truncate_wal()
             return

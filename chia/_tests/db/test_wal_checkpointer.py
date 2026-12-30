@@ -4,7 +4,8 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
-from collections.abc import AsyncGenerator, Iterable
+import struct
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, TextIO, cast
 
@@ -554,6 +555,101 @@ async def test_truncate_skips_with_woken_waiter(tmp_path: Path) -> None:
         if checkpointer is not None:
             await asyncio.wait_for(checkpointer.close(), timeout=1)
         await connection.close()
+
+
+def _wal_index_frames(db_path: Path) -> tuple[int, int]:
+    # WalIndexHdr.mxFrame and WalCkptInfo.nBackfill, in native byte order.
+    # See "WAL-Index File Format" in the SQLite documentation.
+    with Path(f"{db_path}-shm").open("rb", buffering=0) as file:
+        header = file.read(100)
+    return struct.unpack_from("=I", header, 16)[0], struct.unpack_from("=I", header, 96)[0]
+
+
+class _HookedResult:
+    def __init__(self, inner: Any, before: Callable[[], None], after: Callable[[], Awaitable[None]]) -> None:
+        self._inner = inner
+        self._before = before
+        self._after = after
+
+    async def __aenter__(self) -> Any:
+        self._before()
+        cursor = await self._inner.__aenter__()
+        await self._after()
+        return cursor
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return bool(await self._inner.__aexit__(exc_type, exc, tb))
+
+
+class _CommitDuringPassiveConnection:
+    """
+    Makes commits land after PASSIVE took its snapshot of the WAL and before the
+    checkpointer sees the result. Records the order of the checkpoints, and how
+    many frames each TRUNCATE still has to write to the database.
+    """
+
+    def __init__(self, inner: aiosqlite.Connection, db_path: Path, commit: Callable[[], Awaitable[None]]) -> None:
+        self._connection = inner
+        self._db_path = db_path
+        self._commit = commit
+        self.commits_left = 0
+        self.modes: list[str] = []
+        self.truncate_backlogs: list[int] = []
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        result = self._connection.execute(sql, parameters)
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            return _HookedResult(result, lambda: self.modes.append("PASSIVE"), self._after_passive)
+        if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+            return _HookedResult(result, self._before_truncate, self._after_truncate)
+        return result
+
+    async def _after_passive(self) -> None:
+        if self.commits_left > 0:
+            self.commits_left -= 1
+            await self._commit()
+
+    def _before_truncate(self) -> None:
+        self.modes.append("TRUNCATE")
+        max_frame, backfilled = _wal_index_frames(self._db_path)
+        self.truncate_backlogs.append(max_frame - backfilled)
+
+    async def _after_truncate(self) -> None:
+        pass
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("commits", [1, 3])
+async def test_commit_during_passive_defers_truncate(tmp_path: Path, commits: int) -> None:
+    db_path = tmp_path / "commit-during-passive.sqlite"
+    wal_path = Path(f"{db_path}-wal")
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        await _insert_payload(db_wrapper, 1, create_table=True)
+        await time_out_assert(5, lambda: wal_path.stat().st_size == 0)
+
+        async def commit() -> None:
+            # would deadlock if PASSIVE ran with the writer lock held
+            await asyncio.wait_for(_insert_payload(db_wrapper, 1), timeout=5)
+
+        hooked = _CommitDuringPassiveConnection(checkpointer._connection, db_path, commit)
+        hooked.commits_left = commits
+        checkpointer._connection = cast(aiosqlite.Connection, hooked)
+
+        await _insert_payload(db_wrapper, 64)
+        await time_out_assert(5, lambda: "TRUNCATE" in hooked.modes and wal_path.stat().st_size == 0)
+        await checkpointer.close()
+
+        # each overtaken PASSIVE is followed by another one, not by TRUNCATE
+        assert hooked.modes == ["PASSIVE"] * (commits + 1) + ["TRUNCATE"]
+        # nothing was left for TRUNCATE to write or sync under the writer lock
+        assert hooked.truncate_backlogs == [0]
+        assert not db_wrapper._lock.locked()
+
+        async with db_wrapper.reader_no_transaction() as reader:
+            async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+                assert tuple(await cursor.fetchone() or ()) == (1 + 64 + commits,)
 
 
 @pytest.mark.anyio
