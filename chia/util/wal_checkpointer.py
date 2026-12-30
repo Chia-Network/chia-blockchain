@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import sqlite3
 import time
+from pathlib import Path
 
 import aiosqlite
 
@@ -27,8 +29,10 @@ class WalCheckpointer:
         warn_wal_frames: int = DEFAULT_WARN_WAL_FRAMES,
         warn_interval: float = DEFAULT_WARN_INTERVAL_S,
         writer_lock: asyncio.Lock | None = None,
+        db_path: str | Path | None = None,
     ) -> None:
         self._connection = connection
+        self._wal_path = None if db_path is None else str(db_path) + "-wal"
         self._periodic_interval = periodic_interval
         self._warn_wal_frames = warn_wal_frames
         self._warn_interval = warn_interval
@@ -111,6 +115,15 @@ class WalCheckpointer:
             self._warn_wal_frames,
         )
 
+    def _wal_file_reached_limit(self) -> bool:
+        if self._wal_path is None:
+            return False
+        try:
+            size = os.stat(self._wal_path).st_size
+        except OSError:
+            return False
+        return size >= 32 + self._warn_wal_frames * (4096 + 24)
+
     async def _truncate_wal_if_writer_idle(self, log_frames: int = 0) -> None:
         # DBWrapper2.writer() starts a deferred SAVEPOINT. A transaction that reads
         # before writing can fail with SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT if
@@ -122,10 +135,12 @@ class WalCheckpointer:
         # sync itself, with the writer lock held. The commit has already queued
         # another PASSIVE, which does both without the lock, so leave the truncate
         # to that pass unless the WAL has reached the frame limit, where continued
-        # deferral would let the WAL grow without bound. There must be no await
-        # between this check and taking the lock.
+        # deferral would let the WAL grow without bound. After a WAL restart,
+        # log_frames can be small while the physical file is large, so also check
+        # the WAL file size. There must be no await between this check and taking
+        # the lock.
         commit_during_checkpoint = self._commit_event.is_set()
-        if commit_during_checkpoint and log_frames < self._warn_wal_frames:
+        if commit_during_checkpoint and log_frames < self._warn_wal_frames and not self._wal_file_reached_limit():
             log.debug("background WAL truncate deferred: commit during checkpoint")
             return
         if self._writer_lock is None:

@@ -1235,3 +1235,180 @@ async def test_sqlite_node_stores_invalid_writer_cache_size(tmp_path: Path, inva
     with pytest.raises(ValueError, match="writer_cache_size_kib must be a positive integer"):
         async with sqlite_node_stores(config, tmp_path)():
             pass
+
+
+class _WalRestartPassiveRecord:
+    def __init__(self, row: tuple[Any, ...], wal_size: int, truncate_attempts: int) -> None:
+        self.row = row
+        self.wal_size = wal_size
+        self.truncate_attempts = truncate_attempts
+
+
+class _WalRestartCursor:
+    def __init__(self, cursor: Any, owner: _WalRestartConnection) -> None:
+        self._cursor = cursor
+        self._owner = owner
+
+    async def fetchone(self) -> Any:
+        owner = self._owner
+        row = await self._cursor.fetchone()
+        owner.records.append(
+            _WalRestartPassiveRecord(
+                tuple(row) if row is not None else (),
+                owner.wal_path.stat().st_size,
+                len(owner.truncate_writer_lock_states),
+            )
+        )
+        checkpoint_count = len(owner.records)
+        if checkpoint_count >= owner.checkpoint_limit or owner.truncate_writer_lock_states:
+            owner.done.set()
+            await asyncio.Event().wait()
+        if checkpoint_count == 1:
+            # Keep the writer lock held while the first complete PASSIVE is handled.
+            await owner.writer_lock.acquire()
+        else:
+            # Commit after PASSIVE took its snapshot and before its result is returned.
+            await asyncio.wait_for(_insert_payload(owner.db_wrapper, 1), timeout=5)
+            owner.commits += 1
+        return row
+
+
+class _WalRestartPassiveResult:
+    def __init__(self, inner: Any, owner: _WalRestartConnection) -> None:
+        self._inner = inner
+        self._owner = owner
+        self._cursor: Any = None
+
+    async def __aenter__(self) -> _WalRestartCursor:
+        await self._owner.gate.wait()
+        self._cursor = await self._inner.__aenter__()
+        return _WalRestartCursor(self._cursor, self._owner)
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return bool(await self._inner.__aexit__(exc_type, exc, tb))
+
+
+class _WalRestartTruncateResult:
+    def __init__(self, inner: Any, owner: _WalRestartConnection) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    async def __aenter__(self) -> Any:
+        self._owner.truncate_writer_lock_states.append(self._owner.writer_lock.locked())
+        return await self._inner.__aenter__()
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return bool(await self._inner.__aexit__(exc_type, exc, tb))
+
+
+class _WalRestartConnection:
+    def __init__(
+        self,
+        inner: aiosqlite.Connection,
+        db_wrapper: DBWrapper2,
+        wal_path: Path,
+        checkpoint_limit: int,
+        gate: asyncio.Event,
+    ) -> None:
+        self._inner = inner
+        self.db_wrapper = db_wrapper
+        self.wal_path = wal_path
+        self.checkpoint_limit = checkpoint_limit
+        self.gate = gate
+        self.writer_lock = db_wrapper._lock
+        self.records: list[_WalRestartPassiveRecord] = []
+        self.truncate_writer_lock_states: list[bool] = []
+        self.commits = 0
+        self.done = asyncio.Event()
+
+    def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        result = self._inner.execute(sql, parameters)
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            return _WalRestartPassiveResult(result, self)
+        if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+            return _WalRestartTruncateResult(result, self)
+        return result
+
+
+@pytest.mark.anyio
+async def test_truncate_after_wal_restart_when_file_reaches_limit(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "wal-restart-limit.sqlite"
+    wal_path = Path(f"{db_path}-wal")
+    limit = 50
+    checkpoint_limit = 10
+    async with DBWrapper2.managed(db_path, wal_background_checkpoint=True) as db_wrapper:
+        checkpointer = db_wrapper._wal_checkpointer
+        assert checkpointer is not None
+        await _insert_payload(db_wrapper, 1, create_table=True)
+        await time_out_assert(5, lambda: wal_path.stat().st_size == 0)
+
+        checkpointer._warn_wal_frames = limit
+        checkpointer._warn_interval = 3600.0
+        page_size = await _pragma_int(db_wrapper._write_connection, "page_size")
+        frame_size = page_size + 24
+        gate = asyncio.Event()
+        original_connection = checkpointer._connection
+        wrapper = _WalRestartConnection(original_connection, db_wrapper, wal_path, checkpoint_limit, gate)
+        checkpointer._connection = cast(aiosqlite.Connection, wrapper)
+
+        original_truncate = checkpointer._truncate_wal_if_writer_idle
+        first_check_processed = asyncio.Event()
+
+        async def record_first_truncate_check(*args: Any, **kwargs: Any) -> None:
+            try:
+                await original_truncate(*args, **kwargs)
+            finally:
+                first_check_processed.set()
+
+        setattr(checkpointer, "_truncate_wal_if_writer_idle", record_first_truncate_check)
+        warning_text = "background WAL truncate was not deferred because the WAL reached the frame limit"
+        try:
+            with caplog.at_level(logging.DEBUG, logger="chia.util.wal_checkpointer"):
+                await _insert_payload(db_wrapper, 200)
+                gate.set()
+                await asyncio.wait_for(first_check_processed.wait(), timeout=5)
+                assert len(wrapper.records) == 1
+                first = wrapper.records[0]
+                assert int(first.row[0]) == 0
+                assert int(first.row[1]) > limit
+                assert int(first.row[2]) == int(first.row[1])
+                assert wrapper.truncate_writer_lock_states == []
+                assert db_wrapper._lock.locked()
+                assert "background WAL truncate skipped: writer lock is held" in caplog.text
+
+                db_wrapper._lock.release()
+                await _insert_payload(db_wrapper, 1)
+                await asyncio.wait_for(wrapper.done.wait(), timeout=5)
+
+                assert len(wrapper.records) > 1
+                assert len(wrapper.records) <= checkpoint_limit
+                for record in wrapper.records[1:]:
+                    assert int(record.row[1]) < limit
+
+                before_truncate = [record for record in wrapper.records if record.truncate_attempts == 0]
+                assert before_truncate
+                assert all(record.wal_size > limit * frame_size for record in before_truncate)
+
+                assert wrapper.truncate_writer_lock_states
+                assert all(wrapper.truncate_writer_lock_states)
+                assert caplog.text.count(warning_text) == 1
+                assert "log_frames=" in caplog.text
+                assert f"limit={limit}" in caplog.text
+                assert not db_wrapper._lock.locked()
+        finally:
+            gate.set()
+            setattr(checkpointer, "_truncate_wal_if_writer_idle", original_truncate)
+            if not checkpointer._task.done():
+                checkpointer._task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await checkpointer._task
+            if db_wrapper._lock.locked():
+                db_wrapper._lock.release()
+            checkpointer._connection = original_connection
+
+        async with db_wrapper.reader_no_transaction() as reader:
+            async with reader.execute("SELECT COUNT(*) FROM payload") as cursor:
+                assert tuple(await cursor.fetchone() or ()) == (1 + 200 + 1 + wrapper.commits,)
