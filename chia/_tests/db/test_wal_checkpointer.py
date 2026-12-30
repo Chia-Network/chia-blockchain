@@ -432,12 +432,7 @@ async def test_concurrent_read_then_write_writer_with_truncating_checkpointer(tm
 
             if iteration % 4 == 3:
                 target = _successful_truncations(recorder) + 1
-                deadline = asyncio.get_running_loop().time() + 2.0
-                while _successful_truncations(recorder) < target:
-                    assert asyncio.get_running_loop().time() < deadline, (
-                        "expected a WAL truncation between writer transactions"
-                    )
-                    await asyncio.sleep(0.002)
+                await time_out_assert(2, lambda: _successful_truncations(recorder) >= target)
 
         assert busy_failures == 0
         assert completed_transactions == 32
@@ -566,10 +561,17 @@ def _wal_index_frames(db_path: Path) -> tuple[int, int]:
 
 
 class _HookedResult:
-    def __init__(self, inner: Any, before: Callable[[], None], after: Callable[[], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        before: Callable[[], None],
+        after: Callable[[], Awaitable[None]],
+        after_exit: Callable[[], None] | None = None,
+    ) -> None:
         self._inner = inner
         self._before = before
         self._after = after
+        self._after_exit = after_exit
 
     async def __aenter__(self) -> Any:
         self._before()
@@ -578,7 +580,10 @@ class _HookedResult:
         return cursor
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        return bool(await self._inner.__aexit__(exc_type, exc, tb))
+        result = bool(await self._inner.__aexit__(exc_type, exc, tb))
+        if self._after_exit is not None:
+            self._after_exit()
+        return result
 
 
 class _CommitDuringPassiveConnection:
@@ -595,11 +600,17 @@ class _CommitDuringPassiveConnection:
         self.commits_left = 0
         self.modes: list[str] = []
         self.truncate_backlogs: list[int] = []
+        self.completed_passives = 0
 
     def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
         result = self._connection.execute(sql, parameters)
         if sql == "PRAGMA wal_checkpoint(PASSIVE)":
-            return _HookedResult(result, lambda: self.modes.append("PASSIVE"), self._after_passive)
+            return _HookedResult(
+                result,
+                lambda: self.modes.append("PASSIVE"),
+                self._after_passive,
+                self._after_passive_exit,
+            )
         if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
             return _HookedResult(result, self._before_truncate, self._after_truncate)
         return result
@@ -608,6 +619,9 @@ class _CommitDuringPassiveConnection:
         if self.commits_left > 0:
             self.commits_left -= 1
             await self._commit()
+
+    def _after_passive_exit(self) -> None:
+        self.completed_passives += 1
 
     def _before_truncate(self) -> None:
         self.modes.append("TRUNCATE")
@@ -673,12 +687,30 @@ async def test_truncate_not_deferred_when_wal_reaches_limit(
         hooked = _CommitDuringPassiveConnection(checkpointer._connection, db_path, commit)
         checkpointer._connection = cast(aiosqlite.Connection, hooked)
         warning_text = "background WAL truncate was not deferred because the WAL reached the frame limit"
+        truncate_completions = 0
+        original_truncate = checkpointer._truncate_wal_if_writer_idle
+
+        async def count_truncate_completions(*args: Any, **kwargs: Any) -> None:
+            nonlocal truncate_completions
+            await original_truncate(*args, **kwargs)
+            truncate_completions += 1
+
+        setattr(checkpointer, "_truncate_wal_if_writer_idle", count_truncate_completions)
 
         with caplog.at_level(logging.WARNING, logger="chia.util.wal_checkpointer"):
             # Below the limit, a commit during PASSIVE still defers TRUNCATE.
             hooked.commits_left = 1
+            truncate_target = truncate_completions + 1
             await _insert_payload(db_wrapper, 64)
-            await time_out_assert(5, lambda: "TRUNCATE" in hooked.modes and wal_path.stat().st_size == 0)
+            await time_out_assert(
+                5,
+                lambda: (
+                    "TRUNCATE" in hooked.modes
+                    and wal_path.stat().st_size == 0
+                    and truncate_completions >= truncate_target
+                    and not db_wrapper._lock.locked()
+                ),
+            )
             assert hooked.modes == ["PASSIVE", "PASSIVE", "TRUNCATE"]
             assert hooked.truncate_backlogs == [0]
             assert warning_text not in caplog.text
@@ -691,12 +723,21 @@ async def test_truncate_not_deferred_when_wal_reaches_limit(
                 hooked.modes.clear()
                 hooked.truncate_backlogs.clear()
                 hooked.commits_left = 1
+                passive_target = hooked.completed_passives + 2
+                truncate_target = truncate_completions + 1
                 await _insert_payload(db_wrapper, 64)
-                await time_out_assert(5, lambda: "TRUNCATE" in hooked.modes and wal_path.stat().st_size == 0)
+                await time_out_assert(
+                    5,
+                    lambda: (
+                        "TRUNCATE" in hooked.modes
+                        and wal_path.stat().st_size == 0
+                        and truncate_completions >= truncate_target
+                        and hooked.completed_passives >= passive_target
+                        and not db_wrapper._lock.locked()
+                    ),
+                )
                 assert hooked.modes[:2] == ["PASSIVE", "TRUNCATE"], hooked.modes
                 assert hooked.truncate_backlogs[0] > 0
-                for _ in range(5):
-                    await asyncio.sleep(0)
             assert caplog.text.count(warning_text) == 1
             assert "log_frames=" in caplog.text
             assert "limit=1" in caplog.text
@@ -907,7 +948,10 @@ async def test_close_cancellation_while_reader_checked_out(tmp_path: Path) -> No
     try:
         async with db_wrapper.reader_no_transaction():
             close_task = create_referenced_task(db_wrapper.close())
-            await asyncio.sleep(0)
+            await time_out_assert(
+                5,
+                lambda: bool(getattr(db_wrapper._read_connections, "_getters", ())) or close_task.done(),
+            )
             assert not close_task.done()
             close_task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1014,8 +1058,10 @@ async def test_wal_checkpointer_close_cancellation_inside_cancel_scope(tmp_path:
     checkpointer._connection = cast(aiosqlite.Connection, paused)
 
     async def release_checkpoint() -> None:
-        await asyncio.sleep(0.05)
-        paused.checkpoint_release.set()
+        try:
+            await time_out_assert(5, lambda: checkpointer._closed)
+        finally:
+            paused.checkpoint_release.set()
 
     releaser = create_referenced_task(release_checkpoint())
     try:
@@ -1029,10 +1075,15 @@ async def test_wal_checkpointer_close_cancellation_inside_cancel_scope(tmp_path:
         assert checkpointer._closed
     finally:
         paused.checkpoint_release.set()
-        await releaser
-        await connection.close()
-        if not checkpointer._closed:
-            await checkpointer.close()
+        try:
+            if not releaser.done():
+                releaser.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await releaser
+        finally:
+            await connection.close()
+            if not checkpointer._closed:
+                await checkpointer.close()
 
 
 @pytest.mark.anyio
@@ -1084,12 +1135,26 @@ async def test_managed_raw_cancel_during_shutdown_drains_reader(tmp_path: Path) 
             checkpointer.notify_commit()
             await asyncio.wait_for(paused.checkpoint_started.wait(), timeout=5)
             allow_exit.set()
-            await time_out_assert(5, lambda: checkpointer._closed)
+            await time_out_assert(5, lambda: managed_task.done() or checkpointer._closed)
+            assert not managed_task.done(), "managed task finished before the checkpoint was released"
+            shielded_wait = getattr(managed_task, "_fut_waiter", None)
             managed_task.cancel()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await time_out_assert(
+                5,
+                lambda: (
+                    managed_task.done()
+                    or (
+                        managed_task.cancelling() > 0
+                        and getattr(managed_task, "_fut_waiter", None) is not None
+                        and getattr(managed_task, "_fut_waiter", None) is not shielded_wait
+                    )
+                ),
+            )
             paused.checkpoint_release.set()
-            await asyncio.wait({managed_task}, timeout=0.2)
+            await time_out_assert(
+                5,
+                lambda: managed_task.done() or bool(getattr(wrapper._read_connections, "_getters", ())),
+            )
             assert not managed_task.done(), "managed task finished before the reader was drained"
             async with reader_connection.execute("SELECT 1") as cursor:
                 assert await cursor.fetchone() == (1,)
