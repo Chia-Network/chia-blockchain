@@ -16,7 +16,7 @@ from chia_rs.sized_ints import uint32, uint64
 from pytest_mock import MockerFixture
 
 from chia._tests.conftest import ConsensusMode
-from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
+from chia._tests.environments.wallet import WalletEnvironment, WalletStateTransition, WalletTestFramework
 from chia._tests.util.setup_nodes import OldSimulatorsAndWallets
 from chia._tests.util.time_out_assert import time_out_assert
 from chia.cmds.wallet import GetDerivationIndexCMD, UpdateDerivationIndexCMD
@@ -37,6 +37,7 @@ from chia.wallet.remote_wallet.remote_wallet import RemoteWallet
 from chia.wallet.singleton import SINGLETON_LAUNCHER_PUZZLE_HASH
 from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.util.transaction_type import TransactionType
+from chia.wallet.util.tx_config import TXConfig
 from chia.wallet.util.wallet_types import WalletType
 from chia.wallet.wallet_coin_record import WalletCoinRecord
 from chia.wallet.wallet_puzzle_store import PuzzleHashWindowTarget
@@ -314,7 +315,13 @@ async def test_commit_transactions_to_db(wallet_environments: WalletTestFramewor
     await wallet_environments.full_node.farm_blocks_to_puzzlehash(count=1, guarantee_transaction_blocks=True)
     await wallet_environments.full_node.wait_for_wallet_synced(wallet_node=env.node, timeout=20)
 
+    await check_committed_coin_rpcs(env, new_txs, wallet_environments.tx_config)
+
+
+async def check_committed_coin_rpcs(env: WalletEnvironment, txs: list[TransactionRecord], tx_config: TXConfig) -> None:
+    """Query the committed spend and remaining coins, then check which RPCs require a peer."""
     rpc_client = env.rpc_client
+    wsm = env.wallet_state_manager
 
     spendable_response = await rpc_client.get_spendable_coins(GetSpendableCoins(wallet_id=uint32(1)))
     assert len(spendable_response.confirmed_records) > 0
@@ -338,6 +345,35 @@ async def test_commit_transactions_to_db(wallet_environments: WalletTestFramewor
     )
     assert height_peak_response.height >= height_response.height
 
+    spent_coin = txs[0].removals[0]
+    request = GetPuzzleAndSolution(coin_name=spent_coin.name()).to_json_dict()
+    response = GetPuzzleAndSolutionResponse.from_json_dict(await rpc_client.fetch("get_puzzle_and_solution", request))
+    assert response.puzzle_reveal != ""
+    assert response.solution != ""
+    with pytest.raises(ValueError, match="not found or not spent"):
+        await rpc_client.fetch("get_puzzle_and_solution", GetPuzzleAndSolution(coin_name=bytes32.zeros).to_json_dict())
+
+    await env.peer_server.close_all_connections()
+    await time_out_assert(5, lambda: len(env.peer_server.get_connections(NodeType.FULL_NODE)), 0)
+    with mock.patch.dict(wsm.config, selected_network="testnet0"):
+        with (
+            mock.patch("chia.simulator.full_node_simulator.FullNodeSimulator.wallet_is_synced", return_value=True),
+            pytest.raises(ValueError, match="not connected"),
+        ):
+            await rpc_client.push_transactions(PushTransactions(transactions=txs, sign=False), tx_config)
+        with pytest.raises(ValueError, match="not connected"):
+            await rpc_client.select_coins(SelectCoins(wallet_id=uint32(1), amount=uint64(1)))
+        with pytest.raises(ValueError, match="not connected"):
+            await rpc_client.get_spendable_coins(GetSpendableCoins(wallet_id=uint32(1)))
+        with pytest.raises(ValueError, match="not connected"):
+            await rpc_client.get_coin_records_by_names(GetCoinRecordsByNames(names=[coin_name]))
+
+    with (
+        mock.patch.dict(wsm.config, selected_network="simulator0"),
+        pytest.raises(ValueError, match="No full node peers connected"),
+    ):
+        await rpc_client.get_coin_records_by_names(GetCoinRecordsByNames(names=[coin_name]))
+
 
 @pytest.mark.parametrize(
     "wallet_environments",
@@ -346,26 +382,23 @@ async def test_commit_transactions_to_db(wallet_environments: WalletTestFramewor
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.anyio
-async def test_confirming_txs_not_ours(wallet_environments: WalletTestFramework) -> None:
-    env_1 = wallet_environments.environments[0]
-    env_2 = wallet_environments.environments[1]
+async def test_confirm_foreign_spends_with_and_without_remote_interest(
+    wallet_environments: WalletTestFramework,
+) -> None:
+    owner, submitter = wallet_environments.environments
+    tx_config = wallet_environments.tx_config
 
-    # Some transaction, doesn't matter what
-    async with env_1.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=False) as action_scope:
-        await env_1.xch_wallet.generate_signed_transaction(
-            [uint64(1)],
-            [await action_scope.get_puzzle_hash(env_1.wallet_state_manager)],
-            action_scope,
-        )
+    async def self_spend(amount: uint64) -> TransactionRecord:
+        async with owner.wallet_state_manager.new_action_scope(tx_config, push=False) as scope:
+            await owner.xch_wallet.generate_signed_transaction(
+                [amount], [await scope.get_puzzle_hash(owner.wallet_state_manager)], scope
+            )
+        [tx] = scope.side_effects.transactions
+        return tx
 
-    await env_2.rpc_client.push_transactions(
-        PushTransactions(
-            transactions=action_scope.side_effects.transactions,
-            sign=False,
-        ),
-        wallet_environments.tx_config,
-    )
-
+    # First relay a spend without tracking any of the owner's coins.
+    tx = await self_spend(uint64(1))
+    await submitter.rpc_client.push_transactions(PushTransactions(transactions=[tx], sign=False), tx_config)
     await wallet_environments.process_pending_states(
         [
             WalletStateTransition(
@@ -391,86 +424,43 @@ async def test_confirming_txs_not_ours(wallet_environments: WalletTestFramework)
         ]
     )
 
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 2, "blocks_needed": [1, 1], "trusted": True, "reuse_puzhash": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_confirming_txs_not_ours_with_remote_interest_coin(wallet_environments: WalletTestFramework) -> None:
-    """When a REMOTE-only coin record receives a spent update,
-    the spent status must be persisted without relying on network calls that
-    could fail and roll back the DB transaction.
-
-    Two environments are required because the REMOTE interest-only code path
-    in ``_add_coin_states`` is only reachable when ``get_wallet_identifier_for_puzzle_hash``
-    returns ``None`` — i.e. the coin's puzzle hash doesn't belong to any wallet
-    in this WSM's puzzle store.  If we used a single environment, the standard
-    wallet would already claim the puzzle hash, ``wallet_identifier`` would be
-    non-None, and the local-record REMOTE fallback (+ subsequent spent short-circuit)
-    would never execute.
-
-    env_1 owns the coins and builds the transaction; env_2 only has REMOTE
-    interest in the removal coin, guaranteeing the REMOTE path is taken when the
-    spent update arrives.
-    """
-    env_1 = wallet_environments.environments[0]
-    env_2 = wallet_environments.environments[1]
-
-    # env_1 builds but does NOT push the tx; env_2 will push it later.
-    async with env_1.wallet_state_manager.new_action_scope(wallet_environments.tx_config, push=False) as action_scope:
-        await env_1.xch_wallet.generate_signed_transaction(
-            [uint64(1)],
-            [await action_scope.get_puzzle_hash(env_1.wallet_state_manager)],
-            action_scope,
-        )
-
-    [tx] = action_scope.side_effects.transactions
+    # Now relay a spend after registering REMOTE interest. Its puzzle hash still belongs
+    # only to the owner, so the submitter must update the existing interest-only record.
+    tx = await self_spend(uint64(2))
     [removed_coin] = tx.removals
-
-    # Register interest in the removal coin to force the REMOTE interest-only branch.
-    # Creating via RPC also covers the create_new_wallet endpoint for REMOTE_WALLET.
-    response = await env_2.rpc_client.create_new_wallet(
+    response = await submitter.rpc_client.create_new_wallet(
         CreateNewWallet(wallet_type=CreateNewWalletType.REMOTE_WALLET, name="Remote Wallet #1", push=True),
-        tx_config=wallet_environments.tx_config,
+        tx_config=tx_config,
     )
     assert response.type == WalletType.REMOTE.name
-    remote_wallet = env_2.wallet_state_manager.wallets[response.wallet_id]
+    remote_wallet = submitter.wallet_state_manager.wallets[response.wallet_id]
     assert isinstance(remote_wallet, RemoteWallet)
     removed_coin_id = removed_coin.name()
     await remote_wallet.register_remote_coins([removed_coin_id])
 
-    async def remote_record_spent_flag() -> int:
-        record = await env_2.wallet_state_manager.coin_store.get_coin_record(removed_coin_id)
+    async def remote_record_spent_flag() -> bool | None:
+        record = await submitter.wallet_state_manager.coin_store.get_coin_record(removed_coin_id)
         if record is None:
-            return 0
-        return int(record.spent)
+            return None
+        assert record.wallet_id == remote_wallet.id()
+        assert record.wallet_type == WalletType.REMOTE
+        return record.spent
 
-    # The REMOTE interest record should exist and initially be unspent as coin is not yet spent.
-    await time_out_assert(20, remote_record_spent_flag, 0)
+    await time_out_assert(20, remote_record_spent_flag, False)
 
-    await env_2.rpc_client.push_transactions(
-        PushTransactions(
-            transactions=action_scope.side_effects.transactions,
-            sign=False,
-        ),
-        wallet_environments.tx_config,
-    )
+    await submitter.rpc_client.push_transactions(PushTransactions(transactions=[tx], sign=False), tx_config)
 
     async def pending_removal_count() -> int:
-        balance = (await env_2.rpc_client.get_wallet_balance(GetWalletBalance(wallet_id=uint32(1)))).wallet_balance
+        balance = (await submitter.rpc_client.get_wallet_balance(GetWalletBalance(wallet_id=uint32(1)))).wallet_balance
         return int(balance.pending_coin_removal_count)
 
     await time_out_assert(20, pending_removal_count, 1)
-
+    await wallet_environments.full_node.wait_transaction_records_entered_mempool([tx])
     await wallet_environments.full_node.farm_blocks_to_puzzlehash(count=1, guarantee_transaction_blocks=True)
-    await wallet_environments.full_node.wait_for_wallet_synced(wallet_node=env_2.node, timeout=20)
+    await wallet_environments.full_node.wait_for_wallet_synced(wallet_node=submitter.node, timeout=20)
 
     await time_out_assert(20, pending_removal_count, 0)
-    # Regression check: spent updates for existing REMOTE records must not be skipped.
-    await time_out_assert(20, remote_record_spent_flag, 1)
+    await time_out_assert(20, remote_record_spent_flag, True)
 
 
 @dataclass
@@ -705,97 +695,6 @@ async def test_get_sync_status(simulator_and_wallet: OldSimulatorsAndWallets, se
     await wallet_server.close_all_connections()
     await time_out_assert(5, lambda: len(wsm.wallet_node.server.get_connections(NodeType.FULL_NODE)), 0)
     assert await wsm.get_sync_status() == SyncStatus.DISCONNECTED
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [1], "trusted": True, "reuse_puzhash": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_rpc_get_puzzle_and_solution(wallet_environments: WalletTestFramework) -> None:
-    env = wallet_environments.environments[0]
-    rpc_client = env.rpc_client
-    wsm = env.wallet_state_manager
-    full_node = wallet_environments.full_node
-
-    async with wsm.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
-        await wsm.main_wallet.generate_signed_transaction(
-            [uint64(1)],
-            [bytes32.zeros],
-            action_scope,
-        )
-
-    [tx] = action_scope.side_effects.transactions
-    spent_coin = tx.removals[0]
-
-    await full_node.wait_transaction_records_entered_mempool([tx])
-    await full_node.farm_blocks_to_puzzlehash(count=1, guarantee_transaction_blocks=True)
-    await full_node.wait_for_wallet_synced(wallet_node=env.node, timeout=20)
-
-    request = GetPuzzleAndSolution(coin_name=spent_coin.name()).to_json_dict()
-    response = GetPuzzleAndSolutionResponse.from_json_dict(await rpc_client.fetch("get_puzzle_and_solution", request))
-    assert response.puzzle_reveal != ""
-    assert response.solution != ""
-
-    with pytest.raises(ValueError, match="not found or not spent"):
-        await rpc_client.fetch("get_puzzle_and_solution", GetPuzzleAndSolution(coin_name=bytes32.zeros).to_json_dict())
-
-
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [{"num_environments": 1, "blocks_needed": [1], "trusted": True, "reuse_puzhash": True}],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_rpc_disconnected_errors(wallet_environments: WalletTestFramework) -> None:
-    """Verify that RPC endpoints raise when the wallet has no full node peers."""
-    env = wallet_environments.environments[0]
-    rpc_client = env.rpc_client
-    wsm = env.wallet_state_manager
-    wsm.config["selected_network"] = "testnet0"
-
-    # Build a dummy PushTransactions request while still connected
-    async with wsm.new_action_scope(wallet_environments.tx_config, push=False) as action_scope:
-        await wsm.main_wallet.generate_signed_transaction([uint64(1)], [bytes32.zeros], action_scope)
-    txs = action_scope.side_effects.transactions
-
-    # Disconnect from all full node peers
-    await env.peer_server.close_all_connections()
-    await time_out_assert(5, lambda: len(wsm.wallet_node.server.get_connections(NodeType.FULL_NODE)), 0)
-
-    # tx_endpoint decorator DISCONNECTED check (line 341)
-    with (
-        mock.patch("chia.simulator.full_node_simulator.FullNodeSimulator.wallet_is_synced", return_value=True),
-        pytest.raises(ValueError, match="not connected"),
-    ):
-        await rpc_client.push_transactions(
-            PushTransactions(transactions=txs, sign=False),
-            wallet_environments.tx_config,
-        )
-
-    # select_coins DISCONNECTED check
-    with pytest.raises(ValueError, match="not connected"):
-        await rpc_client.select_coins(SelectCoins(wallet_id=uint32(1), amount=uint64(1)))
-
-    # get_spendable_coins DISCONNECTED check
-    with pytest.raises(ValueError, match="not connected"):
-        await rpc_client.get_spendable_coins(GetSpendableCoins(wallet_id=uint32(1)))
-
-    # get_coin_records_by_names DISCONNECTED check
-    with pytest.raises(ValueError, match="not connected"):
-        await rpc_client.get_coin_records_by_names(GetCoinRecordsByNames(names=[bytes32.zeros]))
-
-    # Check the no-peers early exit.
-    original_network = wsm.config["selected_network"]
-    wsm.config["selected_network"] = "simulator0"
-    try:
-        with pytest.raises(ValueError, match="No full node peers connected"):
-            await rpc_client.get_coin_records_by_names(GetCoinRecordsByNames(names=[bytes32.zeros]))
-    finally:
-        wsm.config["selected_network"] = original_network
 
 
 @pytest.mark.parametrize(

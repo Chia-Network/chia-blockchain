@@ -12,7 +12,7 @@ from chia._tests.conftest import SOFTFORK_HEIGHTS
 from chia._tests.environments.wallet import WalletStateTransition, WalletTestFramework
 from chia._tests.util.get_name_puzzle_conditions import NPCResult, get_name_puzzle_conditions
 from chia._tests.util.time_out_assert import time_out_assert
-from chia._tests.wallet.cat_wallet.test_cat_wallet import mint_cat
+from chia._tests.wallet.cat_wallet.test_cat_wallet import mint_cat, mint_cat_variants
 from chia._tests.wallet.vc_wallet.test_vc_wallet import mint_cr_cat
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.full_node.bundle_tools import simple_solution_generator
@@ -53,117 +53,15 @@ async def get_trade_and_status(trade_manager: TradeManager, trade: TradeRecord) 
     raise ValueError("Couldn't find the trade record")
 
 
-# This deliberate parameterization may at first look like we're neglecting quite a few cases.
-# However, active_softfork_height is only used is the case where we test aggregation.
-# We do not test aggregation in a number of cases because it's not correlated with a lot of these parameters.
-# So to avoid the overhead of start up for identical tests, we only change the softfork param for the tests that use it.
-# To pin down the behavior that we intend to eventually deprecate, it only gets one test case.
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "wallet_environments,credential_restricted,active_softfork_height",
-    [
-        (
-            {
-                "num_environments": 2,
-                "trusted": True,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": True,
-                "reorg_exempt": True,
-            },
-            True,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": True,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": True,
-                "reorg_exempt": True,
-            },
-            False,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": True,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": False,
-                "reorg_exempt": True,
-            },
-            True,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": False,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": True,
-                "reorg_exempt": True,
-            },
-            True,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": False,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": False,
-                "reorg_exempt": True,
-            },
-            False,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": False,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": True,
-                "reorg_exempt": True,
-            },
-            False,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        (
-            {
-                "num_environments": 2,
-                "trusted": False,
-                "blocks_needed": [1, 1],
-                "reuse_puzhash": False,
-                "reorg_exempt": True,
-            },
-            True,
-            SOFTFORK_HEIGHTS[0],
-        ),
-        *(
-            (
-                {
-                    "num_environments": 2,
-                    "trusted": True,
-                    "blocks_needed": [1, 1],
-                    "reuse_puzhash": False,
-                    "reorg_exempt": True,
-                },
-                False,
-                height,
-            )
-            for height in SOFTFORK_HEIGHTS
-        ),
-    ],
-    indirect=["wallet_environments"],
+    "wallet_environments",
+    [{"num_environments": 2, "blocks_needed": [1, 1], "reorg_exempt": True}],
+    indirect=True,
 )
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
+@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet, CRCATWallet])
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
-async def test_cat_trades(
-    wallet_environments: WalletTestFramework,
-    credential_restricted: bool,
-    wallet_type: type[CATWallet],
-    active_softfork_height: uint32,
-) -> None:
+async def test_cat_trades(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
     # Setup
     env_maker = wallet_environments.environments[0]
     env_taker = wallet_environments.environments[1]
@@ -175,12 +73,16 @@ async def test_cat_trades(
     wallet_taker = env_taker.xch_wallet
     full_node = wallet_environments.full_node
 
-    trusted = len(wallet_node_maker.config["trusted_peers"]) > 0
+    credential_restricted = wallet_type is CRCATWallet
 
     # Because making/taking CR-CATs is asymmetrical, approving the hacked together aggregation test will fail
     # The taker is "making" offers that it is approving with a VC which multiple actual makers would never do
     # This is really a test of CATOuterPuzzle anyways and is not correlated with any of our params
-    test_aggregation = not credential_restricted and not wallet_environments.tx_config.reuse_puzhash and trusted
+    test_aggregation = (
+        not credential_restricted
+        and not wallet_environments.tx_config.reuse_puzhash
+        and wallet_environments.trusted_full_node
+    )
     first_offer = None
     second_offer = None
     third_offer = None
@@ -1689,10 +1591,12 @@ async def test_cat_trades(
         assert fifth_offer is not None
         bundle = Offer.aggregate([first_offer, second_offer, third_offer, fourth_offer, fifth_offer]).to_valid_spend()
         program = simple_solution_generator(bundle)
-        result: NPCResult = get_name_puzzle_conditions(
-            program, INFINITE_COST, mempool_mode=True, height=active_softfork_height, constants=DEFAULT_CONSTANTS
-        )
-        assert result.error is None
+        # Only generator validation depends on height; all heights can use the same signed offers.
+        for height in SOFTFORK_HEIGHTS:
+            result: NPCResult = get_name_puzzle_conditions(
+                program, INFINITE_COST, mempool_mode=True, height=uint32(height), constants=DEFAULT_CONSTANTS
+            )
+            assert result.error is None, height
 
 
 @pytest.mark.parametrize(
@@ -2220,60 +2124,32 @@ async def test_trade_conflict(wallet_environments: WalletTestFramework, wallet_t
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_trade_bad_spend(
+async def test_trade_high_fee_and_bad_spend(
     wallet_environments: WalletTestFramework, wallet_type: type[CATWallet], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("chia.wallet.transaction_record.minimum_send_attempts", 1)
-    monkeypatch.setattr("chia.wallet.wallet_transaction_store.minimum_send_attempts", 1)
-    env_maker = wallet_environments.environments[0]
-    env_taker = wallet_environments.environments[1]
+    for env in wallet_environments.environments:
+        env.wallet_aliases = {"xch": 1, "cat": 2, "unsigned cat": 3}
 
-    env_maker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_taker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
+    terms, trade = await _make_cat_sale(wallet_environments, wallet_type, "cat")
+    await _check_high_fee_take(wallet_environments, terms, trade)
 
-    xch_to_cat_amount = uint64(100)
+    # Use another asset so the unsigned take also exercises first-time discovery by the taker.
+    _, unsigned_trade = await _make_cat_sale(wallet_environments, wallet_type, "unsigned cat")
+    await _check_unsigned_take(wallet_environments, unsigned_trade, monkeypatch)
 
-    await mint_cat(
-        wallet_environments,
-        env_maker,
-        "xch",
-        "cat",
-        xch_to_cat_amount,
-        wallet_type,
-        "cat",
-    )
 
-    await wallet_environments.process_pending_states(
-        [
-            # tests in test_cat_wallet.py
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"init": True, "set_remainder": True},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"set_remainder": True},
-                },
-            ),
-            WalletStateTransition(),
-        ]
-    )
+async def _make_cat_sale(
+    wallet_environments: WalletTestFramework, wallet_type: type[CATWallet], cat_alias: str
+) -> tuple[OfferSpecification, TradeRecord]:
+    env_maker, _ = wallet_environments.environments
+    await mint_cat(wallet_environments, env_maker, "xch", cat_alias, uint64(100), wallet_type, cat_alias)
 
     cat_for_chia: OfferSpecification = {
         env_maker.wallet_aliases["xch"]: 1000,
-        env_maker.wallet_aliases["cat"]: -4,
+        env_maker.wallet_aliases[cat_alias]: -4,
     }
 
     trade_manager_maker = env_maker.wallet_state_manager.trade_manager
-    trade_manager_taker = env_taker.wallet_state_manager.trade_manager
-
     async with env_maker.wallet_state_manager.new_action_scope(
         wallet_environments.tx_config, push=False
     ) as action_scope:
@@ -2282,6 +2158,16 @@ async def test_trade_bad_spend(
     assert error is None
     assert success is True
     assert trade_make is not None
+    return cat_for_chia, trade_make
+
+
+async def _check_unsigned_take(
+    wallet_environments: WalletTestFramework, trade_make: TradeRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("chia.wallet.transaction_record.minimum_send_attempts", 1)
+    monkeypatch.setattr("chia.wallet.wallet_transaction_store.minimum_send_attempts", 1)
+    _, env_taker = wallet_environments.environments
+    trade_manager_taker = env_taker.wallet_state_manager.trade_manager
     peer = env_taker.node.get_full_node_peer()
     offer = Offer.from_bytes(trade_make.offer)
     bundle = WalletSpendBundle(coin_spends=offer._bundle.coin_spends, aggregated_signature=G2Element())
@@ -2309,21 +2195,21 @@ async def test_trade_bad_spend(
             WalletStateTransition(
                 pre_block_balance_updates={
                     "xch": {"set_remainder": True},
-                    "cat": {"set_remainder": True},
+                    "unsigned cat": {"set_remainder": True},
                 },
                 post_block_balance_updates={
                     "xch": {},
-                    "cat": {},
+                    "unsigned cat": {},
                 },
             ),
             WalletStateTransition(
                 pre_block_balance_updates={
                     "xch": {"set_remainder": True},
-                    "cat": {"init": True, "set_remainder": True},
+                    "unsigned cat": {"init": True, "set_remainder": True},
                 },
                 post_block_balance_updates={
                     "xch": {},
-                    "cat": {},
+                    "unsigned cat": {},
                 },
             ),
         ],
@@ -2333,78 +2219,11 @@ async def test_trade_bad_spend(
     await time_out_assert(30, get_trade_and_status, TradeStatus.FAILED, trade_manager_taker, tr1)
 
 
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 2,
-            "blocks_needed": [1, 1],
-            "reorg_exempt": True,
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
-@pytest.mark.anyio
-async def test_trade_high_fee(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    env_maker = wallet_environments.environments[0]
-    env_taker = wallet_environments.environments[1]
-
-    env_maker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_taker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-
-    xch_to_cat_amount = uint64(100)
-
-    await mint_cat(
-        wallet_environments,
-        env_maker,
-        "xch",
-        "cat",
-        xch_to_cat_amount,
-        wallet_type,
-        "cat",
-    )
-
-    await wallet_environments.process_pending_states(
-        [
-            # tests in test_cat_wallet.py
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"init": True, "set_remainder": True},
-                },
-                post_block_balance_updates={
-                    "xch": {"set_remainder": True},
-                    "cat": {"set_remainder": True},
-                },
-            ),
-            WalletStateTransition(),
-        ]
-    )
-
-    cat_for_chia: OfferSpecification = {
-        env_maker.wallet_aliases["xch"]: 1000,
-        env_maker.wallet_aliases["cat"]: -4,
-    }
-
-    trade_manager_maker = env_maker.wallet_state_manager.trade_manager
+async def _check_high_fee_take(
+    wallet_environments: WalletTestFramework, cat_for_chia: OfferSpecification, trade_make: TradeRecord
+) -> None:
+    env_maker, env_taker = wallet_environments.environments
     trade_manager_taker = env_taker.wallet_state_manager.trade_manager
-
-    async with env_maker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=False
-    ) as action_scope:
-        success, trade_make, error = await trade_manager_maker.create_offer_for_ids(cat_for_chia, action_scope)
-    await time_out_assert(10, get_trade_and_status, TradeStatus.PENDING_ACCEPT, trade_manager_maker, trade_make)
-    assert error is None
-    assert success is True
-    assert trade_make is not None
     peer = env_taker.node.get_full_node_peer()
     [offer], signing_response = await env_maker.wallet_state_manager.signer.sign_offers(
         [Offer.from_bytes(trade_make.offer)]
@@ -2493,33 +2312,14 @@ async def test_trade_high_fee(wallet_environments: WalletTestFramework, wallet_t
     indirect=True,
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_aggregated_trade_state(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
-    env_maker = wallet_environments.environments[0]
-    env_taker = wallet_environments.environments[1]
+async def test_aggregated_trade_state(wallet_environments: WalletTestFramework) -> None:
+    async for cat in mint_cat_variants(wallet_environments, uint64(100)):
+        await _check_aggregated_trade_state(wallet_environments, cat)
 
-    env_maker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
-    env_taker.wallet_aliases = {
-        "xch": 1,
-        "cat": 2,
-    }
 
-    xch_to_cat_amount = uint64(100)
-
-    await mint_cat(
-        wallet_environments,
-        env_maker,
-        "xch",
-        "cat",
-        xch_to_cat_amount,
-        wallet_type,
-        "cat",
-    )
-
+async def _check_aggregated_trade_state(wallet_environments: WalletTestFramework, cat: CATWallet) -> None:
+    env_maker, env_taker = wallet_environments.environments
     await wallet_environments.process_pending_states(
         [
             # tests in test_cat_wallet.py
@@ -2539,11 +2339,11 @@ async def test_aggregated_trade_state(wallet_environments: WalletTestFramework, 
 
     cat_for_chia: OfferSpecification = {
         env_maker.wallet_aliases["xch"]: 2,
-        env_maker.wallet_aliases["cat"]: -2,
+        cat.id(): -2,
     }
     chia_for_cat: OfferSpecification = {
         env_maker.wallet_aliases["xch"]: -1,
-        env_maker.wallet_aliases["cat"]: 1,
+        cat.id(): 1,
     }
     combined_summary: OfferSpecification = {
         env_maker.wallet_aliases["xch"]: cat_for_chia[env_maker.wallet_aliases["xch"]]

@@ -44,79 +44,7 @@ class TestDLWallet:
     )
     @pytest.mark.limit_consensus_modes
     @pytest.mark.anyio
-    async def test_initial_creation(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        env.wallet_aliases = {
-            "xch": 1,
-            "dl": 2,
-        }
-
-        dl_wallet = await DataLayerWallet.create_new_dl_wallet(env.wallet_state_manager)
-
-        nodes = [Program.to("thing").get_tree_hash(), Program.to([8]).get_tree_hash()]
-        current_tree = MerkleTree(nodes)
-        current_root = current_tree.calculate_root()
-
-        fee = uint64(1_999_999_999_999)
-
-        for i in range(2):
-            async with dl_wallet.wallet_state_manager.new_action_scope(
-                wallet_environments.tx_config, push=True
-            ) as action_scope:
-                launcher_id = await dl_wallet.generate_new_reporter(
-                    current_root,
-                    action_scope,
-                    fee=fee,
-                )
-
-            assert await dl_wallet.get_latest_singleton(launcher_id) is not None
-
-            await wallet_environments.process_pending_states(
-                [
-                    WalletStateTransition(
-                        pre_block_balance_updates={
-                            "xch": {
-                                "unconfirmed_wallet_balance": -fee - 1,
-                                "spendable_balance": -fee - 1,
-                                "max_send_amount": -fee - 1,
-                                "pending_coin_removal_count": 2,  # creation + launcher
-                            },
-                            "dl": {"init": True} if i == 0 else {},
-                        },
-                        post_block_balance_updates={
-                            "xch": {
-                                "confirmed_wallet_balance": -fee - 1,
-                                "spendable_balance": 0,
-                                "max_send_amount": 0,
-                                "pending_coin_removal_count": -2,
-                                "unspent_coin_count": -2,
-                            },
-                            "dl": {
-                                "unspent_coin_count": 1,
-                            },
-                        },
-                    ),
-                ]
-            )
-
-            await time_out_assert(15, is_singleton_confirmed, True, dl_wallet, launcher_id)
-
-        async with dl_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-            await action_scope.get_puzzle(dl_wallet.wallet_state_manager)
-
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [
-            {
-                "num_environments": 1,
-                "blocks_needed": [2],
-            }
-        ],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes
-    @pytest.mark.anyio
-    async def test_get_owned_singletons(self, wallet_environments: WalletTestFramework) -> None:
+    async def test_creation_and_owned_singletons(self, wallet_environments: WalletTestFramework) -> None:
         env = wallet_environments.environments[0]
         env.wallet_aliases = {
             "xch": 1,
@@ -176,6 +104,9 @@ class TestDLWallet:
         owned_launcher_ids = sorted(singleton.launcher_id for singleton in owned_singletons)
         assert owned_launcher_ids == sorted(expected_launcher_ids)
 
+        async with dl_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
+            await action_scope.get_puzzle(dl_wallet.wallet_state_manager)
+
     @pytest.mark.parametrize(
         "wallet_environments",
         [
@@ -188,7 +119,7 @@ class TestDLWallet:
     )
     @pytest.mark.limit_consensus_modes
     @pytest.mark.anyio
-    async def test_tracking_non_owned(self, wallet_environments: WalletTestFramework) -> None:
+    async def test_lifecycle_with_non_owner_tracking(self, wallet_environments: WalletTestFramework) -> None:
         env_0 = wallet_environments.environments[0]
         env_1 = wallet_environments.environments[1]
         env_0.wallet_aliases = {
@@ -256,12 +187,20 @@ class TestDLWallet:
         await dl_wallet_1.track_new_launcher_id(launcher_id, peer)
         await time_out_assert(15, is_singleton_confirmed, True, dl_wallet_1, launcher_id)
 
+        await check_fee_paying_update(wallet_environments, dl_wallet_0, launcher_id)
+
+        # The tracker must follow distinct singleton generations even when they have the same root.
+        new_root = MerkleTree([Program.to("new root").get_tree_hash()]).calculate_root()
         for _ in range(5):
-            new_root = MerkleTree([Program.to("root").get_tree_hash()]).calculate_root()
+            previous_record = await dl_wallet_0.get_latest_singleton(launcher_id)
             async with dl_wallet_0.wallet_state_manager.new_action_scope(
                 wallet_environments.tx_config, push=True
             ) as action_scope:
                 await dl_wallet_0.create_update_state_spend(launcher_id, new_root, action_scope)
+            new_record = await dl_wallet_0.get_latest_singleton(launcher_id)
+            assert new_record is not None
+            assert new_record != previous_record
+            assert not new_record.confirmed
 
             await wallet_environments.process_pending_states(
                 [
@@ -295,181 +234,75 @@ class TestDLWallet:
         await dl_wallet_1.track_new_launcher_id(launcher_id, peer)
         await time_out_assert(15, do_tips_match, True)
 
-    @pytest.mark.parametrize(
-        "wallet_environments",
-        [
-            {
-                "num_environments": 2,
-                "blocks_needed": [1, 1],
-            }
-        ],
-        indirect=True,
-    )
-    @pytest.mark.limit_consensus_modes
-    @pytest.mark.anyio
-    async def test_lifecycle(self, wallet_environments: WalletTestFramework) -> None:
-        env = wallet_environments.environments[0]
-        env.wallet_aliases = {
-            "xch": 1,
-            "dl": 2,
-        }
 
-        dl_wallet = await DataLayerWallet.create_new_dl_wallet(env.wallet_state_manager)
+async def check_fee_paying_update(
+    wallet_environments: WalletTestFramework, dl_wallet: DataLayerWallet, launcher_id: bytes32
+) -> None:
+    wsm = dl_wallet.wallet_state_manager
+    previous_record = await dl_wallet.get_latest_singleton(launcher_id)
+    assert previous_record is not None
+    assert previous_record.lineage_proof.amount is not None
 
-        nodes = [Program.to("thing").get_tree_hash(), Program.to([8]).get_tree_hash()]
-        current_tree = MerkleTree(nodes)
-        current_root = current_tree.calculate_root()
+    new_root = MerkleTree([Program.to("root").get_tree_hash()]).calculate_root()
+    fee = uint64(1_999_999_999_999)
 
-        async with dl_wallet.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            launcher_id = await dl_wallet.generate_new_reporter(current_root, action_scope)
-
-        assert await dl_wallet.get_latest_singleton(launcher_id) is not None
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        "xch": {
-                            "unconfirmed_wallet_balance": -1,
-                            "<=#spendable_balance": -1,
-                            "<=#max_send_amount": -1,
-                            ">=#pending_change": 1,
-                            "pending_coin_removal_count": 1,  # creation + launcher
-                        },
-                        "dl": {
-                            "init": True,
-                        },
-                    },
-                    post_block_balance_updates={
-                        "xch": {
-                            "confirmed_wallet_balance": -1,
-                            ">=#spendable_balance": 0,
-                            ">=#max_send_amount": 0,
-                            "<=#pending_change": -1,
-                            "pending_coin_removal_count": -1,
-                        },
-                        "dl": {
-                            "unspent_coin_count": 1,
-                        },
-                    },
-                ),
-            ]
+    async with wsm.new_action_scope(wallet_environments.tx_config, push=True) as action_scope:
+        await dl_wallet.generate_signed_transaction(
+            [previous_record.lineage_proof.amount],
+            [previous_record.inner_puzzle_hash],
+            action_scope,
+            launcher_id=previous_record.launcher_id,
+            new_root_hash=new_root,
+            fee=fee,
         )
-
-        await time_out_assert(15, is_singleton_confirmed, True, dl_wallet, launcher_id)
-
-        previous_record = await dl_wallet.get_latest_singleton(launcher_id)
-        assert previous_record is not None
-        assert previous_record.lineage_proof.amount is not None
-
-        new_root = MerkleTree([Program.to("root").get_tree_hash()]).calculate_root()
-
-        fee = uint64(1_999_999_999_999)
-
-        async with dl_wallet.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
+    spend_bundle = action_scope.side_effects.transactions[0].spend_bundle
+    assert spend_bundle is not None
+    with pytest.raises(ValueError, match="is currently pending"):
+        async with wsm.new_action_scope(wallet_environments.tx_config, push=False) as failed_action_scope:
             await dl_wallet.generate_signed_transaction(
                 [previous_record.lineage_proof.amount],
                 [previous_record.inner_puzzle_hash],
-                action_scope,
-                launcher_id=previous_record.launcher_id,
-                new_root_hash=new_root,
+                failed_action_scope,
+                coins={next(coin for coin in spend_bundle.removals() if coin.amount == 1)},
                 fee=fee,
             )
-        assert action_scope.side_effects.transactions[0].spend_bundle is not None
-        with pytest.raises(ValueError, match="is currently pending"):
-            async with dl_wallet.wallet_state_manager.new_action_scope(
-                wallet_environments.tx_config, push=False
-            ) as failed_action_scope:
-                await dl_wallet.generate_signed_transaction(
-                    [previous_record.lineage_proof.amount],
-                    [previous_record.inner_puzzle_hash],
-                    failed_action_scope,
-                    coins={
-                        next(
-                            rem
-                            for rem in action_scope.side_effects.transactions[0].spend_bundle.removals()
-                            if rem.amount == 1
-                        )
+
+    new_record = await dl_wallet.get_latest_singleton(launcher_id)
+    assert new_record is not None
+    assert new_record != previous_record
+    assert not new_record.confirmed
+
+    await wallet_environments.process_pending_states(
+        [
+            WalletStateTransition(
+                pre_block_balance_updates={
+                    "xch": {
+                        "unconfirmed_wallet_balance": -fee,
+                        # these match exactly because of our change from the creation
+                        "spendable_balance": -fee,
+                        "max_send_amount": -fee,
+                        "pending_coin_removal_count": 2,
                     },
-                    fee=fee,
-                )
-
-        new_record = await dl_wallet.get_latest_singleton(launcher_id)
-        assert new_record is not None
-        assert new_record != previous_record
-        assert not new_record.confirmed
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        "xch": {
-                            "unconfirmed_wallet_balance": -fee,
-                            # these match exactly because of our change from the creation
-                            "spendable_balance": -fee,
-                            "max_send_amount": -fee,
-                            "pending_coin_removal_count": 2,
-                        },
-                        "dl": {
-                            "pending_coin_removal_count": 1,
-                        },
+                    "dl": {"pending_coin_removal_count": 1},
+                },
+                post_block_balance_updates={
+                    "xch": {
+                        "confirmed_wallet_balance": -fee,
+                        "spendable_balance": 0,
+                        "max_send_amount": 0,
+                        "pending_coin_removal_count": -2,
+                        "unspent_coin_count": -2,
                     },
-                    post_block_balance_updates={
-                        "xch": {
-                            "confirmed_wallet_balance": -fee,
-                            "spendable_balance": 0,
-                            "max_send_amount": 0,
-                            "pending_coin_removal_count": -2,
-                            "unspent_coin_count": -2,
-                        },
-                        "dl": {
-                            "pending_coin_removal_count": -1,
-                        },
-                    },
-                ),
-            ]
-        )
+                    "dl": {"pending_coin_removal_count": -1},
+                },
+            ),
+        ]
+    )
 
-        await time_out_assert(15, is_singleton_confirmed, True, dl_wallet, launcher_id)
-
-        dl_coin_record = await dl_wallet.wallet_state_manager.coin_store.get_coin_record(new_record.coin_id)
-        assert dl_coin_record is not None
-        assert await dl_wallet.match_hinted_coin(dl_coin_record.coin, new_record.launcher_id)
-
-        previous_record = await dl_wallet.get_latest_singleton(launcher_id)
-
-        new_root = MerkleTree([Program.to("new root").get_tree_hash()]).calculate_root()
-        async with dl_wallet.wallet_state_manager.new_action_scope(
-            wallet_environments.tx_config, push=True
-        ) as action_scope:
-            await dl_wallet.create_update_state_spend(launcher_id, new_root, action_scope)
-        new_record = await dl_wallet.get_latest_singleton(launcher_id)
-        assert new_record is not None
-        assert new_record != previous_record
-        assert not new_record.confirmed
-
-        await wallet_environments.process_pending_states(
-            [
-                WalletStateTransition(
-                    pre_block_balance_updates={
-                        "dl": {
-                            "pending_coin_removal_count": 1,
-                        },
-                    },
-                    post_block_balance_updates={
-                        "dl": {
-                            "pending_coin_removal_count": -1,
-                        },
-                    },
-                ),
-            ]
-        )
-
-        await time_out_assert(15, is_singleton_confirmed, True, dl_wallet, launcher_id)
+    await time_out_assert(15, is_singleton_confirmed, True, dl_wallet, launcher_id)
+    dl_coin_record = await wsm.coin_store.get_coin_record(new_record.coin_id)
+    assert dl_coin_record is not None
+    assert await dl_wallet.match_hinted_coin(dl_coin_record.coin, new_record.launcher_id)
 
 
 async def is_singleton_confirmed_and_root(dl_wallet: DataLayerWallet, lid: bytes32, root: bytes32) -> bool:
@@ -681,11 +514,11 @@ async def test_mirrors(wallet_environments: WalletTestFramework) -> None:
 )
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
 @pytest.mark.anyio
-async def test_datalayer_reorgs(wallet_environments: WalletTestFramework) -> None:
+async def test_datalayer_reorgs_and_ownership_after_rollback(wallet_environments: WalletTestFramework) -> None:
     # Setup
     full_node_api: FullNodeSimulator = wallet_environments.full_node
     env = wallet_environments.environments[0]
-    wallet_node = wallet_environments.environments[0].node
+    wallet_node = env.node
 
     # Define wallet aliases
     env.wallet_aliases = {
@@ -726,6 +559,7 @@ async def test_datalayer_reorgs(wallet_environments: WalletTestFramework) -> Non
         ]
     )
     await time_out_assert(15, is_singleton_confirmed_and_root, True, dl_wallet, launcher_id, bytes32.zeros)
+    assert any(s.launcher_id == launcher_id for s in await dl_wallet.get_owned_singletons())
 
     height = full_node_api.full_node.blockchain.get_peak_height()
     assert height is not None
@@ -782,6 +616,7 @@ async def test_datalayer_reorgs(wallet_environments: WalletTestFramework) -> Non
         ]
     )
     await time_out_assert(15, is_singleton_confirmed_and_root, True, dl_wallet, launcher_id, bytes32([2] * 32))
+    assert any(s.launcher_id == launcher_id for s in await dl_wallet.get_owned_singletons())
 
     height = full_node_api.full_node.blockchain.get_peak_height()
     assert height is not None
@@ -871,106 +706,21 @@ async def test_datalayer_reorgs(wallet_environments: WalletTestFramework) -> Non
     )
     assert len(await dl_wallet.get_mirrors_for_launcher(launcher_id)) == 1
 
+    await check_ownership_after_rollback(dl_wallet, launcher_id)
 
-@pytest.mark.parametrize(
-    "wallet_environments",
-    [
-        {
-            "num_environments": 1,
-            "blocks_needed": [1],
-            "reuse_puzhash": True,
-        }
-    ],
-    indirect=True,
-)
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.anyio
-async def test_datalayer_ownership_survives_rollback(wallet_environments: WalletTestFramework) -> None:
-    """Verify that store ownership is preserved after a wallet rollback to block 0.
 
-    Regression test: a rollback deletes launcher entries from the DB while
-    singleton_records survive (unconfirmed).  During re-sync the wallet must
-    restore the launcher entry so that get_owned_singletons still reports the
-    store as owned.
-    """
-    env = wallet_environments.environments[0]
-    wallet_node = env.node
-
-    env.wallet_aliases = {
-        "xch": 1,
-        "dl": 2,
-    }
-
-    async with env.wallet_state_manager.lock:
-        dl_wallet = await DataLayerWallet.create_new_dl_wallet(env.wallet_state_manager)
-
-    # --- Create a store (generation 0) ---
-    async with dl_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-        launcher_id = await dl_wallet.generate_new_reporter(bytes32.zeros, action_scope)
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -1,
-                        "<=#spendable_balance": -1,
-                        "<=#max_send_amount": -1,
-                        ">=#pending_change": 1,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "dl": {"init": True},
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -1,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "<=#pending_change": -1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "dl": {"unspent_coin_count": 1},
-                },
-            )
-        ]
-    )
-    await time_out_assert(15, is_singleton_confirmed_and_root, True, dl_wallet, launcher_id, bytes32.zeros)
-
-    owned = await dl_wallet.get_owned_singletons()
-    assert any(s.launcher_id == launcher_id for s in owned)
-
-    # --- Update the store so the singleton advances to generation > 0 ---
-    new_root = bytes32([2] * 32)
-    async with dl_wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
-        await dl_wallet.create_update_state_spend(launcher_id, new_root, action_scope)
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {},
-                    "dl": {"pending_coin_removal_count": 1},
-                },
-                post_block_balance_updates={
-                    "xch": {},
-                    "dl": {"pending_coin_removal_count": -1},
-                },
-            )
-        ]
-    )
-    await time_out_assert(15, is_singleton_confirmed_and_root, True, dl_wallet, launcher_id, new_root)
-
-    owned = await dl_wallet.get_owned_singletons()
-    assert any(s.launcher_id == launcher_id for s in owned)
-
-    # --- Simulate a wallet rollback to block 0 (e.g. peer trust flip) ---
+async def check_ownership_after_rollback(dl_wallet: DataLayerWallet, launcher_id: bytes32) -> None:
+    """Re-tracking must restore ownership even when the singleton has advanced past generation zero."""
+    wsm = dl_wallet.wallet_state_manager
+    wallet_node = wsm.wallet_node
+    assert any(s.launcher_id == launcher_id for s in await dl_wallet.get_owned_singletons())
     await wallet_node.perform_atomic_rollback(0)
 
     # The launcher entry should be gone after rollback
-    assert await env.wallet_state_manager.dl_store.get_launcher(launcher_id) is None
+    assert await wsm.dl_store.get_launcher(launcher_id) is None
 
     # The singleton record should still exist (unconfirmed, generation > 0)
-    rec = await env.wallet_state_manager.dl_store.get_latest_singleton(launcher_id)
+    rec = await wsm.dl_store.get_latest_singleton(launcher_id)
     assert rec is not None
     assert not rec.confirmed
     assert rec.generation > 0
@@ -985,7 +735,7 @@ async def test_datalayer_ownership_survives_rollback(wallet_environments: Wallet
     await dl_wallet.track_new_launcher_id(launcher_id, peer)
 
     # --- Ownership must be restored ---
-    launcher = await env.wallet_state_manager.dl_store.get_launcher(launcher_id)
+    launcher = await wsm.dl_store.get_launcher(launcher_id)
     assert launcher is not None, "Launcher entry not restored after re-track"
 
     owned = await dl_wallet.get_owned_singletons()

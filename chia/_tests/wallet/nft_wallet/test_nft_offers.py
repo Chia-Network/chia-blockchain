@@ -26,194 +26,16 @@ async def get_trade_and_status(trade_manager, trade) -> TradeStatus:  # type: ig
     return TradeStatus(trade_rec.status)
 
 
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1], "reorg_exempt": True}], indirect=True
-)
-@pytest.mark.anyio
-async def test_nft_offer_with_fee(wallet_environments: WalletTestFramework) -> None:
-    env_0 = wallet_environments.environments[0]
-    env_1 = wallet_environments.environments[1]
+async def check_nft_buyback_with_fee(
+    wallet_environments: WalletTestFramework, nft_wallet_maker: NFTWallet, nft_wallet_taker: NFTWallet
+) -> None:
+    env_0, env_1 = wallet_environments.environments
     wallet_maker = env_0.xch_wallet
-    wallet_taker = env_1.xch_wallet
     trade_manager_maker = wallet_maker.wallet_state_manager.trade_manager
-    trade_manager_taker = wallet_taker.wallet_state_manager.trade_manager
-    env_0.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-    }
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-    }
-
-    nft_wallet_maker = await NFTWallet.create_new_nft_wallet(
-        env_0.wallet_state_manager, wallet_maker, name="NFT WALLET 1"
-    )
-
-    nft_wallet_taker = await NFTWallet.create_new_nft_wallet(
-        env_1.wallet_state_manager, wallet_taker, name="NFT WALLET 2"
-    )
-
-    metadata = Program.to(
-        [
-            ("u", ["https://www.chia.net/img/branding/chia-logo.svg"]),
-            ("h", "0xD4584AD463139FA8C0D9F68F4B59F185"),
-        ]
-    )
-
-    async with nft_wallet_maker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True
-    ) as action_scope:
-        await nft_wallet_maker.generate_new_nft(metadata, action_scope)
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": 0,
-                        "unconfirmed_wallet_balance": -1,
-                        "<=#spendable_balance": -1,
-                        "<=#max_send_amount": -1,
-                        "pending_coin_removal_count": 1,
-                        ">=#pending_change": 1,  # any amount increase
-                        "unspent_coin_count": 0,
-                    },
-                    "nft": {
-                        "init": True,
-                        "confirmed_wallet_balance": 0,
-                        "unconfirmed_wallet_balance": 0,
-                        "spendable_balance": 0,
-                        "max_send_amount": 0,
-                        "pending_coin_removal_count": 1,  # a bit weird but correct?
-                        "pending_change": 0,
-                        "unspent_coin_count": 0,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -1,
-                        "unconfirmed_wallet_balance": 0,
-                        ">=#spendable_balance": 1,  # any amount increase
-                        ">=#max_send_amount": 1,  # any amount increase
-                        "pending_coin_removal_count": -1,
-                        "<=#pending_change": -1,  # any amount decrease
-                        "unspent_coin_count": 0,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": 1,
-                    },
-                },
-            ),
-            WalletStateTransition(pre_block_balance_updates={"nft": {"init": True}}),
-        ]
-    )
-    coins_maker = await nft_wallet_maker.get_current_nfts()
-    assert len(coins_maker) == 1
-
-    assert await nft_wallet_taker.get_nft_count() == 0
-    # MAKE FIRST TRADE: 1 NFT for 100 xch
-
-    nft_to_offer = coins_maker[0]
-    nft_info: PuzzleInfo | None = match_puzzle(UnknownPuzzle(known_program=nft_to_offer.full_puzzle))
-    assert nft_info is not None
-    nft_asset_id = create_asset_id(nft_info)
-    assert nft_asset_id is not None
-    driver_dict: dict[bytes32, PuzzleInfo] = {nft_asset_id: nft_info}
-
-    xch_request = 100
-    maker_fee = uint64(10)
-    offer_nft_for_xch: dict[int | bytes32, int] = {wallet_maker.id(): xch_request, nft_asset_id: -1}
-
-    async with trade_manager_maker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=False
-    ) as action_scope:
-        success, trade_make, error = await trade_manager_maker.create_offer_for_ids(
-            offer_nft_for_xch, action_scope, driver_dict, fee=maker_fee
-        )
-    assert success is True
-    assert error is None
-    assert trade_make is not None
-
-    taker_fee = uint64(1)
-
-    [_maker_offer], signing_response = await env_0.wallet_state_manager.signer.sign_offers(
-        [Offer.from_bytes(trade_make.offer)]
-    )
+    trade_manager_taker = env_1.wallet_state_manager.trade_manager
     peer = env_1.node.get_full_node_peer()
-    async with trade_manager_taker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True, additional_signing_responses=signing_response
-    ) as action_scope:
-        trade_take = await trade_manager_taker.respond_to_offer(
-            Offer.from_bytes(trade_make.offer),
-            peer,
-            action_scope,
-            fee=taker_fee,
-        )
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "<=#spendable_balance": -maker_fee,
-                        "<=#max_send_amount": -maker_fee,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": 1,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -maker_fee + xch_request,
-                        "confirmed_wallet_balance": -maker_fee + xch_request,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": 1,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": -1,
-                    },
-                },
-            ),
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -(xch_request + taker_fee),
-                        "<=#spendable_balance": -taker_fee,
-                        "<=#max_send_amount": -taker_fee,
-                        ">=#pending_change": 1,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "nft": {},
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -(xch_request + taker_fee),
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "<=#pending_change": -1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "nft": {
-                        "unspent_coin_count": 1,
-                    },
-                },
-            ),
-        ]
-    )
-
-    await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_maker, trade_make)
-    await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
     coins_taker = await nft_wallet_taker.get_current_nfts()
     assert len(coins_taker) == 1
-    assert await nft_wallet_maker.get_nft_count() == 0
-    # MAKE SECOND TRADE: 100 xch for 1 NFT
 
     nft_to_buy = coins_taker[0]
     nft_to_buy_info: PuzzleInfo | None = match_puzzle(UnknownPuzzle(known_program=nft_to_buy.full_puzzle))
@@ -306,6 +128,8 @@ async def test_nft_offer_with_fee(wallet_environments: WalletTestFramework) -> N
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_maker, trade_make)
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
 
+    [returned_nft] = await nft_wallet_maker.get_current_nfts()
+    assert returned_nft.nft_id == nft_to_buy.nft_id
     assert await nft_wallet_maker.get_nft_count() == 1
     assert await nft_wallet_taker.get_nft_count() == 0
 
@@ -470,7 +294,7 @@ async def test_nft_offer_cancellations(wallet_environments: WalletTestFramework)
     "wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1], "reorg_exempt": True}], indirect=True
 )
 @pytest.mark.anyio
-async def test_nft_offer_with_metadata_update(wallet_environments: WalletTestFramework) -> None:
+async def test_nft_offer_with_fee_after_metadata_update(wallet_environments: WalletTestFramework) -> None:
     env_0 = wallet_environments.environments[0]
     env_1 = wallet_environments.environments[1]
     wallet_maker = env_0.xch_wallet
@@ -700,6 +524,7 @@ async def test_nft_offer_with_metadata_update(wallet_environments: WalletTestFra
 
     assert await nft_wallet_maker.get_nft_count() == 0
     assert await nft_wallet_taker.get_nft_count() == 1
+    await check_nft_buyback_with_fee(wallet_environments, nft_wallet_maker, nft_wallet_taker)
 
 
 @pytest.mark.limit_consensus_modes(reason="irrelevant")
@@ -708,7 +533,9 @@ async def test_nft_offer_with_metadata_update(wallet_environments: WalletTestFra
 )
 @pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
 @pytest.mark.anyio
-async def test_nft_offer_nft_for_cat(wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]) -> None:
+async def test_nft_offer_nft_for_cat_with_and_without_xch(
+    wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]
+) -> None:
     env_0 = wallet_environments.environments[0]
     env_1 = wallet_environments.environments[1]
     wallet_maker = env_0.xch_wallet
@@ -955,13 +782,46 @@ async def test_nft_offer_nft_for_cat(wallet_environments: WalletTestFramework, w
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
     coins_taker = await nft_wallet_taker.get_current_nfts()
     assert len(coins_taker) == 1
+    assert coins_taker[0].nft_id == nft_asset_id
     assert await nft_wallet_maker.get_nft_count() == 0
 
-    # Make an offer for taker NFT for multiple cats
+    await buy_back_nft_for_cats(
+        wallet_environments,
+        nft_wallet_maker,
+        nft_wallet_taker,
+        cat_wallet_maker,
+        wallet_maker_for_taker_cat,
+        use_signed_offer=False,
+    )
+    # The NFT is back with the maker. Sell it again with XCH using the same two CATs.
+    await sell_nft_and_xch_for_cat(wallet_environments, nft_wallet_maker, nft_wallet_taker, wallet_maker_for_taker_cat)
+    await buy_back_nft_for_cats(
+        wallet_environments,
+        nft_wallet_maker,
+        nft_wallet_taker,
+        cat_wallet_maker,
+        wallet_maker_for_taker_cat,
+        use_signed_offer=True,
+    )
+
+
+async def buy_back_nft_for_cats(
+    wallet_environments: WalletTestFramework,
+    nft_wallet_maker: NFTWallet,
+    nft_wallet_taker: NFTWallet,
+    cat_wallet_maker: CATWallet,
+    wallet_maker_for_taker_cat: CATWallet,
+    *,
+    use_signed_offer: bool,
+) -> None:
+    env_0, env_1 = wallet_environments.environments
+    trade_manager_maker = env_0.wallet_state_manager.trade_manager
+    trade_manager_taker = env_1.wallet_state_manager.trade_manager
+    peer = env_1.node.get_full_node_peer()
     maker_cat_amount = 400
     taker_cat_amount = 500
 
-    nft_to_buy = coins_taker[0]
+    [nft_to_buy] = await nft_wallet_taker.get_current_nfts()
     nft_to_buy_info: PuzzleInfo | None = match_puzzle(UnknownPuzzle(known_program=nft_to_buy.full_puzzle))
     assert nft_to_buy_info is not None
     nft_to_buy_asset_id = create_asset_id(nft_to_buy_info)
@@ -989,14 +849,14 @@ async def test_nft_offer_nft_for_cat(wallet_environments: WalletTestFramework, w
 
     taker_fee = uint64(1)
 
-    [_maker_offer], signing_response = await env_0.wallet_state_manager.signer.sign_offers(
+    [maker_offer], signing_response = await env_0.wallet_state_manager.signer.sign_offers(
         [Offer.from_bytes(trade_make.offer)]
     )
     async with trade_manager_taker.wallet_state_manager.new_action_scope(
         wallet_environments.tx_config, push=True, additional_signing_responses=signing_response
     ) as action_scope:
         trade_take = await trade_manager_taker.respond_to_offer(
-            Offer.from_bytes(trade_make.offer), peer, action_scope, fee=taker_fee
+            maker_offer if use_signed_offer else Offer.from_bytes(trade_make.offer), peer, action_scope, fee=taker_fee
         )
 
     await wallet_environments.process_pending_states(
@@ -1097,6 +957,8 @@ async def test_nft_offer_nft_for_cat(wallet_environments: WalletTestFramework, w
 
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_maker, trade_make)
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
+    [returned_nft] = await nft_wallet_maker.get_current_nfts()
+    assert returned_nft.nft_id == nft_to_buy.nft_id
     assert await nft_wallet_maker.get_nft_count() == 1
     assert await nft_wallet_taker.get_nft_count() == 0
 
@@ -1343,139 +1205,19 @@ async def test_nft_offer_nft_for_nft(wallet_environments: WalletTestFramework) -
     assert await nft_wallet_taker.get_nft_count() == 1
 
 
-@pytest.mark.limit_consensus_modes(reason="irrelevant")
-@pytest.mark.parametrize(
-    "wallet_environments", [{"num_environments": 2, "blocks_needed": [1, 1], "reorg_exempt": True}], indirect=True
-)
-@pytest.mark.parametrize("wallet_type", [CATWallet, RCATWallet])
-@pytest.mark.anyio
-async def test_nft_offer_nft0_and_xch_for_cat(
-    wallet_environments: WalletTestFramework, wallet_type: type[CATWallet]
+async def sell_nft_and_xch_for_cat(
+    wallet_environments: WalletTestFramework,
+    nft_wallet_maker: NFTWallet,
+    nft_wallet_taker: NFTWallet,
+    wallet_maker_for_taker_cat: CATWallet,
 ) -> None:
-    env_0 = wallet_environments.environments[0]
-    env_1 = wallet_environments.environments[1]
+    env_0, env_1 = wallet_environments.environments
     wallet_maker = env_0.xch_wallet
-    wallet_taker = env_1.xch_wallet
     trade_manager_maker = wallet_maker.wallet_state_manager.trade_manager
-    trade_manager_taker = wallet_taker.wallet_state_manager.trade_manager
-    env_0.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-        "maker cat": 3,
-        "taker cat": 4,
-    }
-    env_1.wallet_aliases = {
-        "xch": 1,
-        "nft": 2,
-        "taker cat": 3,
-        "maker cat": 4,
-    }
-
-    nft_wallet_maker = await NFTWallet.create_new_nft_wallet(
-        env_0.wallet_state_manager, wallet_maker, name="NFT WALLET 1"
-    )
-
-    nft_wallet_taker = await NFTWallet.create_new_nft_wallet(
-        env_1.wallet_state_manager, wallet_taker, name="NFT WALLET 2"
-    )
-
-    metadata = Program.to(
-        [
-            ("u", ["https://www.chia.net/img/branding/chia-logo.svg"]),
-            ("h", "0xD4584AD463139FA8C0D9F68F4B59F185"),
-        ]
-    )
-
-    async with nft_wallet_maker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True
-    ) as action_scope:
-        await nft_wallet_maker.generate_new_nft(metadata, action_scope)
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": 0,
-                        "unconfirmed_wallet_balance": -1,
-                        "<=#spendable_balance": -1,
-                        "<=#max_send_amount": -1,
-                        "pending_coin_removal_count": 1,
-                        ">=#pending_change": 1,  # any amount increase
-                        "unspent_coin_count": 0,
-                    },
-                    "nft": {
-                        "init": True,
-                        "confirmed_wallet_balance": 0,
-                        "unconfirmed_wallet_balance": 0,
-                        "spendable_balance": 0,
-                        "max_send_amount": 0,
-                        "pending_coin_removal_count": 1,  # a bit weird but correct?
-                        "pending_change": 0,
-                        "unspent_coin_count": 0,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -1,
-                        "unconfirmed_wallet_balance": 0,
-                        ">=#spendable_balance": 1,  # any amount increase
-                        ">=#max_send_amount": 1,  # any amount increase
-                        "pending_coin_removal_count": -1,
-                        "<=#pending_change": -1,  # any amount decrease
-                        "unspent_coin_count": 0,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": 1,
-                    },
-                },
-            ),
-            WalletStateTransition(pre_block_balance_updates={"nft": {"init": True}}),
-        ]
-    )
+    trade_manager_taker = env_1.wallet_state_manager.trade_manager
     coins_maker = await nft_wallet_maker.get_current_nfts()
     assert len(coins_maker) == 1
-
     assert await nft_wallet_taker.get_nft_count() == 0
-    # Create two new CATs and wallets for maker and taker
-    cats_to_mint = uint64(10000)
-    cat_wallet_maker = await mint_cat(
-        wallet_environments,
-        env_0,
-        "xch",
-        "maker cat",
-        cats_to_mint,
-        CATWallet,
-        "maker cat",
-    )
-
-    cat_wallet_taker = await mint_cat(
-        wallet_environments,
-        env_1,
-        "xch",
-        "taker cat",
-        cats_to_mint,
-        CATWallet,
-        "taker cat",
-    )
-
-    if wallet_type is RCATWallet:
-        extra_args: Any = (bytes32.zeros,)
-    else:
-        extra_args = tuple()
-    wallet_maker_for_taker_cat: CATWallet = await CATWallet.get_or_create_wallet_for_cat(
-        env_0.wallet_state_manager, wallet_maker, cat_wallet_taker.get_asset_id(), *extra_args
-    )
-
-    await CATWallet.get_or_create_wallet_for_cat(
-        env_1.wallet_state_manager, wallet_taker, cat_wallet_maker.get_asset_id(), *extra_args
-    )
-
-    await env_0.change_balances({"taker cat": {"init": True}})
-    await env_1.change_balances({"maker cat": {"init": True}})
-
-    # MAKE FIRST TRADE: 1 NFT for 10 taker cats
     nft_to_offer = coins_maker[0]
     nft_info: PuzzleInfo | None = match_puzzle(UnknownPuzzle(known_program=nft_to_offer.full_puzzle))
     assert nft_info is not None
@@ -1601,147 +1343,5 @@ async def test_nft_offer_nft0_and_xch_for_cat(
     await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
     coins_taker = await nft_wallet_taker.get_current_nfts()
     assert len(coins_taker) == 1
+    assert coins_taker[0].nft_id == nft_asset_id
     assert await nft_wallet_maker.get_nft_count() == 0
-
-    # Make an offer for taker NFT for multiple cats
-    maker_cat_amount = 400
-    taker_cat_amount = 500
-
-    nft_to_buy = coins_taker[0]
-    nft_to_buy_info: PuzzleInfo | None = match_puzzle(UnknownPuzzle(known_program=nft_to_buy.full_puzzle))
-    assert nft_to_buy_info is not None
-    nft_to_buy_asset_id = create_asset_id(nft_to_buy_info)
-    assert nft_to_buy_asset_id is not None
-
-    driver_dict_to_buy: dict[bytes32, PuzzleInfo] = {
-        nft_to_buy_asset_id: nft_to_buy_info,
-    }
-
-    maker_fee = uint64(10)
-    offer_multi_cats_for_nft: dict[bytes32 | int, int] = {
-        nft_to_buy_asset_id: 1,
-        wallet_maker_for_taker_cat.id(): -taker_cat_amount,
-        cat_wallet_maker.id(): -maker_cat_amount,
-    }
-
-    async with trade_manager_maker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=False
-    ) as action_scope:
-        success, trade_make, error = await trade_manager_maker.create_offer_for_ids(
-            offer_multi_cats_for_nft, action_scope, driver_dict_to_buy, fee=maker_fee
-        )
-    assert success is True
-    assert error is None
-    assert trade_make is not None
-
-    [maker_offer], signing_response = await env_0.wallet_state_manager.signer.sign_offers(
-        [Offer.from_bytes(trade_make.offer)]
-    )
-
-    taker_fee = uint64(1)
-
-    async with trade_manager_taker.wallet_state_manager.new_action_scope(
-        wallet_environments.tx_config, push=True, additional_signing_responses=signing_response
-    ) as action_scope:
-        trade_take = await trade_manager_taker.respond_to_offer(maker_offer, peer, action_scope, fee=taker_fee)
-
-    await wallet_environments.process_pending_states(
-        [
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "<=#spendable_balance": -maker_fee,
-                        "<=#max_send_amount": -maker_fee,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "taker cat": {
-                        "<=#spendable_balance": -taker_cat_amount,
-                        "<=#max_send_amount": -taker_cat_amount,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "maker cat": {
-                        "<=#spendable_balance": -maker_cat_amount,
-                        "<=#max_send_amount": -maker_cat_amount,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "nft": {},
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -maker_fee,
-                        "confirmed_wallet_balance": -maker_fee,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "taker cat": {
-                        "unconfirmed_wallet_balance": -taker_cat_amount,
-                        "confirmed_wallet_balance": -taker_cat_amount,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "maker cat": {
-                        "unconfirmed_wallet_balance": -maker_cat_amount,
-                        "confirmed_wallet_balance": -maker_cat_amount,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "nft": {
-                        "unspent_coin_count": 1,
-                    },
-                },
-            ),
-            WalletStateTransition(
-                pre_block_balance_updates={
-                    "xch": {
-                        "unconfirmed_wallet_balance": -taker_fee,
-                        "<=#spendable_balance": -taker_fee,
-                        "<=#max_send_amount": -taker_fee,
-                        ">=#pending_change": 1,
-                        "pending_coin_removal_count": 1,
-                    },
-                    "taker cat": {
-                        "unconfirmed_wallet_balance": taker_cat_amount,
-                    },
-                    "maker cat": {
-                        "unconfirmed_wallet_balance": maker_cat_amount,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": 1,
-                    },
-                },
-                post_block_balance_updates={
-                    "xch": {
-                        "confirmed_wallet_balance": -taker_fee,
-                        ">=#spendable_balance": 1,
-                        ">=#max_send_amount": 1,
-                        "<=#pending_change": -1,
-                        "pending_coin_removal_count": -1,
-                    },
-                    "taker cat": {
-                        "confirmed_wallet_balance": taker_cat_amount,
-                        "spendable_balance": taker_cat_amount,
-                        "max_send_amount": taker_cat_amount,
-                        "unspent_coin_count": 1,
-                    },
-                    "maker cat": {
-                        "confirmed_wallet_balance": maker_cat_amount,
-                        "spendable_balance": maker_cat_amount,
-                        "max_send_amount": maker_cat_amount,
-                        "unspent_coin_count": 1,
-                    },
-                    "nft": {
-                        "pending_coin_removal_count": -1,
-                        "unspent_coin_count": -1,
-                    },
-                },
-            ),
-        ]
-    )
-
-    await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_maker, trade_make)
-    await time_out_assert(20, get_trade_and_status, TradeStatus.CONFIRMED, trade_manager_taker, trade_take)
-    assert await nft_wallet_maker.get_nft_count() == 1
-    assert await nft_wallet_taker.get_nft_count() == 0
