@@ -579,7 +579,7 @@ async def test_coin_state_batches(
         while len(remaining_phs) > 0:
             while height is not None:
                 (coin_states, height) = await hint_store.batch_coin_states_by_puzzle_hashes(
-                    remaining_phs[: CoinStore.MAX_PUZZLE_HASH_BATCH_SIZE],
+                    remaining_phs[: HintStore.MAX_PUZZLE_HASH_BATCH_SIZE],
                     min_height=height,
                     include_spent=include_spent,
                     include_unspent=include_unspent,
@@ -596,7 +596,7 @@ async def test_coin_state_batches(
                 all_coin_states += coin_states
 
                 if height is None:
-                    remaining_phs = remaining_phs[CoinStore.MAX_PUZZLE_HASH_BATCH_SIZE :]
+                    remaining_phs = remaining_phs[HintStore.MAX_PUZZLE_HASH_BATCH_SIZE :]
 
                     if len(remaining_phs) > 0:
                         height = uint32(0)
@@ -951,7 +951,7 @@ async def test_get_coin_records_by_parent_ids_max_items_across_batches(
     with_coin_parent_index: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Force multiple batches so we verify the global limit is enforced across batches.
-    monkeypatch.setattr("chia.full_node.coin_store.SQLITE_MAX_VARIABLE_NUMBER", 5)
+    monkeypatch.setattr("chia.full_node.hint_store.SQLITE_MAX_VARIABLE_NUMBER", 5)
     parent_coins = [Coin(bytes32.random(), bytes32.random(), uint64(1000)) for _ in range(8)]
     parent_ids = [coin.name() for coin in parent_coins]
     async with DBConnection(2) as db_wrapper:
@@ -980,7 +980,6 @@ async def test_get_coin_records_by_parent_ids_max_items_across_batches(
         if with_coin_parent_index:
             async with db_wrapper.writer_maybe_transaction() as conn:
                 await conn.execute("CREATE INDEX coin_parent_index ON coin_record(coin_parent)")
-            coin_store = await CoinStore.create(db_wrapper)
         hint_store = await HintStore.create(coin_store)
         results = await hint_store.get_coin_records_by_parent_ids(True, parent_ids, max_items=7)
         assert len(results) == 7
@@ -1181,7 +1180,6 @@ async def test_get_coin_records_by_parent_ids(with_coin_parent_index: bool) -> N
             async with db_wrapper.writer_maybe_transaction() as conn:
                 await conn.execute("CREATE INDEX coin_parent_index ON coin_record(coin_parent)")
             # Reopen to trigger index detection
-            coin_store = await CoinStore.create(db_wrapper)
         hint_store = await HintStore.create(coin_store)
         records = await hint_store.get_coin_records_by_parent_ids(
             include_spent_coins=True,
