@@ -118,6 +118,7 @@ async def test_farmer_get_harvesters_and_summary(
 
         assert harvester_dict["plots"] == get_list_or_len(harvester_plots, counts_only)
         assert harvester_dict["plot_count"] == len(harvester_plots)
+        assert harvester_dict["plot_count_v1"] + harvester_dict["plot_count_v2"] == len(harvester_plots)
         assert harvester_dict["failed_to_open_filenames"] == get_list_or_len([], counts_only)
         assert harvester_dict["no_key_filenames"] == get_list_or_len([], counts_only)
         assert harvester_dict["duplicates"] == get_list_or_len([], counts_only)

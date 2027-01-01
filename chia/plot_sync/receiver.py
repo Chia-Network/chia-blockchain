@@ -41,6 +41,13 @@ from chia.server.ws_connection import WSChiaConnection
 log = logging.getLogger(__name__)
 
 
+def split_filenames_by_version(filenames: Sequence[str]) -> tuple[list[str], list[str]]:
+    # v2 plot groups use the .gplot extension and v1 plots use .plot, see get_prover_from_file()
+    v1 = [filename for filename in filenames if not filename.endswith(".gplot")]
+    v2 = [filename for filename in filenames if filename.endswith(".gplot")]
+    return v1, v2
+
+
 def get_list_or_len(list_in: Sequence[object], length: bool) -> int | Sequence[object]:
     return len(list_in) if length else list_in
 
@@ -400,6 +407,11 @@ class Receiver:
                 "plot_files_processed": self._current_sync.plots_processed,
                 "plot_files_total": self._current_sync.plots_total,
             }
+        plots_v1 = [plot for plot in self._plots.values() if not plot.is_v2()]
+        plots_v2 = [plot for plot in self._plots.values() if plot.is_v2()]
+        invalid_v1, invalid_v2 = split_filenames_by_version(self._invalid)
+        keys_missing_v1, keys_missing_v2 = split_filenames_by_version(self._keys_missing)
+        duplicates_v1, duplicates_v2 = split_filenames_by_version(self._duplicates)
         return {
             "connection": {
                 "node_id": self._connection.peer_node_id,
@@ -408,10 +420,21 @@ class Receiver:
             },
             "plots": get_list_or_len(list(self._plots.values()), counts_only),
             "plot_count": sum(plot.plot_count() for plot in self._plots.values()),
+            # v1 and v2 parts of the fields above. They sum to the field they split.
+            "plot_count_v1": sum(plot.plot_count() for plot in plots_v1),
+            "plot_count_v2": sum(plot.plot_count() for plot in plots_v2),
             "failed_to_open_filenames": get_list_or_len(self._invalid, counts_only),
+            "failed_to_open_filenames_v1": get_list_or_len(invalid_v1, counts_only),
+            "failed_to_open_filenames_v2": get_list_or_len(invalid_v2, counts_only),
             "no_key_filenames": get_list_or_len(self._keys_missing, counts_only),
+            "no_key_filenames_v1": get_list_or_len(keys_missing_v1, counts_only),
+            "no_key_filenames_v2": get_list_or_len(keys_missing_v2, counts_only),
             "duplicates": get_list_or_len(self._duplicates, counts_only),
+            "duplicates_v1": get_list_or_len(duplicates_v1, counts_only),
+            "duplicates_v2": get_list_or_len(duplicates_v2, counts_only),
             "total_plot_size": self._total_plot_size,
+            "total_plot_size_v1": sum(plot.file_size for plot in plots_v1),
+            "total_plot_size_v2": sum(plot.file_size for plot in plots_v2),
             "total_effective_plot_size": self._total_effective_plot_size,
             "total_effective_plot_size_v1": self._total_effective_plot_size_v1,
             "total_effective_plot_size_v2": self._total_effective_plot_size_v2,
