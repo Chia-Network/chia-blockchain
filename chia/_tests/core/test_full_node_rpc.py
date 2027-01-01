@@ -14,7 +14,7 @@ from chia import __version__
 from chia._tests.blockchain.blockchain_test_utils import _validate_and_add_block
 from chia._tests.conftest import ConsensusMode
 from chia._tests.connection_utils import connect_and_get_peer
-from chia._tests.core.full_node.test_full_node import find_reward_coin
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.rpc import validate_get_routes
 from chia._tests.util.setup_nodes import SimulatorsAndWalletsServices
 from chia._tests.util.time_out_assert import time_out_assert
@@ -184,22 +184,19 @@ async def test1(
 
         assert len(await client.get_coin_records_by_puzzle_hash(ph)) == 0
         assert len(await client.get_coin_records_by_puzzle_hash(ph_receiver)) == 0
+        # The test spends 4 coins at ph (1 now and 3 later) and each tx block's
+        # farmer reward is included by the next tx block so these 4 tx blocks
+        # leave 3 coins at ph and the next block brings the 4th.
         blocks = bt.get_consecutive_blocks(
-            2,
-            block_list_input=blocks,
-            guarantee_transaction_block=True,
-            farmer_reward_puzzle_hash=ph,
-            pool_reward_puzzle_hash=ph,
+            4, block_list_input=blocks, guarantee_transaction_block=True, farmer_reward_puzzle_hash=ph
         )
-        for block in blocks[-2:]:
+        for block in blocks[-4:]:
             await full_node_api_1.full_node.add_block(block)
-        assert len(await client.get_coin_records_by_puzzle_hash(ph)) == 2
+        assert len(await client.get_coin_records_by_puzzle_hash(ph)) == 3
         assert len(await client.get_coin_records_by_puzzle_hash(ph_receiver)) == 0
 
-        # NOTE: indexing and hard coded values below depend on the ordering
-        included_reward_coins = sorted(blocks[-1].get_included_reward_coins(), key=lambda c: c.amount)
-
-        coin_to_spend = included_reward_coins[0]
+        # NOTE: the hard coded values below depend on which coins are spent
+        coin_to_spend = find_farmer_reward_coin(blocks[-3], ph)
 
         spend_bundle = wallet.generate_signed_transaction(coin_to_spend.amount, ph_receiver, coin_to_spend)
 
@@ -229,7 +226,7 @@ async def test1(
             await client.get_coin_record_by_name(coin.name())
 
         # Verify that the include_pending arg to get_mempool_item_by_tx_id works
-        coin_to_spend_pending = included_reward_coins[1]
+        coin_to_spend_pending = find_farmer_reward_coin(blocks[-2], ph)
         ahr = ConditionOpcode.ASSERT_HEIGHT_RELATIVE  # to force pending/potential
         condition_dic = {ahr: [ConditionWithArgs(ahr, [int_to_bytes(100)])]}
         spend_bundle_pending = wallet.generate_signed_transaction(
@@ -263,7 +260,7 @@ async def test1(
 
         assert len(await client.get_coin_records_by_puzzle_hash(ph, True, 0, 100)) == 4
         assert len(await client.get_coin_records_by_puzzle_hash(ph, True, 50, 100)) == 0
-        assert len(await client.get_coin_records_by_puzzle_hash(ph, True, 0, blocks[-1].height + 1)) == 2
+        assert len(await client.get_coin_records_by_puzzle_hash(ph, True, 0, blocks[-1].height + 1)) == 3
         assert len(await client.get_coin_records_by_puzzle_hash(ph, True, 0, 1)) == 0
 
         coin_records = await client.get_coin_records_by_puzzle_hash(ph, False)
@@ -302,15 +299,15 @@ async def test1(
         coin_spend_with_conditions = block_spends_with_conditions[1]
 
         assert coin_spend_with_conditions.coin_spend.coin == Coin(
-            bytes.fromhex("e3b0c44298fc1c149afbf4c8996fb9240000000000000000000000000000000a"),
+            bytes.fromhex("27ae41e4649b934ca495991b7852b8550000000000000000000000000000000c"),
             bytes.fromhex("8488947a2213b2c2551fe019bbb708db86eab3dd5133eb57e801515e9e4ad82a"),
-            uint64(1_750_000_000_000),
+            uint64(250_000_000_000),
         )
         assert coin_spend_with_conditions.coin_spend.puzzle_reveal == SerializedProgram.fromhex(
             "ff02ffff01ff02ffff01ff02ffff03ff0bffff01ff02ffff03ffff09ff05ffff1dff0bffff1effff0bff0bffff02ff06ffff04ff02ffff04ff17ff8080808080808080ffff01ff02ff17ff2f80ffff01ff088080ff0180ffff01ff04ffff04ff04ffff04ff05ffff04ffff02ff06ffff04ff02ffff04ff17ff80808080ff80808080ffff02ff17ff2f808080ff0180ffff04ffff01ff32ff02ffff03ffff07ff0580ffff01ff0bffff0102ffff02ff06ffff04ff02ffff04ff09ff80808080ffff02ff06ffff04ff02ffff04ff0dff8080808080ffff01ff0bffff0101ff058080ff0180ff018080ffff04ffff01b0a499b52c7eba3465c3d74070a25d5ac5f5df25ed07d1c9c0c0509b00140da3e3bb60b584eaa30a1204ec0e5839f1252aff018080"
         )
         assert coin_spend_with_conditions.coin_spend.solution == SerializedProgram.fromhex(
-            "ff80ffff01ffff33ffa063c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575cff8601977420dc0080ffff3cffa0a2366d6d8e1ce7496175528f5618a13da8401b02f2bac1eaae8f28aea9ee54798080ff8080"
+            "ff80ffff01ffff33ffa063c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575cff853a3529440080ffff3cffa05f8814d5ee302ee09c10835bf2f46f6740ab47643ec1ec523e813ff689574eaf8080ff8080"
         )
 
         expected = [
@@ -320,20 +317,20 @@ async def test1(
                     bytes.fromhex(
                         "a499b52c7eba3465c3d74070a25d5ac5f5df25ed07d1c9c0c0509b00140da3e3bb60b584eaa30a1204ec0e5839f1252a"
                     ),
-                    bytes.fromhex("49b6f533000b967f049bb6e7b29d0b6f465ebccd5733bc75340f98dae782aa08"),
+                    bytes.fromhex("19ac2383c35d9e1d98eb1e16faac024eb630474d3508de34affa8b6e96161719"),
                 ],
             ),
             ConditionWithArgs(
                 ConditionOpcode(b"3"),
                 [
                     bytes.fromhex("63c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575c"),
-                    bytes.fromhex("01977420dc00"),
+                    bytes.fromhex("3a35294400"),
                 ],
             ),
             ConditionWithArgs(
                 ConditionOpcode(b"<"),
                 [
-                    bytes.fromhex("a2366d6d8e1ce7496175528f5618a13da8401b02f2bac1eaae8f28aea9ee5479"),
+                    bytes.fromhex("5f8814d5ee302ee09c10835bf2f46f6740ab47643ec1ec523e813ff689574eaf"),
                 ],
             ),
         ]
@@ -343,15 +340,15 @@ async def test1(
         coin_spend_with_conditions = block_spends_with_conditions[2]
 
         assert coin_spend_with_conditions.coin_spend.coin == Coin(
-            bytes.fromhex("e3b0c44298fc1c149afbf4c8996fb9240000000000000000000000000000000b"),
+            bytes.fromhex("27ae41e4649b934ca495991b7852b8550000000000000000000000000000000d"),
             bytes.fromhex("8488947a2213b2c2551fe019bbb708db86eab3dd5133eb57e801515e9e4ad82a"),
-            uint64(1_750_000_000_000),
+            uint64(250_000_000_000),
         )
         assert coin_spend_with_conditions.coin_spend.puzzle_reveal == SerializedProgram.fromhex(
             "ff02ffff01ff02ffff01ff02ffff03ff0bffff01ff02ffff03ffff09ff05ffff1dff0bffff1effff0bff0bffff02ff06ffff04ff02ffff04ff17ff8080808080808080ffff01ff02ff17ff2f80ffff01ff088080ff0180ffff01ff04ffff04ff04ffff04ff05ffff04ffff02ff06ffff04ff02ffff04ff17ff80808080ff80808080ffff02ff17ff2f808080ff0180ffff04ffff01ff32ff02ffff03ffff07ff0580ffff01ff0bffff0102ffff02ff06ffff04ff02ffff04ff09ff80808080ffff02ff06ffff04ff02ffff04ff0dff8080808080ffff01ff0bffff0101ff058080ff0180ff018080ffff04ffff01b0a499b52c7eba3465c3d74070a25d5ac5f5df25ed07d1c9c0c0509b00140da3e3bb60b584eaa30a1204ec0e5839f1252aff018080"
         )
         assert coin_spend_with_conditions.coin_spend.solution == SerializedProgram.fromhex(
-            "ff80ffff01ffff33ffa063c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575cff8601977420dc0080ffff3cffa04f6d4d12e97e83b2024fd0970e3b9e8a1c2e509625c15ff4145940c45b51974f8080ff8080"
+            "ff80ffff01ffff33ffa063c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575cff853a3529440080ffff3cffa0e42b92457019ce8fd0d5abce1ff834b7c2cc5bd3e2aa0a78291478ebc6ef90178080ff8080"
         )
         assert coin_spend_with_conditions.conditions == [
             ConditionWithArgs(
@@ -360,20 +357,20 @@ async def test1(
                     bytes.fromhex(
                         "a499b52c7eba3465c3d74070a25d5ac5f5df25ed07d1c9c0c0509b00140da3e3bb60b584eaa30a1204ec0e5839f1252a"
                     ),
-                    bytes.fromhex("95df50b31bb746a37df6ab448f10436fb98bb659990c61ee6933a196f6a06465"),
+                    bytes.fromhex("c391fd57096a19932177d15fb22080487dd9f22b4e601fe05136aa3ab1b0d9b4"),
                 ],
             ),
             ConditionWithArgs(
                 ConditionOpcode(b"3"),
                 [
                     bytes.fromhex("63c767818f8b7cc8f3760ce34a09b7f34cd9ddf09d345c679b6897e7620c575c"),
-                    bytes.fromhex("01977420dc00"),
+                    bytes.fromhex("3a35294400"),
                 ],
             ),
             ConditionWithArgs(
                 ConditionOpcode(b"<"),
                 [
-                    bytes.fromhex("4f6d4d12e97e83b2024fd0970e3b9e8a1c2e509625c15ff4145940c45b51974f"),
+                    bytes.fromhex("e42b92457019ce8fd0d5abce1ff834b7c2cc5bd3e2aa0a78291478ebc6ef9017"),
                 ],
             ),
         ]
@@ -424,7 +421,7 @@ async def test1(
             state = await client.get_blockchain_state()
             peak_block = await client.get_block(state["peak"].header_hash)
             assert peak_block is not None
-            coin_to_spend = peak_block.get_included_reward_coins()[0]
+            coin_to_spend = find_farmer_reward_coin(peak_block, ph_2)
 
             spend_bundle = wallet.generate_signed_transaction(coin_to_spend.amount, ph_2, coin_to_spend, memo=memo)
             await client.push_tx(spend_bundle)
@@ -1039,7 +1036,7 @@ async def test_coin_name_found_in_mempool(one_node: SimulatorsAndWalletsServices
         # empty mempool
         assert len(await client.get_all_mempool_items()) == 0
 
-        coin_to_spend = find_reward_coin(blocks[-1], ph)
+        coin_to_spend = find_farmer_reward_coin(blocks[-1], ph)
         spend_bundle = wallet.generate_signed_transaction(coin_to_spend.amount, ph_receiver, coin_to_spend)
         await client.push_tx(spend_bundle)
 

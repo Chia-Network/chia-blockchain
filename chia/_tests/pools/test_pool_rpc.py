@@ -1335,7 +1335,6 @@ class TestPoolWalletRpc:
         more_blocks = full_node_api.bt.get_consecutive_blocks(
             3,
             farmer_reward_puzzle_hash=pool_a_ph,
-            pool_reward_puzzle_hash=pool_b_ph,
             block_list_input=current_blocks[:-1],
             force_overflow=True,
             guarantee_transaction_block=True,

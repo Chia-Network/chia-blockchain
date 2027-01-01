@@ -23,7 +23,6 @@ from chia.simulator.block_tools import BlockTools
 from chia.simulator.full_node_simulator import FullNodeSimulator
 from chia.simulator.simulator_protocol import FarmNewBlockProtocol
 from chia.simulator.start_simulator import SimulatorFullNodeService
-from chia.simulator.wallet_tools import WalletTool
 from chia.types.blockchain_format.coin import Coin
 from chia.types.fee_rate import FeeRateV2
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
@@ -219,7 +218,7 @@ async def test_cost(setup_node_and_rpc: tuple[FullNodeRpcClient, FullNodeRpcApi]
 @pytest.mark.anyio
 async def test_tx(setup_node_and_rpc: tuple[FullNodeRpcClient, FullNodeRpcApi], bt: BlockTools) -> None:
     _client, full_node_rpc_api = setup_node_and_rpc
-    wallet_a: WalletTool = bt.get_pool_wallet_tool()
+    wallet_a = bt.get_farmer_wallet_tool()
     my_puzzle_hash = wallet_a.get_new_puzzlehash()
     recevier_puzzle_hash = bytes32(b"0" * 32)
     coin_to_spend = Coin(bytes32(b"0" * 32), my_puzzle_hash, uint64(1750000000000))
@@ -244,7 +243,7 @@ async def test_multiple(setup_node_and_rpc: tuple[FullNodeRpcClient, FullNodeRpc
 
 
 def get_test_spendbundle(bt: BlockTools) -> SpendBundle:
-    wallet_a: WalletTool = bt.get_pool_wallet_tool()
+    wallet_a = bt.get_farmer_wallet_tool()
     my_puzzle_hash = wallet_a.get_new_puzzlehash()
     recevier_puzzle_hash = bytes32(b"0" * 32)
     coin_to_spend = Coin(bytes32(b"0" * 32), my_puzzle_hash, uint64(1750000000000))

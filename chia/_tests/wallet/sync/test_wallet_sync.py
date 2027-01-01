@@ -385,7 +385,7 @@ async def test_almost_recent(
     for i in range(20):
         # Tests a reorg with the wallet
         ph = both_phs[i % 2]
-        all_blocks = bt.get_consecutive_blocks(1, block_list_input=all_blocks, pool_reward_puzzle_hash=ph)
+        all_blocks = bt.get_consecutive_blocks(1, block_list_input=all_blocks, farmer_reward_puzzle_hash=ph)
         await full_node.add_block(all_blocks[-1])
 
     new_blocks = bt.get_consecutive_blocks(
@@ -397,7 +397,7 @@ async def test_almost_recent(
     for wallet_node, wallet_server in wallets:
         wallet = wallet_node.wallet_state_manager.main_wallet
         await wallet_server.start_client(PeerInfo(self_hostname, full_node_server.get_port()), None)
-        await time_out_assert(30, wallet.get_confirmed_balance, 10 * calculate_pool_reward(uint32(1000)))
+        await time_out_assert(30, wallet.get_confirmed_balance, 10 * calculate_base_farmer_reward(uint32(1000)))
 
 
 @pytest.mark.limit_consensus_modes(allowed=[ConsensusMode.HARD_FORK_2_0])
@@ -632,7 +632,7 @@ async def test_wallet_reorg_get_coinbase(
         async with wallet.wallet_state_manager.new_action_scope(DEFAULT_TX_CONFIG, push=True) as action_scope:
             ph = await action_scope.get_puzzle_hash(wallet.wallet_state_manager)
         all_blocks_reorg_2 = bt.get_consecutive_blocks(
-            1, pool_reward_puzzle_hash=ph, farmer_reward_puzzle_hash=ph, block_list_input=all_blocks_reorg_2
+            1, farmer_reward_puzzle_hash=ph, block_list_input=all_blocks_reorg_2
         )
     blocks_reorg_2 = bt.get_consecutive_blocks(num_blocks_reorg_1, block_list_input=all_blocks_reorg_2)
     block_record = await full_node.blockchain.get_block_record_from_db(blocks_reorg_2[-45].header_hash)
@@ -652,15 +652,14 @@ async def test_wallet_reorg_get_coinbase(
         await disconnect_all_and_reconnect(wallet_server, full_node_server, self_hostname)
 
     # Confirm we have the funds
-    funds = calculate_pool_reward(uint32(len(all_blocks_reorg_2))) + calculate_base_farmer_reward(
-        uint32(len(all_blocks_reorg_2))
-    )
+    funds = calculate_base_farmer_reward(uint32(len(all_blocks_reorg_2)))
 
     for wallet_node, wallet_server in wallets:
         wallet = wallet_node.wallet_state_manager.main_wallet
         await full_node_api.wait_for_wallet_synced(wallet_node=wallet_node, timeout=60)
 
-        await time_out_assert(20, get_tx_count, 2, wallet_node.wallet_state_manager, 1)
+        # The wallet records one transaction for its farmer reward coin.
+        await time_out_assert(20, get_tx_count, 1, wallet_node.wallet_state_manager, 1)
         await time_out_assert(20, wallet.get_confirmed_balance, funds)
 
 

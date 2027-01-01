@@ -445,7 +445,7 @@ def _commitment_spends(wallet: WalletTool, coins: list[Coin]) -> SpendBundle:
 
 
 def farm_with(bt: BlockTools, reward_ph: bytes32) -> Callable[..., list[FullBlock]]:
-    """Farm transaction blocks on `prefix`, rewards to `reward_ph`, with optional spends."""
+    """Farm transaction blocks on `prefix`, farmer rewards to `reward_ph`, with optional spends."""
 
     def farm(count: int, prefix: list[FullBlock], spends: SpendBundle | None = None) -> list[FullBlock]:
         return bt.get_consecutive_blocks(
@@ -453,7 +453,6 @@ def farm_with(bt: BlockTools, reward_ph: bytes32) -> Callable[..., list[FullBloc
             block_list_input=prefix,
             transaction_data=spends,
             farmer_reward_puzzle_hash=reward_ph,
-            pool_reward_puzzle_hash=reward_ph,
             guarantee_transaction_block=True,
         )
 
@@ -528,15 +527,12 @@ class TestCommitmentDerivation:
 def foliage_variant(bt: BlockTools, chain: list[FullBlock], block: FullBlock) -> FullBlock:
     """
     A validly signed variant of `block` (from `chain`, farmed with the default
-    seed): the same reward chain block, so the same infusion, but different
-    reward puzzle hashes in the foliage, so a different header hash and leaf.
+    seed): the same reward chain block, so the same infusion, but a different
+    farmer reward puzzle hash in the foliage, so a different header hash and leaf.
     """
     variant_ph = WalletTool(bt.constants).get_new_puzzlehash()
     variant = bt.get_consecutive_blocks(
-        1,
-        block_list_input=chain[: block.height],
-        farmer_reward_puzzle_hash=variant_ph,
-        pool_reward_puzzle_hash=variant_ph,
+        1, block_list_input=chain[: block.height], farmer_reward_puzzle_hash=variant_ph
     )[-1]
     assert variant.reward_chain_block == block.reward_chain_block
     assert variant.header_hash != block.header_hash

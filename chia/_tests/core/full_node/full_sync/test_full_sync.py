@@ -13,6 +13,7 @@ from chia_rs.sized_ints import uint16, uint32, uint64, uint128
 
 from chia._tests.conftest import ConsensusMode
 from chia._tests.core.node_height import node_height_between, node_height_exactly
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.time_out_assert import time_out_assert
 from chia.full_node.full_node_api import FullNodeAPI
 from chia.full_node.sync_store import Peak
@@ -283,19 +284,15 @@ async def test_short_sync_batch_post_processes_committed_prefix_before_failure(
     _full_node_1, full_node_2, _server_1, _server_2, bt = two_nodes
     node = full_node_2.full_node
 
-    blocks = bt.get_consecutive_blocks(
-        5,
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-    )
+    blocks = bt.get_consecutive_blocks(5, guarantee_transaction_block=True)
     for block in blocks:
         await node.add_block(block)
 
-    wt = bt.get_pool_wallet_tool()
+    wt = bt.get_farmer_wallet_tool()
     puzzle_hash = bytes32(32 * b"\0")
     hint = bytes32(32 * b"\5")
     amount = int_to_bytes(1)
-    coin_spent = next(c for c in blocks[-1].get_included_reward_coins() if c.puzzle_hash == bt.pool_ph)
+    coin_spent = find_farmer_reward_coin(blocks[-1], bt.farmer_ph)
     tx = wt.generate_signed_transaction(
         uint64(10),
         wt.get_new_puzzlehash(),

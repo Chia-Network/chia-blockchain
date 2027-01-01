@@ -832,7 +832,7 @@ async def wallet_nodes(blockchain_constants, consensus_mode):
         full_node_2 = nodes[1]
         server_1 = full_node_1.full_node.server
         server_2 = full_node_2.full_node.server
-        wallet_a = bt.get_pool_wallet_tool()
+        wallet_a = bt.get_farmer_wallet_tool()
         wallet_receiver = WalletTool(full_node_1.full_node.constants)
         yield full_node_1, full_node_2, server_1, server_2, wallet_a, wallet_receiver, bt
 
@@ -950,7 +950,7 @@ async def wallet_nodes_perf(blockchain_constants: ConsensusConstants):
         (nodes, _wallets, bt) = make_old_setup_simulators_and_wallets(new=new)
         full_node_1 = nodes[0]
         server_1 = full_node_1.full_node.server
-        wallet_a = bt.get_pool_wallet_tool()
+        wallet_a = bt.get_farmer_wallet_tool()
         wallet_receiver = WalletTool(full_node_1.full_node.constants)
         yield full_node_1, server_1, wallet_a, wallet_receiver, bt
 
@@ -977,7 +977,7 @@ async def one_node_one_block(
         (nodes, _, bt) = make_old_setup_simulators_and_wallets(new=new)
         full_node_1 = nodes[0]
         server_1 = full_node_1.full_node.server
-        wallet_a = bt.get_pool_wallet_tool()
+        wallet_a = bt.get_farmer_wallet_tool()
 
         reward_ph = wallet_a.get_new_puzzlehash()
         blocks = bt.get_consecutive_blocks(
@@ -1005,7 +1005,7 @@ async def two_nodes_one_block(blockchain_constants: ConsensusConstants):
         full_node_2 = nodes[1]
         server_1 = full_node_1.full_node.server
         server_2 = full_node_2.full_node.server
-        wallet_a = bt.get_pool_wallet_tool()
+        wallet_a = bt.get_farmer_wallet_tool()
 
         reward_ph = wallet_a.get_new_puzzlehash()
         blocks = bt.get_consecutive_blocks(

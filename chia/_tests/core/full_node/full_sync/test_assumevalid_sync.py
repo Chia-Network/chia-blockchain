@@ -10,8 +10,8 @@ from chia_rs import FullBlock, G2Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
-from chia._tests.core.full_node.test_full_node import find_reward_coin
 from chia._tests.core.node_height import node_height_exactly
+from chia._tests.util.blockchain import find_farmer_reward_coin
 from chia._tests.util.setup_nodes import SimulatorsAndWalletsServices
 from chia._tests.util.time_out_assert import time_out_assert
 from chia.consensus.augmented_chain import AugmentedBlockchain
@@ -55,28 +55,20 @@ def _with_invalid_agg_sig(bt: BlockTools, block: FullBlock) -> FullBlock:
 def _blocks_with_invalid_sig_at(bt: BlockTools, bad_height: int, after: int) -> list[FullBlock]:
     """Chain with a bad-agg-sig spend at ``bad_height``, then ``after`` more blocks on that tip."""
     assert bad_height >= 3
-    blocks = bt.get_consecutive_blocks(
-        bad_height,
-        guarantee_transaction_block=True,
-        farmer_reward_puzzle_hash=bt.pool_ph,
-    )
+    blocks = bt.get_consecutive_blocks(bad_height, guarantee_transaction_block=True)
     assert blocks[-1].height == bad_height - 1
 
-    wt = bt.get_pool_wallet_tool()
-    coin = find_reward_coin(blocks[2], bt.pool_ph)
+    wt = bt.get_farmer_wallet_tool()
+    coin = find_farmer_reward_coin(blocks[2], bt.farmer_ph)
     tx = wt.generate_signed_transaction(uint64(10), wt.get_new_puzzlehash(), coin)
     blocks = bt.get_consecutive_blocks(
-        1,
-        block_list_input=blocks,
-        guarantee_transaction_block=True,
-        transaction_data=tx,
-        farmer_reward_puzzle_hash=bt.pool_ph,
+        1, block_list_input=blocks, guarantee_transaction_block=True, transaction_data=tx
     )
     assert blocks[-1].height == bad_height
     blocks = [*blocks[:-1], _with_invalid_agg_sig(bt, blocks[-1])]
 
     if after > 0:
-        blocks = bt.get_consecutive_blocks(after, block_list_input=blocks, farmer_reward_puzzle_hash=bt.pool_ph)
+        blocks = bt.get_consecutive_blocks(after, block_list_input=blocks)
     return blocks
 
 
