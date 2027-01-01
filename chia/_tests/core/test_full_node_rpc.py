@@ -173,6 +173,12 @@ async def test1(
         print(coins)
         assert len(coins) == 2
 
+        confirmed_height = coins[0].confirmed_block_index
+        assert await client.get_coin_records_by_names([name, name_2], end_height=confirmed_height) == []
+        assert set(await client.get_coin_records_by_names([name, name, name_2], start_height=confirmed_height)) == set(
+            coins
+        )
+
         additions, removals = await client.get_additions_and_removals(blocks[-1].header_hash)
         assert len(additions) >= 2 and len(removals) == 0
 
