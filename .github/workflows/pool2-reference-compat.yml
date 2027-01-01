@@ -1,0 +1,172 @@
+name: 🏊 pool2-reference compatibility
+
+# Runs pool2-reference's test suite against this chia-blockchain checkout when
+# pooling-facing surfaces change. Uses the latest published pool2-reference
+# release (not main) so CI tracks a known-good consumer, not a moving target.
+
+on:
+  pull_request:
+    paths:
+      - "chia/farmer/**"
+      - "chia/pools/**"
+      - "chia/protocols/pool_protocol.py"
+      - ".github/workflows/pool2-reference-compat.yml"
+  workflow_dispatch:
+    inputs:
+      pool2_ref:
+        description: "pool2-reference git ref (default: latest GitHub release)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pool2-compat:
+    name: pool2-reference vs this SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      CHIA_ROOT: ${{ github.workspace }}/.chia/mainnet
+      PYTHON_VERSION: "3.13"
+
+    steps:
+      - name: Resolve pool2-reference ref
+        id: pool2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          POOL2_REF_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.pool2_ref || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${POOL2_REF_INPUT}" ]; then
+            REF="${POOL2_REF_INPUT}"
+            echo "Using workflow_dispatch pool2_ref override: ${REF}"
+          else
+            if ! REF="$(gh api repos/Chia-Network/pool2-reference/releases/latest --jq .tag_name 2>/dev/null)"; then
+              echo "::error::No published release found for Chia-Network/pool2-reference."
+              echo "Publish a release there, or re-run via workflow_dispatch with pool2_ref set (e.g. main)."
+              exit 1
+            fi
+            echo "Using latest pool2-reference release: ${REF}"
+          fi
+          echo "ref=${REF}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout chia-blockchain
+        uses: actions/checkout@v7
+        with:
+          path: chia-blockchain
+
+      - name: Checkout pool2-reference
+        uses: actions/checkout@v7
+        with:
+          repository: Chia-Network/pool2-reference
+          ref: ${{ steps.pool2.outputs.ref }}
+          path: pool2-reference
+          fetch-depth: 0
+
+      - name: Record revisions
+        run: |
+          echo "pool2-reference ref: ${{ steps.pool2.outputs.ref }}"
+          echo "pool2-reference SHA: $(git -C pool2-reference rev-parse HEAD)"
+          echo "chia-blockchain SHA: $(git -C chia-blockchain rev-parse HEAD)"
+
+      - name: Setup Python environment
+        uses: Chia-Network/actions/setup-python@main
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: chia-network/actions/cache-pip@main
+        with:
+          mode: poetry
+
+      - name: Point pool2-reference at this chia-blockchain checkout
+        working-directory: pool2-reference
+        run: |
+          set -euo pipefail
+          python <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("pyproject.toml")
+          text = path.read_text(encoding="utf-8")
+          replacement = 'chia-blockchain = { path = "../chia-blockchain", develop = true }'
+          new_text, count = re.subn(
+              r"^[ \t]*chia-blockchain\s*=\s*.*$",
+              replacement,
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit(
+                  "Failed to rewrite chia-blockchain dependency in pool2-reference/pyproject.toml"
+              )
+          path.write_text(new_text, encoding="utf-8")
+          print(f"Rewrote dependency to: {replacement}")
+          PY
+
+          ./setup-poetry.sh -c "python${PYTHON_VERSION}"
+          .penv/bin/poetry lock
+          .penv/bin/poetry sync --extras dev
+          ln -sfn .venv venv
+          ln -sfn .venv/bin/activate activate
+
+      - uses: chia-network/actions/activate-venv@main
+        with:
+          directories: '["pool2-reference/venv/", "pool2-reference/.venv/"]'
+
+      - name: Resolve test-cache version
+        id: test-cache
+        working-directory: pool2-reference
+        run: |
+          set -euo pipefail
+          VERSION="$(
+            sed -n 's/.*BLOCKS_AND_PLOTS_VERSION:[[:space:]]*//p' .github/workflows/test.yml \
+              | head -n 1 \
+              | tr -d '"' \
+              | tr -d "'" \
+              | tr -d '\r'
+          )"
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not read BLOCKS_AND_PLOTS_VERSION from pool2-reference test workflow"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Using test-cache version: ${VERSION}"
+
+      - name: Cache test blocks and plots
+        uses: actions/cache@v6
+        id: test-blocks-plots
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MIN: 1
+        with:
+          path: |
+            ${{ github.workspace }}/.chia/blocks
+            ${{ github.workspace }}/.chia/test-plots
+            ${{ github.workspace }}/.chia/test-bundles
+          key: ${{ steps.test-cache.outputs.version }}
+
+      - name: Checkout test blocks and plots
+        if: steps.test-blocks-plots.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.test-cache.outputs.version }}"
+          gh release download -R Chia-Network/test-cache "${VERSION}" --archive=tar.gz -O - | tar xzf -
+          mkdir -p "${GITHUB_WORKSPACE}/.chia"
+          mv "${GITHUB_WORKSPACE}/test-cache-${VERSION}/"* "${GITHUB_WORKSPACE}/.chia"
+
+      - name: Run pool2-reference tests
+        working-directory: pool2-reference
+        run: pytest chia_pool/_tests -n 2
