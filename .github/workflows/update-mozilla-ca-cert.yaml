@@ -16,6 +16,7 @@ concurrency:
 jobs:
   update_cert:
     name: Update Mozilla cert.pem Nightly
+    if: (github.event_name != 'schedule' || github.repository_owner == 'Chia-Network')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
