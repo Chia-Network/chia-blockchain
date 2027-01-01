@@ -64,6 +64,11 @@ class FarmerApiStub(ApiProtocol, Protocol):
         ...
 
     @metadata.request(peer_required=True)
+    async def farming_info2(self, request: farmer_protocol.FarmingInfo2, peer: WSChiaConnection) -> None:
+        """Handle farming info with v1 and v2 counts split from harvester."""
+        ...
+
+    @metadata.request(peer_required=True)
     async def respond_plots(self, _: RespondPlots, peer: WSChiaConnection) -> None:
         """Handle respond plots from harvester."""
         ...

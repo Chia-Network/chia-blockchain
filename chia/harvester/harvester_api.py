@@ -19,7 +19,7 @@ from chia.harvester.harvester import Harvester
 from chia.plotting.prover import PlotVersion, V1Prover, V2Prover, V2Quality
 from chia.plotting.util import PlotInfo, parse_plot_info
 from chia.protocols import harvester_protocol
-from chia.protocols.farmer_protocol import FarmingInfo
+from chia.protocols.farmer_protocol import FarmingInfo, FarmingInfo2
 from chia.protocols.harvester_protocol import PartialProofsData, Plot, Plot2, PlotSyncResponse
 from chia.protocols.outbound_message import Message, make_msg
 from chia.protocols.protocol_message_types import ProtocolMessageTypes
@@ -425,7 +425,8 @@ class HarvesterAPI:
 
         awaitables = []
         v2_awaitables = []
-        passed = 0
+        passed_v1 = 0
+        passed_v2 = 0
         total = 0
         total_v1_plots = 0
         total_v2_plots = 0
@@ -456,14 +457,15 @@ class HarvesterAPI:
                             try_plot_info,
                         )
                     )
-                    passed += 1
+                    passed_v2 += 1
                 else:
                     # after the phase-out, ignore v1 plots
                     if new_challenge.last_tx_height >= v1_cut_off_height(self.harvester.constants):
                         continue
 
-                    passed += 1
+                    passed_v1 += 1
                     awaitables.append(lookup_challenge(try_plot_filename, try_plot_info))
+            passed = passed_v1 + passed_v2
             self.harvester.log.debug(f"new_signage_point_harvester {passed} plots passed the plot filter")
 
         # Concurrently executes all lookups on disk, to take advantage of multiple disk parallelism
@@ -490,16 +492,36 @@ class HarvesterAPI:
         time_taken = time.monotonic() - start
         now = uint64(time.time())
 
-        farming_info = FarmingInfo(
-            new_challenge.challenge_hash,
-            new_challenge.sp_hash,
-            now,
-            uint32(passed),
-            uint32(total_proofs_found),
-            uint32(total),
-            uint64(time_taken * 1_000_000),  # microseconds
-        )
-        pass_msg = make_msg(ProtocolMessageTypes.farming_info, farming_info)
+        lookup_time = uint64(time_taken * 1_000_000)  # microseconds
+        if harvester_protocol.supports_farming_info2(peer.protocol_version):
+            pass_msg = make_msg(
+                ProtocolMessageTypes.farming_info2,
+                FarmingInfo2(
+                    new_challenge.challenge_hash,
+                    new_challenge.sp_hash,
+                    now,
+                    uint32(passed),
+                    uint32(total_proofs_found),
+                    uint32(total),
+                    lookup_time,
+                    uint32(passed_v1),
+                    uint32(passed_v2),
+                    uint32(total_v2_partial_proofs_found),
+                ),
+            )
+        else:
+            pass_msg = make_msg(
+                ProtocolMessageTypes.farming_info,
+                FarmingInfo(
+                    new_challenge.challenge_hash,
+                    new_challenge.sp_hash,
+                    now,
+                    uint32(passed),
+                    uint32(total_proofs_found),
+                    uint32(total),
+                    lookup_time,
+                ),
+            )
         await peer.send_message(pass_msg)
 
         self.harvester.log.info(

@@ -35,6 +35,7 @@ def visit_farmer_protocol(visitor: Callable[[Any, str], None]) -> None:
     visitor(farming_info, "farming_info")
     visitor(signed_values, "signed_values")
     visitor(partial_proof, "partial_proof")
+    visitor(farming_info2, "farming_info2")
 
 
 def visit_solver_protocol(visitor: Callable[[Any, str], None]) -> None:

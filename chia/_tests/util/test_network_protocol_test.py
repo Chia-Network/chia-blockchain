@@ -133,6 +133,7 @@ def test_missing_messages() -> None:
     farmer_msgs = {
         "DeclareProofOfSpace",
         "FarmingInfo",
+        "FarmingInfo2",
         "SPSubSlotSourceData",
         "SPVDFSourceData",
         "SignagePointSourceData",

@@ -20,6 +20,8 @@ def test_protocol_json() -> None:
     assert type(signed_values).from_json_dict(signed_values_json) == signed_values
     assert str(partial_proof_json) == str(partial_proof.to_json_dict())
     assert type(partial_proof).from_json_dict(partial_proof_json) == partial_proof
+    assert str(farming_info2_json) == str(farming_info2.to_json_dict())
+    assert type(farming_info2).from_json_dict(farming_info2_json) == farming_info2
     assert str(new_peak_json) == str(new_peak.to_json_dict())
     assert type(new_peak).from_json_dict(new_peak_json) == new_peak
     assert str(new_transaction_json) == str(new_transaction.to_json_dict())
