@@ -70,8 +70,9 @@ async def dummy_callback(_: bytes32, __: Delta) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("group_size", [1, 8])
-@pytest.mark.parametrize("version", ["0.0.37", "0.0.39"])
+@pytest.mark.parametrize("version", ["0.0.37", "0.0.39", "0.0.40"])
 async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: int, version: str) -> None:
+    supports_groups = version != "0.0.37"
     plot_infos: list[PlotInfo] = []
     for v2 in [False, True]:
         prover = Mock(spec=V2Prover if v2 else V1Prover)
@@ -82,6 +83,7 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
             prover.get_strength.return_value = uint8(3)
             prover.get_meta_group.return_value = uint8(5)
             prover.get_group_size.return_value = uint16(group_size)
+            prover.get_size.return_value = uint8(28)
         else:
             prover.get_param.return_value = PlotParam.make_v1(uint8(32))
         plot_infos.append(PlotInfo(prover, None, bytes32.zeros, G1Element(), 100, 0))
@@ -100,7 +102,7 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
     response = await HarvesterAPI(harvester).request_plots(RequestPlots(), peer)
     inventory: RespondPlots | RespondPlots2
     synced_plots: Sequence[Plot | Plot2]
-    if version == "0.0.39":
+    if supports_groups:
         inventory = RespondPlots2.from_bytes(response.data)
         synced_plots = _convert_plot_info_list2(plot_infos)
         expected_response_type = ProtocolMessageTypes.respond_plots2
@@ -145,10 +147,10 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
         await process(PlotSyncPathList(plot_sync_identifier(sender._sync_id, uint64(message_id)), [], True))
     await receiver.sync_done(PlotSyncDone(plot_sync_identifier(sender._sync_id, uint64(6)), uint64(0)))
 
-    expected_file_count = 2 if version == "0.0.39" else 1
+    expected_file_count = 2 if supports_groups else 1
     assert len(receiver.plots()) == expected_file_count
     assert receiver.to_dict(True)["plots"] == expected_file_count
-    expected_plot_count = 1 + group_size if version == "0.0.39" else 1
+    expected_plot_count = 1 + group_size if supports_groups else 1
     assert receiver.to_dict(True)["plot_count"] == expected_plot_count
     assert receiver.total_plot_size() == 100 * expected_file_count
     expected_effective_plot_size_v1: float = 0
@@ -167,8 +169,11 @@ async def test_group_inventory_and_effective_space(tmp_path: Path, group_size: i
     assert receiver.total_effective_plot_size_v2() == int(expected_effective_plot_size_v2)
     if version == "0.0.37":
         assert receiver.total_effective_plot_size_v2() == 0
-    if version == "0.0.39":
+    if supports_groups:
         assert [plot.group_size for plot in receiver.to_dict()["plots"]] == [None, group_size]
+        # only farmers on 0.0.40 or later get the k-size of a v2 group
+        expected_v2_size = 28 if version == "0.0.40" else None
+        assert [plot.size for plot in receiver.to_dict()["plots"]] == [32, expected_v2_size]
     else:
         assert next(iter(receiver.plots().values())).compression_level == 0
 

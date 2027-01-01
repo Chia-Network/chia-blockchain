@@ -12,6 +12,7 @@ from chia.protocols.harvester_protocol import (
     Plot,
     Plot2,
     supports_plot_groups,
+    supports_v2_plot_size,
 )
 from chia.protocols.outbound_message import NodeType
 from chia.protocols.shared_protocol import protocol_version
@@ -79,6 +80,12 @@ def test_v2_plot2_param_uses_group_metadata_without_plot_index() -> None:
         dataclasses.replace(plot, group_size=None)
     with pytest.raises(ValueError, match="V2 Plot2 entries require"):
         dataclasses.replace(plot, group_plot_id=None)
+    with pytest.raises(ValueError, match="V2 Plot2 entries require"):
+        dataclasses.replace(plot, plot_id=bytes32.zeros)
+    # farmers on protocol 0.0.40 or later also get the k-size of a V2 group
+    sized_plot = dataclasses.replace(plot, size=uint8(28))
+    assert sized_plot.is_v2()
+    assert Plot2.from_bytes(bytes(sized_plot)) == sized_plot
 
 
 def test_v1_plot2_keeps_size_plot_id_and_compression_fields() -> None:
@@ -114,7 +121,14 @@ def test_v1_plot2_keeps_size_plot_id_and_compression_fields() -> None:
 def test_plot2_serialization_starts_at_0_0_39() -> None:
     assert not supports_plot_groups(Version("0.0.37"))
     assert supports_plot_groups(Version("0.0.39"))
-    assert protocol_version[NodeType.FARMER] == protocol_version[NodeType.HARVESTER] == "0.0.39"
+    assert protocol_version[NodeType.FARMER] == protocol_version[NodeType.HARVESTER]
+    assert supports_plot_groups(Version(protocol_version[NodeType.FARMER]))
+
+
+def test_v2_plot_size_starts_at_0_0_40() -> None:
+    assert not supports_v2_plot_size(Version("0.0.39"))
+    assert supports_v2_plot_size(Version("0.0.40"))
+    assert supports_v2_plot_size(Version(protocol_version[NodeType.FARMER]))
 
 
 def test_plot_group_serialization_round_trips() -> None:
