@@ -174,8 +174,7 @@ class FullNodeSimulator(FullNodeAPI):
                 await self.full_node.block_store.rollback(new_height)
                 await self.full_node.block_store.set_peak(block_record.header_hash)
                 self.full_node.blockchain._peak_height = new_height
-        # reload mempool
-        await self.full_node.mempool_manager.new_peak(block_record, None)
+            await self.full_node.mempool_manager.new_peak(self.full_node.blockchain.get_tx_peak(), None)
 
     async def get_all_puzzle_hashes(self) -> dict[bytes32, tuple[uint128, int]]:
         # puzzle_hash, (total_amount, num_transactions)

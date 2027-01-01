@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from queue import PriorityQueue, SimpleQueue
 from typing import ClassVar, Generic, TypeVar
@@ -51,6 +52,20 @@ class PeerWithTx:
     peer_host: str
     advertised_fee: uint64
     advertised_cost: uint64
+    # Which cost rules did our mempool expect when we received the peer's announcement?
+    # False means pre-HF2 and True means post-HF2. None means we had no peak or
+    # were near a fork transition, so the peer could legitimately report either cost.
+    hf2_active_at_receipt: bool | None = False
+
+    def matches(self, fee: int, expected_costs: Collection[int], current_hf2_active: bool | None) -> bool:
+        """A cost mismatch is conclusive only when both observations use the same known fork rules."""
+        if self.advertised_fee != fee or self.advertised_cost == 0:
+            return False
+        return (
+            current_hf2_active is None
+            or self.hf2_active_at_receipt != current_hf2_active
+            or self.advertised_cost in expected_costs
+        )
 
 
 @dataclass(frozen=True, order=True)
