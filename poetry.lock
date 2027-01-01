@@ -1511,38 +1511,38 @@ files = [
 
 [[package]]
 name = "chiavdf"
-version = "1.2.3"
+version = "1.2.6"
 description = "Chia vdf verification (wraps C++)"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "chiavdf-1.2.3-cp310-cp310-macosx_15_0_arm64.whl", hash = "sha256:9e173570734e80368de6d29154c9c8165703adcf0d61e67a02e6e5d914d19bc0"},
-    {file = "chiavdf-1.2.3-cp310-cp310-macosx_15_0_x86_64.whl", hash = "sha256:56352628900f5d1d8a5d8c1d1c38f2475864248294d693a5262d3558a2656081"},
-    {file = "chiavdf-1.2.3-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1d36f3b25ae6423280146cd44a7042721c0221f5f39b054847260642b21ee16d"},
-    {file = "chiavdf-1.2.3-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:71da042bfddd42dff67b165034534417cd0f82f75ec6589b6c4e3ae1204a139c"},
-    {file = "chiavdf-1.2.3-cp310-cp310-win_amd64.whl", hash = "sha256:fee4ddfa9d81a3bfc0d10512ad365fd0cdcbc111c9e1103d1d720ed9c3b476de"},
-    {file = "chiavdf-1.2.3-cp311-cp311-macosx_15_0_arm64.whl", hash = "sha256:e0834b68684e83520025bcde89aa5382cbceb31bbdd14d951cc394b7e757905f"},
-    {file = "chiavdf-1.2.3-cp311-cp311-macosx_15_0_x86_64.whl", hash = "sha256:b3d65a333970b0d2634e5fcdb4ce7612014d6f604291f172033b81a910fa0c3c"},
-    {file = "chiavdf-1.2.3-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ddc8367c062e43b0e45625b4bb570077e4d8f9fdaac9e5f0185e62e5b967430c"},
-    {file = "chiavdf-1.2.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:90b627542e5b39be98f2ed89ad84140f8d43b6ffedb90922c43ab10224591e16"},
-    {file = "chiavdf-1.2.3-cp311-cp311-win_amd64.whl", hash = "sha256:cdc96cfad41d4eac9a78f300c518560a79c7b270c5bcec07cce446eebcbcb0aa"},
-    {file = "chiavdf-1.2.3-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:c52bd7ccd75eed574a25e32c65474011ac2ef81365c14137464d33118a491d0f"},
-    {file = "chiavdf-1.2.3-cp312-cp312-macosx_15_0_x86_64.whl", hash = "sha256:08c780567ec32c70d109cee3a094eed17bb18e589dac88a2a84382ffe6169b37"},
-    {file = "chiavdf-1.2.3-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0aa9564fc87311a9dd8773d75239c4c24e7ffe822a7bb3363a667f9b56b120bb"},
-    {file = "chiavdf-1.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2fac8da90f00d05b5988396cd9686a4cdcce24f4309aff91d1e668791a94fe4b"},
-    {file = "chiavdf-1.2.3-cp312-cp312-win_amd64.whl", hash = "sha256:e63bd20c6f9a73eb6e3f81e66a50008e09d9364d4c46c4e72cd286306b835559"},
-    {file = "chiavdf-1.2.3-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:eeeed938a71a474bb21591dce5877f721890173053ad8897dd4cfbe1c83f80ac"},
-    {file = "chiavdf-1.2.3-cp313-cp313-macosx_15_0_x86_64.whl", hash = "sha256:d1575662c8cb8a6065bf5f3d28af8b0b85b5e0f97bf7e83c5d6fdedb483ca765"},
-    {file = "chiavdf-1.2.3-cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b419439d16132868a4c7eeaf7df9e1547a129eeea978682433a1b1d482875960"},
-    {file = "chiavdf-1.2.3-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a1ade169b6dbd1bef2e7317472849fffc4a9cbeedd6d47d8bb17c4ad77c8c995"},
-    {file = "chiavdf-1.2.3-cp313-cp313-win_amd64.whl", hash = "sha256:c7b896ec6cff2e1954ad1fa216a82f60c792241b7f2d07475657ff18f4d65112"},
-    {file = "chiavdf-1.2.3-cp314-cp314-macosx_15_0_arm64.whl", hash = "sha256:093cb86bc77dea7f7229389f65328b32e6fa9973fd5521b3cb81d9eb2806c0b0"},
-    {file = "chiavdf-1.2.3-cp314-cp314-macosx_15_0_x86_64.whl", hash = "sha256:5104d29b8f1100e6ca398c5f215afd43719f219997ed79ea3a5a756005a8533a"},
-    {file = "chiavdf-1.2.3-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a356804f61c931d05b9914eadb39c4d6badfb6ceb9da30b742726b5637bcc316"},
-    {file = "chiavdf-1.2.3-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ea6e49eb690e1320ed469325a910386fbf156a1d8d6e866a3ef8764a478bfe79"},
-    {file = "chiavdf-1.2.3-cp314-cp314-win_amd64.whl", hash = "sha256:044645993c5cbe9df361c610a9257782616498100b9276214aec3ed474086bfb"},
-    {file = "chiavdf-1.2.3.tar.gz", hash = "sha256:023274f32a96d80aa3e70ba07113470d6c60d658b23c7a2f525a3cc603af5e73"},
+    {file = "chiavdf-1.2.6-cp310-cp310-macosx_15_0_arm64.whl", hash = "sha256:672c6fa8a9baa65d6804cb223c0ce7d146a003c8585879daa5194592539e2ffb"},
+    {file = "chiavdf-1.2.6-cp310-cp310-macosx_15_0_x86_64.whl", hash = "sha256:6d7f9899aa46fe739fdf2326ecefef98e983f11e85261d8c817f1b2af144c425"},
+    {file = "chiavdf-1.2.6-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f2456d620cc8bf360269c8b7b325bff38d1be194bfe5cb48a4f9c98ba77deafb"},
+    {file = "chiavdf-1.2.6-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:72305f4976dcc4899e8b1f3e6dc2db701d2d44040809c8bf714b3565b48f691e"},
+    {file = "chiavdf-1.2.6-cp310-cp310-win_amd64.whl", hash = "sha256:971402c66a4652db58b2f11627ee92c6287a0ba6eb0ab8dad4ca0af55e5797a1"},
+    {file = "chiavdf-1.2.6-cp311-cp311-macosx_15_0_arm64.whl", hash = "sha256:3da75cde51a60a896b3f7391ab1c809ae31abf13b49d74a215ffaeee15e0916d"},
+    {file = "chiavdf-1.2.6-cp311-cp311-macosx_15_0_x86_64.whl", hash = "sha256:138a6a9ecbf3bcbd8f09eab15f7121ae2532547ea783598fda3a015deb17d2f7"},
+    {file = "chiavdf-1.2.6-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:79b3924bd88ebfac396fe3bf12ed28d11b9cd4862e0bab9318ed76971089a866"},
+    {file = "chiavdf-1.2.6-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:af41194f435da0b274cd7f07ff43ad086a1908c5b8dd06dd68008c4c331dabff"},
+    {file = "chiavdf-1.2.6-cp311-cp311-win_amd64.whl", hash = "sha256:b32f81a562b39ca0486209c3c341be076a69dd4eb8cf0204fdc6daa10573f9a1"},
+    {file = "chiavdf-1.2.6-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:cf4d432f81a9a5835f1c6534dbf52e759a67ef234518ff43f6ca21d34916f246"},
+    {file = "chiavdf-1.2.6-cp312-cp312-macosx_15_0_x86_64.whl", hash = "sha256:8b4ebda95ee5e5700b1a379bc91120164b8cab32771a83aaf9019c1ad6223173"},
+    {file = "chiavdf-1.2.6-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:593931dbdfb16441eeb758eb5c7f1ac6c590f7e25adc327fcdb97bc86e843df7"},
+    {file = "chiavdf-1.2.6-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e4007be7198ed01e80ae62718b13e6231f07a41d184fe77ba88b2de2e2a0165b"},
+    {file = "chiavdf-1.2.6-cp312-cp312-win_amd64.whl", hash = "sha256:c0a84ce6bbc37628beef4c395fe3785f1b43aa7eb17735b9d593505127932c1b"},
+    {file = "chiavdf-1.2.6-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:6e53c82679dc2c646cf5b2d671444f0899ec87c0613b66f2afd58e7b6e7e1e2d"},
+    {file = "chiavdf-1.2.6-cp313-cp313-macosx_15_0_x86_64.whl", hash = "sha256:a5b6053e48815ee16bbff180057520dfd134f3bd56832b30ef51e9639e874420"},
+    {file = "chiavdf-1.2.6-cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5e3cceaf6fecaf7e07d51fb95ef8366729c751a2da3690eb73e2c6b0592ad376"},
+    {file = "chiavdf-1.2.6-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d0f77d153871d95a5225e1a4f43c683a84117fad46e3fb3dcacc8a04625ecb3c"},
+    {file = "chiavdf-1.2.6-cp313-cp313-win_amd64.whl", hash = "sha256:37fd4e9f5af01530232e7263802c32ea98d3252d396f4c664f909ebd6ebd8c9a"},
+    {file = "chiavdf-1.2.6-cp314-cp314-macosx_15_0_arm64.whl", hash = "sha256:53e564402daf0d2f96b694af2317182e570801fbd013d901d5ecb94887c29a25"},
+    {file = "chiavdf-1.2.6-cp314-cp314-macosx_15_0_x86_64.whl", hash = "sha256:0af71308352038b38b7e224daaac25febc9a6605f5df72f1eba9b6aefc1ccce7"},
+    {file = "chiavdf-1.2.6-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b6aa0f411c620bbcf0e8d80b6eddc745308bf85e45d3944dc83498363d5619c6"},
+    {file = "chiavdf-1.2.6-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2779c1a143043372fad045f61d3b32490b8ccb5890b2224b83ffd49704adf4e4"},
+    {file = "chiavdf-1.2.6-cp314-cp314-win_amd64.whl", hash = "sha256:1a0735e3c022d60e21d6e8d8298bd977cae5035fb3db0ac2753f33ded10f002e"},
+    {file = "chiavdf-1.2.6.tar.gz", hash = "sha256:75571ac985d59de8b9158562a16264a3daf4e60c08bb0c1b893800338d34e6ab"},
 ]
 
 [[package]]
@@ -5339,4 +5339,4 @@ upnp = ["miniupnpc"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11, <4"
-content-hash = "5d34e58f3c11f764bd4efd739cf832264ae554be16e0f4e6b4727d88d233d41f"
+content-hash = "af8328618d23c408a10bcfc6cd94e09a5f8c64bd04fa2991c5752b2c89dc01c9"
