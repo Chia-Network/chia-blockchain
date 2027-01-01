@@ -4,7 +4,7 @@ from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from chia_rs import CoinRecord
+from chia_rs import CoinRecord, SpendBundleConditions, TransactionsInfo
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
@@ -61,6 +61,15 @@ class CoinStoreProtocol(Protocol):
         Acquire a consistent read view of the current state. Reads made
         through the returned snapshot all observe the same peak and coin
         set, regardless of concurrent writes
+        """
+        ...
+
+    def hint_new_block(self, conds: SpendBundleConditions | None, transactions_info: TransactionsInfo | None) -> None:
+        """
+        Advisory: a block with these spends will probably be passed to
+        `new_block()` soon, so the store may start preparing for it (e.g.
+        reading ahead). Returns promptly, never raises, never awaits and never
+        affects any result. Stores may ignore it, and may drop repeated keys.
         """
         ...
 

@@ -420,6 +420,10 @@ class Blockchain:
             or pre_validation_result.validated_signature
             or (assumevalid_height is not None and block.height < assumevalid_height)
         )
+        # let the coin store prepare for this block's writes. They're only
+        # imminent when the block extends the main chain
+        if extending_main_chain:
+            self.coin_store.hint_new_block(pre_validation_result.conds, block.transactions_info)
         error_code = await validate_block_body(
             self.constants,
             self,

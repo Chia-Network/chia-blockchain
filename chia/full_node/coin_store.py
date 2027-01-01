@@ -9,8 +9,8 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import typing_extensions
-from aiosqlite import Cursor
-from chia_rs import CoinRecord, CoinState
+from aiosqlite import Connection, Cursor
+from chia_rs import CoinRecord, CoinState, SpendBundleConditions, TransactionsInfo
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint32, uint64
 
@@ -23,8 +23,39 @@ from chia.util.db_wrapper import SQLITE_MAX_VARIABLE_NUMBER, DBWrapper2
 
 if TYPE_CHECKING:
     from chia.full_node.block_store import BlockStore
+    from chia.full_node.coin_store_warmer import CoinStoreWarmer
 
 log = logging.getLogger(__name__)
+
+_COIN_NAME_INDEX = "sqlite_autoindex_coin_record_1"
+_PUZZLE_HASH_INDEX = "coin_puzzle_hash"
+_FF_UNSPENT_INDEX = "coin_record_ph_ff_unspent_idx"
+_PARENT_INDEX = "coin_parent_index"
+_SPENT_INDEX = "coin_spent_index"
+
+
+@dataclasses.dataclass(frozen=True)
+class CoinIndexLayout:
+    """The coin_record indexes, as they exist in this database"""
+
+    # coin_record_ph_ff_unspent_idx only exists in databases created since it was added
+    ff_unspent: bool
+    # the legacy coin_parent_index (dropped from newer databases)
+    coin_parent: bool
+    # legacy databases have a full coin_spent_index. Newer ones make it
+    # partial (spent_index > 0), so it holds no entries for unspent coins
+    full_spent: bool
+
+    @classmethod
+    async def read(cls, conn: Connection) -> CoinIndexLayout:
+        rows = await conn.execute_fetchall("PRAGMA index_list('coin_record')")
+        # index_list columns: seq, name, unique, origin, partial (1 = partial)
+        partial = {row[1]: bool(row[4]) for row in rows}
+        return cls(
+            ff_unspent=_FF_UNSPENT_INDEX in partial,
+            coin_parent=_PARENT_INDEX in partial,
+            full_spent=partial.get(_SPENT_INDEX) is False,
+        )
 
 
 @typing_extensions.final
@@ -70,22 +101,27 @@ class CoinStore:
     # transaction (same database, same connection) keeps it consistent with
     # the coin reads. Moving the peak into the coin store is a later step.
     block_store: BlockStore | None = None
-    # Fall back to the `coin_puzzle_hash` index if the ff unspent index
-    # does not exist.
-    _unspent_lineage_for_ph_idx: str = "coin_puzzle_hash"
-    _has_coin_parent_index: bool = False
+    # The indexes of this database's coin_record table
+    layout: CoinIndexLayout | None = None
+    # Reads ahead the pages new_block() writes, when warming is enabled
+    _warmer: CoinStoreWarmer | None = None
+
+    @property
+    def _unspent_lineage_for_ph_idx(self) -> str:
+        if self.layout is not None and self.layout.ff_unspent:
+            return _FF_UNSPENT_INDEX
+        return _PUZZLE_HASH_INDEX
+
+    @property
+    def _has_coin_parent_index(self) -> bool:
+        return self.layout is not None and self.layout.coin_parent
 
     @classmethod
-    async def create(cls, db_wrapper: DBWrapper2, block_store: BlockStore | None = None) -> CoinStore:
+    async def ensure_schema(cls, db_wrapper: DBWrapper2) -> CoinIndexLayout:
+        """Create the coin store tables and indexes if needed and read their layout"""
         if db_wrapper.db_version != 2:
             raise RuntimeError(f"CoinStore does not support database schema v{db_wrapper.db_version}")
-        if block_store is not None:
-            # snapshot() consistency relies on both stores reading through
-            # the same database wrapper (and thus the same read transaction)
-            assert block_store.db_wrapper is db_wrapper
-        self = CoinStore(db_wrapper, block_store)
-
-        async with self.db_wrapper.writer_maybe_transaction() as conn:
+        async with db_wrapper.writer_maybe_transaction() as conn:
             log.info("DB: Creating coin store tables and indexes.")
             # the coin_name is unique in this table because the CoinStore always
             # only represent a single peak
@@ -120,12 +156,6 @@ class CoinStore:
             log.info("DB: Creating index coin_puzzle_hash")
             await conn.execute("CREATE INDEX IF NOT EXISTS coin_puzzle_hash on coin_record(puzzle_hash)")
 
-            # Check if legacy coin_parent_index index exists
-            async with conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'coin_parent_index'"
-            ) as cursor:
-                self._has_coin_parent_index = await cursor.fetchone() is not None
-
             async with conn.execute("SELECT 1 FROM coin_record LIMIT 1") as cursor:
                 is_new_db = await cursor.fetchone() is None
             if is_new_db:
@@ -142,14 +172,69 @@ class CoinStore:
                         WHERE spent_index = -1
                     """
                 )
-            async with conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'coin_record_ph_ff_unspent_idx'"
-            ) as cursor:
-                has_ff_unspent_idx = await cursor.fetchone() is not None
-            if has_ff_unspent_idx:
-                self._unspent_lineage_for_ph_idx = "coin_record_ph_ff_unspent_idx"
+            layout = await CoinIndexLayout.read(conn)
+        return layout
 
+    @classmethod
+    async def create(
+        cls,
+        db_wrapper: DBWrapper2,
+        block_store: BlockStore | None = None,
+        warmer: CoinStoreWarmer | None = None,
+        *,
+        layout: CoinIndexLayout | None = None,
+    ) -> CoinStore:
+        """
+        If given a warmer, the store warms hinted blocks in the background and
+        must be closed (see close()/managed()) before the warmer's connections
+        and the db_wrapper close.
+        """
+        if db_wrapper.db_version != 2:
+            raise RuntimeError(f"CoinStore does not support database schema v{db_wrapper.db_version}")
+        if block_store is not None:
+            # snapshot() consistency relies on both stores reading through
+            # the same database wrapper (and thus the same read transaction)
+            assert block_store.db_wrapper is db_wrapper
+        self = CoinStore(db_wrapper, block_store)
+        if layout is None:
+            layout = await cls.ensure_schema(db_wrapper)
+        self.layout = layout
+        self._warmer = warmer
+        if warmer is not None:
+            log.info("coin store warming enabled: %s", layout)
         return self
+
+    @classmethod
+    @asynccontextmanager
+    async def managed(
+        cls,
+        db_wrapper: DBWrapper2,
+        block_store: BlockStore | None = None,
+        warmer: CoinStoreWarmer | None = None,
+        *,
+        layout: CoinIndexLayout | None = None,
+    ) -> AsyncGenerator[CoinStore, None]:
+        """A store that's closed on exit. Exit before the warmer and the db_wrapper close"""
+        self = await cls.create(db_wrapper, block_store, warmer, layout=layout)
+        try:
+            yield self
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        """Stop warming and wait for in-flight warm queries. Later hints are ignored"""
+        if self._warmer is not None:
+            await self._warmer.close()
+
+    def hint_new_block(self, conds: SpendBundleConditions | None, transactions_info: TransactionsInfo | None) -> None:
+        """Starts warming the block's pages in the background. Never raises"""
+        if conds is None or transactions_info is None or self._warmer is None:
+            return
+        try:
+            key = (transactions_info.generator_root, transactions_info.generator_refs_root)
+            self._warmer.warm(conds, key)
+        except Exception:
+            log.exception("coin store warm hint failed")
 
     async def num_unspent(self) -> int:
         async with self.db_wrapper.reader_no_transaction() as conn:
@@ -171,6 +256,9 @@ class CoinStore:
         """
         Only called for blocks which are blocks (and thus have rewards and transactions)
         """
+
+        if self._warmer is not None:
+            self._warmer.note_new_block(height, tx_removals)
 
         start = time.monotonic()
 

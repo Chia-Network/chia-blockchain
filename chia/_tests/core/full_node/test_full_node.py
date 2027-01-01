@@ -68,6 +68,7 @@ from chia.consensus.multiprocess_validation import PreValidationResult, pre_vali
 from chia.consensus.pot_iterations import calculate_sp_iters, is_overflow_block
 from chia.consensus.signage_point import SignagePoint
 from chia.full_node import full_node as full_node_module
+from chia.full_node.coin_store import CoinStore
 from chia.full_node.full_node import FullNode, WalletUpdate
 from chia.full_node.full_node_api import FullNodeAPI, tx_request_and_timeout
 from chia.full_node.hard_fork_utils import get_flags
@@ -997,6 +998,65 @@ async def test_respond_block_generator_execution_paths(
     if scenario == "miss_stripped_fetch":
         # The generator was requested from the peer once before recursing.
         assert len(fetch_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.limit_consensus_modes(reason="save time")
+async def test_unfinished_block_prewarms_coin_store(
+    wallet_nodes: tuple[
+        FullNodeSimulator, FullNodeSimulator, ChiaServer, ChiaServer, WalletTool, WalletTool, BlockTools
+    ],
+    self_hostname: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    full_node_1, _full_node_2, server_1, server_2, wallet_a, wallet_receiver, bt = wallet_nodes
+    peer = await connect_and_get_peer(server_1, server_2, self_hostname)
+    coin_store = full_node_1.full_node.coin_store
+    assert isinstance(coin_store, CoinStore)
+    warmer = coin_store._warmer
+    assert warmer is not None
+
+    ph = wallet_a.get_new_puzzlehash()
+    blocks = bt.get_consecutive_blocks(
+        4,
+        block_list_input=await full_node_1.get_all_full_blocks(),
+        guarantee_transaction_block=True,
+        farmer_reward_puzzle_hash=ph,
+    )
+    for b in blocks[-4:]:
+        await full_node_1.full_node.add_block(b, peer)
+    coin = next(c for b in reversed(blocks) for c in b.get_included_reward_coins() if c.puzzle_hash == ph)
+    spend_bundle = wallet_a.generate_signed_transaction(coin.amount, wallet_receiver.get_new_puzzlehash(), coin)
+    blocks = bt.get_consecutive_blocks(
+        1,
+        block_list_input=blocks,
+        guarantee_transaction_block=True,
+        transaction_data=spend_bundle,
+        force_overflow=True,
+    )
+    block = blocks[-1]
+    assert block.transactions_info is not None
+    key = (block.transactions_info.generator_root, block.transactions_info.generator_refs_root)
+    unf = make_unfinished_block(block, bt.constants, force_overflow=True)
+
+    warmer._recent.clear()
+    await full_node_1.full_node.add_unfinished_block(unf, None)
+    assert list(warmer._recent) == [key]
+    job = warmer._recent[key]
+    # duplicate gossip of the block (here with a different foliage signature) is not warmed again
+    await full_node_1.full_node.add_unfinished_block(
+        unf.replace(foliage=unf.foliage.replace(foliage_block_data_signature=G2Element())), None
+    )
+    assert list(warmer._recent.values()) == [job]
+    await time_out_assert(10, lambda: job.done)
+    assert job.complete
+
+    # the full block's hint reuses the warm, and writing the block logs it was already complete
+    with caplog.at_level(logging.DEBUG, logger="chia.full_node.coin_store_warmer"):
+        await full_node_1.full_node.add_block(block, peer)
+    assert full_node_1.full_node.blockchain.get_peak_height() == block.height
+    assert warmer._recent[key] is job
+    assert f"coin store warm at new_block: height={block.height} hinted=True complete=True" in caplog.text
 
 
 @pytest.mark.anyio
