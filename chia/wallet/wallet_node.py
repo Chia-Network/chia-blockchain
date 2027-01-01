@@ -67,7 +67,7 @@ from chia.util.task_referencer import create_referenced_task
 from chia.wallet.derive_keys import KeyInformation
 from chia.wallet.puzzles.clawback.metadata import AutoClaimSettings
 from chia.wallet.transaction_record import TransactionRecord
-from chia.wallet.util.new_peak_queue import NewPeakItem, NewPeakQueue, NewPeakQueueTypes
+from chia.wallet.util.new_peak_queue import NewPeakQueue, NewPeakQueueTypes
 from chia.wallet.util.peer_request_cache import PeerRequestCache, can_use_peer_request_cache
 from chia.wallet.util.wallet_sync_utils import (
     PeerRequestException,
@@ -638,94 +638,97 @@ class WalletNode:
                 raise
 
     async def _process_new_subscriptions(self) -> None:
+        # Capture this queue so a task left over from a previous start/restart
+        # cannot report processing against a newly-created queue.
+        new_peak_queue = self.new_peak_queue
         while not self._shut_down:
             # Here we process four types of messages in the queue, where the first one has higher priority (lower
             # number in the queue), and priority decreases for each type.
             peer: WSChiaConnection | None = None
-            item: NewPeakItem | None = None
             try:
-                peer, item = None, None
-                item = await self.new_peak_queue.get()
-                assert item is not None
-                if item.item_type == NewPeakQueueTypes.COIN_ID_SUBSCRIPTION:
-                    self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data)
-                    # Subscriptions are the highest priority, because we don't want to process any more peaks or
-                    # state updates until we are sure that we subscribed to everything that we need to. Otherwise,
-                    # we might not be able to process some state.
-                    coin_ids: list[bytes32] = item.data
-                    for peer in self.server.get_connections(NodeType.FULL_NODE):
-                        try:
-                            # Peer/RPC failures only. subscribe_to_* raises ValueError on None/Error
-                            # responses; call_api may raise ProtocolError/StreamableError; transport
-                            # may raise OSError. Local apply errors should surface to the outer handler.
-                            coin_states: list[CoinState] = await subscribe_to_coin_updates(coin_ids, peer, 0)
-                        except (ValueError, ProtocolError, OSError, StreamableError) as e:
-                            # Keep going so one bad peer cannot drop this batch for everyone else.
-                            self.log.warning(
-                                "COIN_ID_SUBSCRIPTION failed for peer %s: %s",
-                                peer.peer_info.host,
-                                e,
-                            )
-                            with log_exceptions(
-                                self.log,
-                                consume=True,
-                                message=f"Failed closing peer {peer.peer_info.host} after COIN_ID_SUBSCRIPTION error",
-                                level=logging.WARNING,
-                            ):
-                                await peer.close(9999)
-                            continue
-                        if len(coin_states) > 0:
-                            async with self.wallet_state_manager.lock:
-                                await self.add_states_from_peer(coin_states, peer)
-                elif item.item_type == NewPeakQueueTypes.PUZZLE_HASH_SUBSCRIPTION:
-                    self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data)
-                    puzzle_hashes: list[bytes32] = item.data
-                    for peer in self.server.get_connections(NodeType.FULL_NODE):
-                        try:
-                            # Peer/RPC failures only. subscribe_to_* raises ValueError on None/Error
-                            # responses; call_api may raise ProtocolError/StreamableError; transport
-                            # may raise OSError. Local apply errors should surface to the outer handler.
-                            coin_states = await subscribe_to_phs(puzzle_hashes, peer, 0)
-                        except (ValueError, ProtocolError, OSError, StreamableError) as e:
-                            # Keep going so one bad peer cannot drop this batch for everyone else.
-                            self.log.warning(
-                                "PUZZLE_HASH_SUBSCRIPTION failed for peer %s: %s",
-                                peer.peer_info.host,
-                                e,
-                            )
-                            with log_exceptions(
-                                self.log,
-                                consume=True,
-                                message=(
-                                    f"Failed closing peer {peer.peer_info.host} after PUZZLE_HASH_SUBSCRIPTION error"
-                                ),
-                                level=logging.WARNING,
-                            ):
-                                await peer.close(9999)
-                            continue
-                        if len(coin_states) > 0:
-                            async with self.wallet_state_manager.lock:
-                                await self.add_states_from_peer(coin_states, peer)
-                elif item.item_type == NewPeakQueueTypes.FULL_NODE_STATE_UPDATED:
-                    # Note: this can take a while when we have a lot of transactions. We want to process these
-                    # before new_peaks, since new_peak_wallet requires that we first obtain the state for that peak.
-                    self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data[0])
-                    coin_state_update = item.data[0]
-                    peer = item.data[1]
-                    assert peer is not None
-                    await self.state_update_received(coin_state_update, peer)
-                elif item.item_type == NewPeakQueueTypes.NEW_PEAK_WALLET:
-                    self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data[0])
-                    # This can take a VERY long time, because it might trigger a long sync. It is OK if we miss some
-                    # subscriptions or state updates, since all subscriptions and state updates will be handled by
-                    # long_sync (up to the target height).
-                    new_peak = item.data[0]
-                    peer = item.data[1]
-                    assert peer is not None
-                    await self.new_peak_wallet(new_peak, peer)
-                else:
-                    self.log.debug("Pulled from queue: UNKNOWN %s", item.item_type)
-                    assert False
+                async with new_peak_queue.next_item() as item:
+                    if item.item_type == NewPeakQueueTypes.COIN_ID_SUBSCRIPTION:
+                        self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data)
+                        # Subscriptions are the highest priority, because we don't want to process any more peaks or
+                        # state updates until we are sure that we subscribed to everything that we need to. Otherwise,
+                        # we might not be able to process some state.
+                        coin_ids: list[bytes32] = item.data
+                        for peer in self.server.get_connections(NodeType.FULL_NODE):
+                            try:
+                                # Peer/RPC failures only. subscribe_to_* raises ValueError on None/Error
+                                # responses; call_api may raise ProtocolError/StreamableError; transport
+                                # may raise OSError. Local apply errors should surface to the outer handler.
+                                coin_states: list[CoinState] = await subscribe_to_coin_updates(coin_ids, peer, 0)
+                            except (ValueError, ProtocolError, OSError, StreamableError) as e:
+                                # Keep going so one bad peer cannot drop this batch for everyone else.
+                                self.log.warning(
+                                    "COIN_ID_SUBSCRIPTION failed for peer %s: %s",
+                                    peer.peer_info.host,
+                                    e,
+                                )
+                                with log_exceptions(
+                                    self.log,
+                                    consume=True,
+                                    message=(
+                                        f"Failed closing peer {peer.peer_info.host} after COIN_ID_SUBSCRIPTION error"
+                                    ),
+                                    level=logging.WARNING,
+                                ):
+                                    await peer.close(9999)
+                                continue
+                            if len(coin_states) > 0:
+                                async with self.wallet_state_manager.lock:
+                                    await self.add_states_from_peer(coin_states, peer)
+                    elif item.item_type == NewPeakQueueTypes.PUZZLE_HASH_SUBSCRIPTION:
+                        self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data)
+                        puzzle_hashes: list[bytes32] = item.data
+                        for peer in self.server.get_connections(NodeType.FULL_NODE):
+                            try:
+                                # Peer/RPC failures only. subscribe_to_* raises ValueError on None/Error
+                                # responses; call_api may raise ProtocolError/StreamableError; transport
+                                # may raise OSError. Local apply errors should surface to the outer handler.
+                                coin_states = await subscribe_to_phs(puzzle_hashes, peer, 0)
+                            except (ValueError, ProtocolError, OSError, StreamableError) as e:
+                                # Keep going so one bad peer cannot drop this batch for everyone else.
+                                self.log.warning(
+                                    "PUZZLE_HASH_SUBSCRIPTION failed for peer %s: %s",
+                                    peer.peer_info.host,
+                                    e,
+                                )
+                                with log_exceptions(
+                                    self.log,
+                                    consume=True,
+                                    message=(
+                                        "Failed closing peer "
+                                        f"{peer.peer_info.host} after PUZZLE_HASH_SUBSCRIPTION error"
+                                    ),
+                                    level=logging.WARNING,
+                                ):
+                                    await peer.close(9999)
+                                continue
+                            if len(coin_states) > 0:
+                                async with self.wallet_state_manager.lock:
+                                    await self.add_states_from_peer(coin_states, peer)
+                    elif item.item_type == NewPeakQueueTypes.FULL_NODE_STATE_UPDATED:
+                        # Note: this can take a while when we have a lot of transactions. We want to process these
+                        # before new_peaks, since new_peak_wallet requires that we first obtain the state for that peak.
+                        self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data[0])
+                        coin_state_update = item.data[0]
+                        peer = item.data[1]
+                        assert peer is not None
+                        await self.state_update_received(coin_state_update, peer)
+                    elif item.item_type == NewPeakQueueTypes.NEW_PEAK_WALLET:
+                        self.log.debug("Pulled from queue: %s %s", item.item_type.name, item.data[0])
+                        # This can take a VERY long time, because it might trigger a long sync. It is OK if we miss some
+                        # subscriptions or state updates, since all subscriptions and state updates will be handled by
+                        # long_sync (up to the target height).
+                        new_peak = item.data[0]
+                        peer = item.data[1]
+                        assert peer is not None
+                        await self.new_peak_wallet(new_peak, peer)
+                    else:
+                        self.log.debug("Pulled from queue: UNKNOWN %s", item.item_type)
+                        assert False
             except asyncio.CancelledError:
                 self.log.info("Queue task cancelled, exiting.")
                 raise
