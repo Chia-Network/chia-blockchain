@@ -183,6 +183,7 @@ class WalletNode:
     _retry_failed_states_task: asyncio.Task[None] | None = None
     _secondary_peer_sync_task: asyncio.Task[None] | None = None
     _tx_messages_in_progress: dict[bytes32, list[bytes32]] = dataclasses.field(default_factory=dict)
+    _tx_pending_reoffer: dict[bytes32, set[bytes32]] = dataclasses.field(default_factory=dict)
 
     @contextlib.asynccontextmanager
     async def manage(self) -> AsyncGenerator[None, None]:
@@ -490,6 +491,7 @@ class WalletNode:
             self._retry_failed_states_task.cancel()
         if self._secondary_peer_sync_task is not None:
             self._secondary_peer_sync_task.cancel()
+        self._tx_pending_reoffer.clear()
 
     async def _await_closed(self, shutting_down: bool = True) -> None:
         self.log.info("self._await_closed")
@@ -522,6 +524,14 @@ class WalletNode:
 
     def _tx_message_in_flight(self, peer_id: bytes32, msg_name: bytes32) -> bool:
         return peer_id in self._tx_messages_in_progress and msg_name in self._tx_messages_in_progress[peer_id]
+
+    def clear_pending_reoffer(self, msg_name: bytes32, peer_node_id: bytes32) -> None:
+        pending_reoffer = self._tx_pending_reoffer.get(msg_name)
+        if pending_reoffer is None:
+            return
+        pending_reoffer.discard(peer_node_id)
+        if not pending_reoffer:
+            del self._tx_pending_reoffer[msg_name]
 
     async def _send_transaction_message(
         self, peer: WSChiaConnection, msg: Message, msg_name: bytes32 | None = None
@@ -569,15 +579,38 @@ class WalletNode:
             include_accepted_txs=retry_accepted_txs
         )
 
+        current_msg_names: set[bytes32] = set()
         for record in records:
             if record.spend_bundle is None:
                 continue
             msg = make_msg(ProtocolMessageTypes.send_transaction, SendTransaction(record.spend_bundle))
-            already_sent = set()
+            msg_name = std_hash(msg.data)
+            current_msg_names.add(msg_name)
+
+            failed_peers: set[bytes32] = set()
+            success_peers: set[bytes32] = set()
             for peer, status, _ in record.sent_to:
-                if status in {MempoolInclusionStatus.SUCCESS.value, MempoolInclusionStatus.FAILED.value}:
-                    already_sent.add(bytes32.from_hexstr(peer))
+                if status == MempoolInclusionStatus.FAILED.value:
+                    failed_peers.add(bytes32.from_hexstr(peer))
+                elif status == MempoolInclusionStatus.SUCCESS.value:
+                    success_peers.add(bytes32.from_hexstr(peer))
+
+            if retry_accepted_txs:
+                # On the periodic retry, previously-accepted peers must not be
+                # skipped, but keep that as an in-memory re-offer obligation so
+                # sent/sent_to in the store stay untouched. FAILED still wins
+                # over a SUCCESS ack from the same peer.
+                reoffer_peers = success_peers - failed_peers
+                if reoffer_peers:
+                    self._tx_pending_reoffer.setdefault(msg_name, set()).update(reoffer_peers)
+
+            pending_reoffer = self._tx_pending_reoffer.get(msg_name, set())
+            already_sent = (success_peers - pending_reoffer) | failed_peers
             messages.append((msg, already_sent))
+
+        if retry_accepted_txs:
+            for msg_name in set(self._tx_pending_reoffer) - current_msg_names:
+                del self._tx_pending_reoffer[msg_name]
 
         return messages
 

@@ -28,15 +28,6 @@ from chia.wallet.util.transaction_type import TransactionType
 log = logging.getLogger(__name__)
 
 
-def filter_ok_mempool_status(sent_to: list[tuple[str, uint8, str | None]]) -> list[tuple[str, uint8, str | None]]:
-    """Remove SUCCESS and PENDING status records from a TransactionRecord sent_to field"""
-    new_sent_to = []
-    for peer, status, err in sent_to:
-        if status == MempoolInclusionStatus.FAILED.value:
-            new_sent_to.append((peer, status, err))
-    return new_sent_to
-
-
 class WalletTransactionStore:
     """
     WalletTransactionStore stores transaction history for the wallet.
@@ -199,7 +190,8 @@ class WalletTransactionStore:
         else:
             sent_count = uint32(current.sent + 1)
 
-        sent_to.append(append_data)
+        if send_status == MempoolInclusionStatus.FAILED or append_data not in sent_to:
+            sent_to.append(append_data)
 
         tx: TransactionRecord = dataclasses.replace(current, sent=sent_count, sent_to=sent_to)
         if not tx.is_valid():
@@ -251,9 +243,9 @@ class WalletTransactionStore:
         for row in rows:
             record = (await self._get_new_tx_records_from_old([TransactionRecordOld.from_bytes(row[0])]))[0]
             if include_accepted_txs:
-                # Reset the "sent" state for peers that have replied about this transaction. Retain errors.
-                record = dataclasses.replace(record, sent=uint32(1), sent_to=filter_ok_mempool_status(record.sent_to))
-                await self.add_transaction_record(record)
+                # Caller decides which peers to retry. Do not rewrite sent or
+                # sent_to here: writing a filtered copy used to clear mempool
+                # acks and stamp sent=1 onto records that were never sent.
                 self.tx_submitted[record.name] = current_time, 1
                 records.append(record)
             elif record.name in self.tx_submitted:

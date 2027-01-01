@@ -71,7 +71,8 @@ class TransactionRecordOld(Streamable):
         return None
 
     def is_valid(self) -> bool:
-        if len(self.sent_to) < minimum_send_attempts:
+        failed_attempts = sum(1 for x in self.sent_to if x[1] == MempoolInclusionStatus.FAILED.value)
+        if failed_attempts < minimum_send_attempts:
             # we haven't tried enough peers yet
             return True
         if any(x[1] == MempoolInclusionStatus.SUCCESS.value for x in self.sent_to):

@@ -19,7 +19,6 @@ from chia.wallet.util.query_filter import TransactionTypeFilter
 from chia.wallet.util.transaction_type import TransactionType
 from chia.wallet.wallet_transaction_store import (
     WalletTransactionStore,
-    filter_ok_mempool_status,
     get_light_transaction_record,
 )
 
@@ -150,20 +149,6 @@ async def test_increment_sent_error() -> None:
         assert tr is not None
         assert tr.sent == 1
         assert tr.sent_to == [("peer1", uint8(3), "MEMPOOL_NOT_INITIALIZED")]
-
-
-def test_filter_ok_mempool_status() -> None:
-    assert filter_ok_mempool_status([("peer1", uint8(1), None)]) == []
-    assert filter_ok_mempool_status([("peer1", uint8(2), None)]) == []
-    assert filter_ok_mempool_status([("peer1", uint8(3), None)]) == [("peer1", uint8(3), None)]
-    assert filter_ok_mempool_status(
-        [("peer1", uint8(2), None), ("peer1", uint8(1), None), ("peer1", uint8(3), None)]
-    ) == [("peer1", uint8(3), None)]
-
-    assert filter_ok_mempool_status([("peer1", uint8(3), "message does not matter")]) == [
-        ("peer1", uint8(3), "message does not matter")
-    ]
-    assert filter_ok_mempool_status([("peer1", uint8(2), "message does not matter")]) == []
 
 
 @pytest.mark.anyio
@@ -823,7 +808,65 @@ async def test_get_not_sent(seeded_random: random.Random) -> None:
         not_sent = await store.get_not_sent()
         assert cmp(not_sent, [])
 
-        # TODO: also cover include_accepted_txs=True
+
+@pytest.mark.anyio
+async def test_get_not_sent_include_accepted_does_not_persist(seeded_random: random.Random) -> None:
+    """include_accepted_txs returns stored rows and only updates the in-memory throttle.
+
+    Filtering SUCCESS/PENDING for a retry belongs to the resend caller. Persisting
+    that filter cleared mempool acks and set sent=1 on records that were never
+    submitted, including clawback incoming rows (those are skipped when sent > 0).
+    """
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, MINIMUM_CONFIG)
+        sent_to = [
+            ("peer-ok", uint8(MempoolInclusionStatus.SUCCESS), None),
+            ("peer-pending", uint8(MempoolInclusionStatus.PENDING), None),
+            ("peer-bad", uint8(MempoolInclusionStatus.FAILED), Err.GENERATOR_RUNTIME_ERROR.name),
+        ]
+        accepted = dataclasses.replace(
+            tr1,
+            name=bytes32.random(seeded_random),
+            sent=uint32(4),
+            sent_to=sent_to,
+        )
+        clawback = dataclasses.replace(
+            tr1,
+            name=bytes32.random(seeded_random),
+            sent=uint32(0),
+            sent_to=[],
+            type=uint32(TransactionType.INCOMING_CLAWBACK_RECEIVE),
+            spend_bundle=None,
+        )
+        plain = dataclasses.replace(tr1, name=bytes32.random(seeded_random), sent=uint32(0), sent_to=[])
+        await store.add_transaction_record(accepted)
+        await store.add_transaction_record(clawback)
+        await store.add_transaction_record(plain)
+
+        returned = await store.get_not_sent(include_accepted_txs=True)
+        assert cmp(returned, [accepted, clawback, plain])
+
+        for original in (accepted, clawback, plain):
+            stored = await store.get_transaction_record(original.name)
+            assert stored == original
+        record = await store.get_transaction_record(accepted.name)
+        assert record is not None
+        assert record.is_in_mempool()
+        # Clawback claims treat sent > 0 as "already in a pending spend".
+        record = await store.get_transaction_record(clawback.name)
+        assert record is not None
+        assert record.sent == 0
+
+        # include_accepted sets the throttle to 1. The next calls still return
+        # the row while the count is below minimum_send_attempts, and the
+        # stored ack stays put the whole time.
+        for _ in range(minimum_send_attempts - 1):
+            again = await store.get_not_sent()
+            assert accepted in again
+            assert await store.get_transaction_record(accepted.name) == accepted
+        assert accepted not in await store.get_not_sent()
+        assert await store.get_transaction_record(accepted.name) == accepted
+        assert await store.get_transaction_record(clawback.name) == clawback
 
 
 @pytest.mark.anyio
@@ -847,6 +890,67 @@ async def test_transaction_record_is_valid() -> None:
     assert dataclasses.replace(tr1, sent_to=[*invalid_attempts, mempool_success]).is_valid()
     assert dataclasses.replace(tr1, sent_to=[*invalid_attempts, low_fee]).is_valid()
     assert dataclasses.replace(tr1, sent_to=[*invalid_attempts, close_to_zero]).is_valid()
+    # Pending attempts should not count towards the failure threshold
+    pending_attempts: list[tuple[str, uint8, str | None]] = [
+        (f"peer{i}", uint8(MempoolInclusionStatus.PENDING), None) for i in range(minimum_send_attempts + 1)
+    ]
+    assert dataclasses.replace(tr1, sent_to=pending_attempts).is_valid()
+    below_threshold: list[tuple[str, uint8, str | None]] = [
+        *pending_attempts,
+        *[("failed", uint8(MempoolInclusionStatus.FAILED), None) for _ in range(minimum_send_attempts - 1)],
+    ]
+    assert dataclasses.replace(tr1, sent_to=below_threshold).is_valid()
+    # Only FAILED entries count towards the threshold
+    mixed_attempts: list[tuple[str, uint8, str | None]] = [
+        *pending_attempts,
+        *[("failed", uint8(MempoolInclusionStatus.FAILED), None) for _ in range(minimum_send_attempts)],
+    ]
+    assert not dataclasses.replace(tr1, sent_to=mixed_attempts).is_valid()
+
+
+@pytest.mark.anyio
+async def test_increment_sent_pending_retries_stay_unconfirmed_and_dedup() -> None:
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, MINIMUM_CONFIG)
+        await store.add_transaction_record(tr1)
+
+        peers = [f"peer{i}" for i in range(minimum_send_attempts + 1)]
+        for peer in peers:
+            assert await store.increment_sent(tr1.name, peer, MempoolInclusionStatus.PENDING, None) is True
+            assert await store.increment_sent(tr1.name, peer, MempoolInclusionStatus.PENDING, None) is True
+        assert await store.increment_sent(tr1.name, "peer0", MempoolInclusionStatus.SUCCESS, None) is True
+        assert await store.increment_sent(tr1.name, "peer0", MempoolInclusionStatus.SUCCESS, None) is True
+
+        tr = await store.get_transaction_record(tr1.name)
+        assert tr is not None
+        assert tr.confirmed is False
+        assert tr.is_valid()
+        assert tr.sent_to.count(("peer0", uint8(MempoolInclusionStatus.PENDING), None)) == 1
+        assert tr.sent_to.count(("peer0", uint8(MempoolInclusionStatus.SUCCESS), None)) == 1
+        assert len(tr.sent_to) == len(peers) + 1
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, MINIMUM_CONFIG)
+        await store.add_transaction_record(tr1)
+
+        for _ in range(minimum_send_attempts):
+            assert (
+                await store.increment_sent(
+                    tr1.name, "peer1", MempoolInclusionStatus.FAILED, Err.MEMPOOL_NOT_INITIALIZED
+                )
+                is True
+            )
+
+        tr = await store.get_transaction_record(tr1.name)
+        assert tr is not None
+        assert tr.confirmed is True
+        assert tr.confirmed_at_height == uint32(0)
+        assert not tr.is_valid()
+        assert (
+            tr.sent_to
+            == [("peer1", uint8(MempoolInclusionStatus.FAILED), Err.MEMPOOL_NOT_INITIALIZED.name)]
+            * minimum_send_attempts
+        )
 
 
 @pytest.mark.anyio

@@ -13,13 +13,15 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from chia_rs import CoinState, FullBlock, G1Element, HeaderBlock, PrivateKey
+from chia_rs import CoinState, FullBlock, G1Element, G2Element, HeaderBlock, PrivateKey
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64, uint128
+from packaging.version import Version
 
 from chia._tests.conftest import ConsensusMode
 from chia._tests.connection_utils import add_dummy_connection_wsc
 from chia._tests.environments.wallet import WalletTestFramework
+from chia._tests.util.db_connection import DBConnection
 from chia._tests.util.misc import CoinGenerator, patch_request_handler
 from chia._tests.util.setup_nodes import OldSimulatorsAndWallets
 from chia._tests.util.time_out_assert import time_out_assert
@@ -42,16 +44,22 @@ from chia.ssl.create_ssl import create_all_ssl
 from chia.types.blockchain_format.coin import Coin
 from chia.types.mempool_inclusion_status import MempoolInclusionStatus
 from chia.types.peer_info import PeerInfo
+from chia.util.bech32m import encode_puzzle_hash
 from chia.util.config import load_config, lock_and_load_config, save_config
 from chia.util.errors import Err
 from chia.util.hash import std_hash
 from chia.util.keychain import Keychain, KeyData, generate_mnemonic
 from chia.util.lock import Lockfile
+from chia.wallet.conditions import ConditionValidTimes
+from chia.wallet.transaction_record import TransactionRecord
 from chia.wallet.util.peer_request_cache import PeerRequestCache
+from chia.wallet.util.transaction_type import TransactionType
 from chia.wallet.util.tx_config import DEFAULT_TX_CONFIG
 from chia.wallet.util.wallet_sync_utils import PeerRequestException
 from chia.wallet.wallet_node import Balance, WalletNode, request_and_validate_header_block
 from chia.wallet.wallet_node_api import WalletNodeAPI
+from chia.wallet.wallet_spend_bundle import WalletSpendBundle
+from chia.wallet.wallet_transaction_store import WalletTransactionStore
 
 
 def _attach_mock_server(node: WalletNode) -> None:
@@ -1858,6 +1866,365 @@ async def test_transaction_send_cache(self_hostname: str, simulator_and_wallet: 
         with pytest.raises(AssertionError):
             await time_out_assert(5, logged_spends_len, 3)
         wallet_node._shut_down = False
+
+
+class _FakeWalletPeer:
+    def __init__(self, peer_node_id: bytes32) -> None:
+        self.peer_node_id = peer_node_id
+        self.closed = False
+        self.protocol_version = Version("0.0.33")
+        self.sent_messages: list[Message] = []
+
+    async def send_message(self, msg: Message) -> bool:
+        self.sent_messages.append(msg)
+        return True
+
+    def get_peer_info(self) -> str:
+        return self.peer_node_id.hex()
+
+    async def close(self, ban_time: int = 0) -> None:
+        self.closed = True
+
+
+class _FakeWalletServer:
+    def __init__(self) -> None:
+        self.connections: list[_FakeWalletPeer] = []
+        self.peer_is_trusted = True
+
+    def get_connections(self, node_type: NodeType) -> list[_FakeWalletPeer]:
+        return self.connections
+
+    def is_trusted_peer(self, peer: Any, trusted_peers: dict[str, Any]) -> bool:
+        return self.peer_is_trusted
+
+
+class _FakeWalletSyncScope:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: types.TracebackType | None,
+    ) -> None:
+        return None
+
+
+_TX_STORE_CONFIG: dict[str, Any] = {
+    "network_overrides": {"config": {"testnet": {"address_prefix": "txch"}}},
+    "selected_network": "testnet",
+}
+
+
+def _make_resend_test_wallet_node(store: WalletTransactionStore) -> tuple[WalletNode, _FakeWalletServer]:
+    wallet_node = WalletNode({"selected_network": "testnet", "testing": True}, Path("."), test_constants)
+    server = _FakeWalletServer()
+    wallet_node._server = cast(ChiaServer, server)
+
+    async def remove_from_queue(
+        sync_scope: Any,
+        spendbundle_id: bytes32,
+        name: str,
+        send_status: MempoolInclusionStatus,
+        error: Err | None,
+    ) -> None:
+        await store.increment_sent(spendbundle_id, name, send_status, error)
+
+    wallet_node._wallet_state_manager = cast(
+        Any,
+        types.SimpleNamespace(
+            tx_store=store,
+            lock=asyncio.Lock(),
+            new_sync_scope=_FakeWalletSyncScope,
+            remove_from_queue=remove_from_queue,
+            _dispatch_websocket_event=Mock(),
+        ),
+    )
+    return wallet_node, server
+
+
+def _make_resend_tx_record(sent_to: list[tuple[str, uint8, str | None]]) -> TransactionRecord:
+    spend_bundle = WalletSpendBundle([], G2Element())
+    return TransactionRecord(
+        confirmed_at_height=uint32(0),
+        created_at_time=uint64(1000),
+        to_puzzle_hash=bytes32.zeros,
+        to_address=encode_puzzle_hash(bytes32.zeros, "txch"),
+        amount=uint64(1),
+        fee_amount=uint64(0),
+        confirmed=False,
+        sent=uint32(1),
+        spend_bundle=spend_bundle,
+        additions=[],
+        removals=[],
+        wallet_id=uint32(1),
+        sent_to=sent_to,
+        trade_id=None,
+        type=uint32(TransactionType.OUTGOING_TX),
+        name=spend_bundle.name(),
+        memos={},
+        valid_times=ConditionValidTimes(),
+    )
+
+
+def _msg_name_for_tx(tx: TransactionRecord) -> bytes32:
+    assert tx.spend_bundle is not None
+    msg = make_msg(ProtocolMessageTypes.send_transaction, wallet_protocol.SendTransaction(tx.spend_bundle))
+    return std_hash(msg.data)
+
+
+async def _deliver_transaction_ack(
+    wallet_node: WalletNode,
+    peer: _FakeWalletPeer,
+    tx: TransactionRecord,
+    status: MempoolInclusionStatus,
+    error: Err | None = None,
+) -> None:
+    ack = wallet_protocol.TransactionAck(
+        tx.name,
+        uint8(status.value),
+        error.name if error is not None else None,
+    )
+    await WalletNodeAPI(wallet_node).transaction_ack(ack, cast(WSChiaConnection, peer))
+
+
+@pytest.mark.anyio
+async def test_messages_to_resend_periodic_retry_reoffers_success_peer() -> None:
+    peer_success = _FakeWalletPeer(bytes32.random())
+    peer_failed = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record(
+        [
+            (peer_success.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None),
+            (
+                peer_failed.peer_node_id.hex(),
+                uint8(MempoolInclusionStatus.FAILED.value),
+                Err.GENERATOR_RUNTIME_ERROR.name,
+            ),
+        ]
+    )
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        server.connections = [peer_success, peer_failed]
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node._resend_queue()
+
+        assert len(peer_success.sent_messages) == 1
+        assert peer_failed.sent_messages == []
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer_success.peer_node_id}}
+
+        stored = await store.get_transaction_record(tx.name)
+        assert stored is not None
+        assert stored.sent == tx.sent
+        assert stored.sent_to == tx.sent_to
+
+        await _deliver_transaction_ack(wallet_node, peer_success, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {}
+
+        messages = await wallet_node._messages_to_resend()
+        assert len(messages) == 1
+        _, already_sent = messages[0]
+        assert peer_success.peer_node_id in already_sent
+        assert peer_failed.peer_node_id in already_sent
+
+
+@pytest.mark.anyio
+async def test_messages_to_resend_retry_without_peers_then_reconnect() -> None:
+    peer = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record([(peer.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None)])
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node._resend_queue()
+
+        assert wallet_node.last_wallet_tx_resend_time > 0
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+        assert peer.sent_messages == []
+
+        server.connections = [peer]
+        await wallet_node.on_connect(cast(WSChiaConnection, peer))
+
+        assert len(peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, peer, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {}
+
+        messages = await wallet_node._messages_to_resend()
+        assert len(messages) == 1
+        _, already_sent = messages[0]
+        assert peer.peer_node_id in already_sent
+
+
+@pytest.mark.anyio
+async def test_on_connect_timer_expiry_does_not_starve_other_peers() -> None:
+    peer1 = _FakeWalletPeer(bytes32.random())
+    peer2 = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record(
+        [
+            (peer1.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None),
+            (peer2.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None),
+        ]
+    )
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        server.connections = [peer1, peer2]
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node.on_connect(cast(WSChiaConnection, peer1))
+
+        assert len(peer1.sent_messages) == 1
+        assert peer2.sent_messages == []
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer1.peer_node_id, peer2.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, peer1, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer2.peer_node_id}}
+
+        messages = await wallet_node._messages_to_resend()
+        assert len(messages) == 1
+        _, already_sent = messages[0]
+        assert peer1.peer_node_id in already_sent
+        assert peer2.peer_node_id not in already_sent
+
+        await wallet_node._resend_queue()
+
+        assert len(peer1.sent_messages) == 1
+        assert len(peer2.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer2.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, peer2, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {}
+
+        messages = await wallet_node._messages_to_resend()
+        assert len(messages) == 1
+        _, already_sent = messages[0]
+        assert peer1.peer_node_id in already_sent
+        assert peer2.peer_node_id in already_sent
+
+
+@pytest.mark.anyio
+async def test_disconnect_before_ack_reoffers_on_reconnect() -> None:
+    peer = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record([(peer.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None)])
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        server.connections = [peer]
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node._resend_queue()
+
+        assert len(peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await wallet_node.on_disconnect(cast(WSChiaConnection, peer))
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        reconnected_peer = _FakeWalletPeer(peer.peer_node_id)
+        server.connections = [reconnected_peer]
+        await wallet_node.on_connect(cast(WSChiaConnection, reconnected_peer))
+
+        assert len(reconnected_peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, reconnected_peer, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {}
+
+
+@pytest.mark.anyio
+async def test_untrusted_peer_no_transactions_while_syncing_preserves_pending_reoffer() -> None:
+    peer = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record([(peer.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None)])
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        server.peer_is_trusted = False
+        server.connections = [peer]
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node._resend_queue()
+
+        assert len(peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await _deliver_transaction_ack(
+            wallet_node, peer, tx, MempoolInclusionStatus.FAILED, Err.NO_TRANSACTIONS_WHILE_SYNCING
+        )
+        assert peer.closed
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+        stored = await store.get_transaction_record(tx.name)
+        assert stored is not None
+        assert stored.sent == tx.sent
+        assert stored.sent_to == tx.sent_to
+
+        await wallet_node.on_disconnect(cast(WSChiaConnection, peer))
+        reconnected_peer = _FakeWalletPeer(peer.peer_node_id)
+        server.connections = [reconnected_peer]
+        await wallet_node.on_connect(cast(WSChiaConnection, reconnected_peer))
+
+        assert len(reconnected_peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+
+@pytest.mark.anyio
+async def test_pending_ack_preserves_pending_reoffer_until_success() -> None:
+    peer = _FakeWalletPeer(bytes32.random())
+    tx = _make_resend_tx_record([(peer.peer_node_id.hex(), uint8(MempoolInclusionStatus.SUCCESS.value), None)])
+    msg_name = _msg_name_for_tx(tx)
+
+    async with DBConnection(1) as db_wrapper:
+        store = await WalletTransactionStore.create(db_wrapper, _TX_STORE_CONFIG)
+        await store.add_transaction_record(tx)
+        wallet_node, server = _make_resend_test_wallet_node(store)
+        server.connections = [peer]
+        wallet_node.last_wallet_tx_resend_time = int(time.time()) - wallet_node.wallet_tx_resend_timeout_secs - 1
+
+        await wallet_node._resend_queue()
+
+        assert len(peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, peer, tx, MempoolInclusionStatus.PENDING)
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+        stored = await store.get_transaction_record(tx.name)
+        assert stored is not None
+        assert stored.sent_to[-1] == (peer.peer_node_id.hex(), uint8(MempoolInclusionStatus.PENDING.value), None)
+
+        await wallet_node.on_disconnect(cast(WSChiaConnection, peer))
+        reconnected_peer = _FakeWalletPeer(peer.peer_node_id)
+        server.connections = [reconnected_peer]
+        await wallet_node.on_connect(cast(WSChiaConnection, reconnected_peer))
+
+        assert len(reconnected_peer.sent_messages) == 1
+        assert wallet_node._tx_pending_reoffer == {msg_name: {peer.peer_node_id}}
+
+        await _deliver_transaction_ack(wallet_node, reconnected_peer, tx, MempoolInclusionStatus.SUCCESS)
+        assert wallet_node._tx_pending_reoffer == {}
+
+        messages = await wallet_node._messages_to_resend()
+        assert len(messages) == 1
+        _, already_sent = messages[0]
+        assert peer.peer_node_id in already_sent
 
 
 @pytest.mark.limit_consensus_modes(reason="consensus rules irrelevant")
