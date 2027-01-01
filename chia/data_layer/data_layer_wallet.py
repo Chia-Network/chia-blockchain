@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Iterator
+from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, cast, final
 
 from chia_rs import BlockRecord, CoinSpend, CoinState, G1Element, G2Element
 from chia_rs.datalayer import ProofOfInclusion, ProofOfInclusionLayer
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64, uint128
+from clvm.CLVMObject import CLVMStorage
 from clvm.EvalError import EvalError
 from typing_extensions import Unpack
 
@@ -66,6 +69,94 @@ from chia.wallet.wallet_sync_scope import WalletSyncScope
 
 if TYPE_CHECKING:
     from chia.wallet.wallet_state_manager import WalletStateManager
+
+
+_SINGLETON_REMOVED_READ_BUDGET = 1_000_000
+
+
+class _SingletonRemovedResult(Enum):
+    NOT_FOUND = "not_found"
+    SHORT_MEMO = "short_memo"
+    BUDGET_EXCEEDED = "budget_exceeded"
+
+
+class _BudgetExceeded(Exception):
+    pass
+
+
+class _Reader:
+    def __init__(self, budget: int) -> None:
+        self.budget = budget
+
+    def pair(self, node: CLVMStorage) -> tuple[CLVMStorage, CLVMStorage] | None:
+        self.budget -= 1
+        if self.budget < 0:
+            raise _BudgetExceeded
+        return node.pair
+
+    def atom(self, node: CLVMStorage) -> bytes | None:
+        atom = node.atom
+        if atom is not None:
+            self.budget -= len(atom)
+        if self.budget < 0:
+            raise _BudgetExceeded
+        return atom
+
+    def bytes32(self, node: CLVMStorage) -> bytes32 | None:
+        atom = self.atom(node)
+        if atom is None or len(atom) != 32:
+            return None
+        return bytes32(atom)
+
+    def items(self, node: CLVMStorage) -> Iterator[CLVMStorage]:
+        while (pair := self.pair(node)) is not None:
+            yield pair[0]
+            node = pair[1]
+
+    def take(self, node: CLVMStorage, count: int) -> list[CLVMStorage]:
+        items: list[CLVMStorage] = []
+        while len(items) < count and (pair := self.pair(node)) is not None:
+            items.append(pair[0])
+            node = pair[1]
+        return items
+
+
+def _find_singleton_create_coin(
+    conditions: CLVMStorage,
+) -> tuple[bytes32, uint64, bytes32, bytes32] | _SingletonRemovedResult:
+    reader = _Reader(_SINGLETON_REMOVED_READ_BUDGET)
+    try:
+        for condition_node in reader.items(conditions):
+            pair = reader.pair(condition_node)
+            if pair is None:
+                continue
+            if reader.atom(pair[0]) != ConditionOpcode.CREATE_COIN:
+                continue
+            fields = reader.take(pair[1], 3)
+            if len(fields) < 2:
+                continue
+            amount_atom = reader.atom(fields[1])
+            if amount_atom is None:
+                continue
+            amount_int = int.from_bytes(amount_atom, "big")
+            if amount_int % 2 != 1 or amount_int >= 1 << 64:
+                continue
+            full_puzzle_hash = reader.bytes32(fields[0])
+            if full_puzzle_hash is None:
+                continue
+            if len(fields) < 3:
+                return _SingletonRemovedResult.SHORT_MEMO
+            memos = reader.take(fields[2], 3)
+            if len(memos) < 3:
+                return _SingletonRemovedResult.SHORT_MEMO
+            root = reader.bytes32(memos[1])
+            inner_puzzle_hash = reader.bytes32(memos[2])
+            if root is None or inner_puzzle_hash is None:
+                return _SingletonRemovedResult.SHORT_MEMO
+            return full_puzzle_hash, uint64(amount_int), root, inner_puzzle_hash
+        return _SingletonRemovedResult.NOT_FOUND
+    except _BudgetExceeded:
+        return _SingletonRemovedResult.BUDGET_EXCEEDED
 
 
 @streamable
@@ -825,34 +916,24 @@ class DataLayerWallet:
                 return
 
             # Information we need to create the singleton record
-            full_puzzle_hash: bytes32
-            amount: uint64
-            root: bytes32
-            inner_puzzle_hash: bytes32
-
-            conditions = run_with_cost(puzzle, self.wallet_state_manager.constants.MAX_BLOCK_COST_CLVM, solution)[
-                1
-            ].as_python()
-            found_singleton: bool = False
-            for condition in conditions:
-                if condition[0] == ConditionOpcode.CREATE_COIN and int.from_bytes(condition[2], "big") % 2 == 1:
-                    full_puzzle_hash = bytes32(condition[1])
-                    amount = uint64(int.from_bytes(condition[2], "big"))
-                    try:
-                        root = bytes32(condition[3][1])
-                        inner_puzzle_hash = bytes32(condition[3][2])
-                    except IndexError:
-                        self.log.warning(
-                            f"Parent {parent_name} with launcher {singleton_record.launcher_id} "
-                            "did not hint its child properly"
-                        )
-                        return
-                    found_singleton = True
-                    break
-
-            if not found_singleton:
-                self.log.warning(f"Singleton with launcher ID {singleton_record.launcher_id} was melted")
+            conditions = run_with_cost(puzzle, self.wallet_state_manager.constants.MAX_BLOCK_COST_CLVM, solution)[1]
+            result = _find_singleton_create_coin(conditions)
+            if isinstance(result, _SingletonRemovedResult):
+                if result is _SingletonRemovedResult.BUDGET_EXCEEDED:
+                    self.log.warning(
+                        f"Parent {parent_name} with launcher {singleton_record.launcher_id} "
+                        "exceeded the condition read budget"
+                    )
+                elif result is _SingletonRemovedResult.SHORT_MEMO:
+                    self.log.warning(
+                        f"Parent {parent_name} with launcher {singleton_record.launcher_id} "
+                        "did not hint its child properly"
+                    )
+                else:
+                    self.log.warning(f"Singleton with launcher ID {singleton_record.launcher_id} was melted")
                 return
+
+            full_puzzle_hash, amount, root, inner_puzzle_hash = result
 
             new_singleton = Coin(parent_name, full_puzzle_hash, amount)
             timestamp = await self.wallet_state_manager.wallet_node.get_timestamp_for_height(height)
